@@ -443,5 +443,189 @@ BOOST_FIXTURE_TEST_CASE(signing_reports_an_input_not_in_the_vault, SpendTestingS
 
 
 
+// F-714: max_tx_weight is a cap on the finished transaction. Coin selection's no-input
+// estimate left out the 176-byte anchor and proof tail (704 weight), and the final size
+// check compared only against MAX_STANDARD_TX_WEIGHT, so a capped spend could come back up
+// to 704 weight over the cap (fuzz seed s144: cap 994, one input, two outputs, 1556).
+BOOST_FIXTURE_TEST_CASE(max_tx_weight_caps_the_finished_transaction, SpendTestingSetup)
+{
+    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
+    const CRecipient recipient{PubKeyDestination({}), 1 * COIN};
+    const auto create{[&](std::optional<int> cap) {
+        CCoinControl coin_control;
+        coin_control.m_change_type = OutputType::BASE58;
+        coin_control.m_max_tx_weight = cap;
+        return CreateTransaction(*vault, {recipient}, /*change_pos=*/std::nullopt, coin_control);
+    }};
+
+    // Uncapped: one input, the recipient and change.
+    const auto uncapped{create(std::nullopt)};
+    BOOST_REQUIRE_MESSAGE(uncapped, util::ErrorString(uncapped).original);
+    BOOST_REQUIRE_EQUAL(uncapped->tx->vin.size(), 1U);
+    BOOST_REQUIRE_EQUAL(uncapped->tx->vout.size(), 2U);
+    const int weight{static_cast<int>(GetTransactionWeight(*uncapped->tx))};
+    // Selection budgets each signature at 71 bytes with the sighash byte, R ground low. DER
+    // drops a leading zero byte of R or S, so about one signing in 170 gives a signature a
+    // byte shorter, and a scriptSig 4 weight lighter. Each input here spends a P2PK coin,
+    // whose scriptSig is the signature's one-byte push and the signature.
+    const auto short_weight{[](const CTransaction& tx) {
+        int short_bytes{0};
+        for (const CTxIn& txin : tx.vin) {
+            BOOST_REQUIRE(txin.scriptWitness.IsNull());
+            BOOST_REQUIRE(!txin.scriptSig.empty());
+            const unsigned int sig_len{txin.scriptSig[0]};
+            BOOST_REQUIRE_LE(sig_len, 71U);
+            BOOST_REQUIRE_EQUAL(txin.scriptSig.size(), 1U + sig_len);
+            short_bytes += 71 - static_cast<int>(sig_len);
+        }
+        return 4 * short_bytes;
+    }};
+    // Selection's bound: the finished weight plus 4 weight per byte a signature fell short.
+    const int bound{weight + short_weight(*uncapped->tx)};
+    BOOST_TEST_MESSAGE("uncapped weight " << weight << ", signature " << int{uncapped->tx->vin.at(0).scriptSig[0]} << " bytes, selection bound " << bound);
+
+    // The s144 shape: a cap the transaction exceeds is refused, never overshot.
+    const auto over{create(994)};
+    BOOST_REQUIRE_LT(994, weight);
+    if (over) BOOST_ERROR("cap 994 returned a transaction of weight " << GetTransactionWeight(*over->tx));
+
+    // The signed-size estimate is exact for this shape: the bound.
+    {
+        LOCK(vault->cs_vault);
+        CCoinControl coin_control;
+        BOOST_CHECK_EQUAL(CalculateMaximumSignedTxSize(*uncapped->tx, vault.get(), &coin_control).weight, bound);
+    }
+
+    // No input spends a witness program, so selection budgets no witness allowance: a cap
+    // exactly at the bound succeeds (F-714 ruling A), and the transaction weighs the bound
+    // less 4 weight per byte its own signature fell short. With full-length signatures the
+    // bound is the finished weight.
+    const auto at_weight{create(bound)};
+    BOOST_REQUIRE_MESSAGE(at_weight, util::ErrorString(at_weight).original);
+    BOOST_CHECK_EQUAL(static_cast<int>(GetTransactionWeight(*at_weight->tx)) + short_weight(*at_weight->tx), bound);
+    // One under the bound is refused at selection, never returned over the cap.
+    const auto under{create(bound - 1)};
+    if (under) BOOST_ERROR("cap " << bound - 1 << " returned a transaction of weight " << GetTransactionWeight(*under->tx));
+    if (!under) BOOST_CHECK_EQUAL(util::ErrorString(under).original, "The inputs size exceeds the maximum weight. Please try sending a smaller amount or manually consolidating your vault's UTXOs");
+}
+
+BOOST_FIXTURE_TEST_CASE(max_tx_weight_never_under_budgets_a_witness_spend, SpendTestingSetup)
+{
+    // F-714: a spend of a witness program carries the witness marker and flag, which
+    // selection must budget. Fund a second vault with one P2WPKH coin, then spend it under
+    // caps around its finished weight. Selection may refuse a cap the transaction would
+    // have met, but must never pass one the finished transaction exceeds: that would reach
+    // the final size check as "Transaction too large".
+    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    auto& chainman{*Assert(m_node.chainman)};
+    auto funder = CreateSyncedVault(*m_node.chain, WITH_LOCK(chainman.GetMutex(), return chainman.ActiveChain()), coinbaseKey);
+    const CKey witness_key{GenerateRandomKey()};
+    const CTxDestination witness_dest{WitnessV0KeyHash(witness_key.GetPubKey())};
+    CCoinControl fund_control;
+    fund_control.m_change_type = OutputType::BASE58;
+    const auto funding{CreateTransaction(*funder, {{witness_dest, 5 * COIN}}, /*change_pos=*/std::nullopt, fund_control)};
+    BOOST_REQUIRE_MESSAGE(funding, util::ErrorString(funding).original);
+    CreateAndProcessBlock({CMutableTransaction(*funding->tx)}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(chainman.GetMutex(), return chainman.ActiveChain()), witness_key);
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(vault->cs_vault, return AvailableCoins(*vault).GetTotalAmount()), 5 * COIN);
+
+    const CRecipient recipient{PubKeyDestination({}), 1 * COIN};
+    const auto create{[&](std::optional<int> cap) {
+        CCoinControl coin_control;
+        coin_control.m_change_type = OutputType::BECH32;
+        coin_control.m_max_tx_weight = cap;
+        return CreateTransaction(*vault, {recipient}, /*change_pos=*/std::nullopt, coin_control);
+    }};
+    const auto uncapped{create(std::nullopt)};
+    BOOST_REQUIRE_MESSAGE(uncapped, util::ErrorString(uncapped).original);
+    BOOST_REQUIRE_EQUAL(uncapped->tx->vin.size(), 1U);
+    BOOST_REQUIRE(!uncapped->tx->vin[0].scriptWitness.IsNull());
+    const int weight{static_cast<int>(GetTransactionWeight(*uncapped->tx))};
+    BOOST_TEST_MESSAGE("uncapped witness spend weight " << weight);
+
+    bool met_a_cap{false};
+    for (int cap{weight - 8}; cap <= weight + 8; ++cap) {
+        const auto res{create(cap)};
+        if (res) {
+            BOOST_CHECK_LE(GetTransactionWeight(*res->tx), cap);
+            met_a_cap = true;
+        } else {
+            BOOST_CHECK_MESSAGE(util::ErrorString(res).original == "The inputs size exceeds the maximum weight. Please try sending a smaller amount or manually consolidating your vault's UTXOs",
+                                "cap " << cap << ": " << util::ErrorString(res).original);
+        }
+    }
+    BOOST_CHECK(met_a_cap);
+}
+
+BOOST_FIXTURE_TEST_CASE(max_tx_weight_is_tight_for_a_mixed_input_set, SpendTestingSetup)
+{
+    // F-714: one spend with a legacy input and a P2WPKH input. The witness gives the
+    // transaction its marker and flag, and the legacy input its empty stack count, which
+    // selection must budget per plain input. Selection sizes a witness input in whole
+    // virtual bytes, so its bound sits above the finished weight by that input's round-up
+    // and by nothing else: a cap at the bound succeeds, and one under it is refused at
+    // selection, never by the final "Transaction too large" check.
+    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    auto& chainman{*Assert(m_node.chainman)};
+    auto funder = CreateSyncedVault(*m_node.chain, WITH_LOCK(chainman.GetMutex(), return chainman.ActiveChain()), coinbaseKey);
+    const CKey key{GenerateRandomKey()};
+    CCoinControl fund_control;
+    fund_control.m_change_type = OutputType::BASE58;
+    const auto funding{CreateTransaction(*funder, {{PKHash(key.GetPubKey()), 3 * COIN}, {WitnessV0KeyHash(key.GetPubKey()), 3 * COIN}},
+                                         /*change_pos=*/std::nullopt, fund_control)};
+    BOOST_REQUIRE_MESSAGE(funding, util::ErrorString(funding).original);
+    CreateAndProcessBlock({CMutableTransaction(*funding->tx)}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(chainman.GetMutex(), return chainman.ActiveChain()), key);
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(vault->cs_vault, return AvailableCoins(*vault).GetTotalAmount()), 6 * COIN);
+
+    // 5 coins out of two 3-coin coins: selection has to take both.
+    const CRecipient recipient{PubKeyDestination({}), 5 * COIN};
+    const auto create{[&](std::optional<int> cap) {
+        CCoinControl coin_control;
+        coin_control.m_change_type = OutputType::BASE58;
+        coin_control.m_max_tx_weight = cap;
+        return CreateTransaction(*vault, {recipient}, /*change_pos=*/std::nullopt, coin_control);
+    }};
+    const auto uncapped{create(std::nullopt)};
+    BOOST_REQUIRE_MESSAGE(uncapped, util::ErrorString(uncapped).original);
+    BOOST_REQUIRE_EQUAL(uncapped->tx->vin.size(), 2U);
+    std::optional<size_t> witness_index;
+    for (size_t i{0}; i < uncapped->tx->vin.size(); ++i) {
+        if (uncapped->tx->vin[i].scriptWitness.IsNull()) continue;
+        BOOST_REQUIRE(!witness_index);
+        witness_index = i;
+    }
+    BOOST_REQUIRE(witness_index);
+    const int weight{static_cast<int>(GetTransactionWeight(*uncapped->tx))};
+
+    // The signed-size estimate counts exact weights: it is the finished weight at the
+    // largest signatures. The witness input's own estimated weight is what one input adds
+    // over none, less the marker and flag its witness brings.
+    int estimate, witness_input_weight;
+    {
+        LOCK(vault->cs_vault);
+        CCoinControl coin_control;
+        estimate = CalculateMaximumSignedTxSize(*uncapped->tx, vault.get(), &coin_control).weight;
+        CMutableTransaction only_witness{*uncapped->tx}, no_inputs{*uncapped->tx};
+        only_witness.vin = {uncapped->tx->vin[*witness_index]};
+        no_inputs.vin.clear();
+        witness_input_weight = CalculateMaximumSignedTxSize(CTransaction{only_witness}, vault.get(), &coin_control).weight -
+                               CalculateMaximumSignedTxSize(CTransaction{no_inputs}, vault.get(), &coin_control).weight - 2;
+    }
+    BOOST_REQUIRE_GE(estimate, weight);
+    const int round_up{(WITNESS_SCALE_FACTOR - witness_input_weight % WITNESS_SCALE_FACTOR) % WITNESS_SCALE_FACTOR};
+    const int bound{estimate + round_up};
+    BOOST_TEST_MESSAGE("mixed spend weight " << weight << ", estimate " << estimate << ", witness input " << witness_input_weight
+                       << " (round-up " << round_up << "), selection bound " << bound);
+
+    const auto at_bound{create(bound)};
+    BOOST_REQUIRE_MESSAGE(at_bound, "cap " << bound << ": " << util::ErrorString(at_bound).original);
+    BOOST_CHECK_LE(GetTransactionWeight(*at_bound->tx), bound);
+    const auto under{create(bound - 1)};
+    if (under) BOOST_ERROR("cap " << bound - 1 << " passed selection: weight " << GetTransactionWeight(*under->tx));
+    if (!under) BOOST_CHECK_EQUAL(util::ErrorString(under).original, "The inputs size exceeds the maximum weight. Please try sending a smaller amount or manually consolidating your vault's UTXOs");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 } // namespace vault

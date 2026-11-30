@@ -49,9 +49,151 @@ Notable changes
   node that cannot reach Tor needs an explicit peer configured with `-addnode`,
   `-connect`, or `-seednode`; see `doc/bootstrapping.md`.
 
-Unreleased changes
-==================
+Changes in 0.1.10
+=================
 
+- A new desktop now keeps the full chain. The storage limit on the first-run
+  screen starts unticked, and the launch and consensus pages now say the
+  full chain is kept by default. A data directory that already chose pruning
+  keeps its choice. A `-prune` given on the command line at first run now
+  applies to that run only and is no longer saved into the desktop settings.
+- Pruning keeps more. A pruned node now keeps the last 2016 blocks (about a
+  week) and serves them to peers, instead of 288. On main and publictest,
+  `-prune` targets below 2956 MiB are raised to 2956 MiB with a warning
+  (`Configured -prune target %u MiB is below the minimum for this chain;
+  using %u MiB.`); sandbox keeps a 550 MiB floor. The desktop's prune target
+  and the smallest size in Settings are now 4 GB, and a smaller size saved by
+  an earlier version, such as the old 2 GB default, is raised to 4 GB once.
+- On main, the node now carries trust anchors: block heights with the hash
+  each must have. It refuses a header at an anchor's height that has another
+  hash, and a fork from below the newest anchor it already holds; neither
+  check can be turned off. The newest anchor, at height 21000, also sets
+  main's default minimum chain work and default assumed-valid block
+  (`-assumevalid=0` still checks every block). Publictest and sandbox carry no
+  anchors.
+- On main, the miner now waits until a peer has sent this node block headers
+  and the node has caught up with them, so it no longer mines on a tip the
+  network has already passed. While it waits, `getminingstatus` reports
+  `waiting_for_sync`, the Mine page shows Waiting, and with no peers it reads
+  `Network connection has not been made, awaiting peers. Mining is paused
+  until this node has synchronized with the network.` The "Mine with no
+  peers?" question no longer appears on main. On sandbox and publictest a
+  node may still mine alone: the new `-minewithoutpeers` option is on by
+  default there and is not available on main.
+- Quitting Quicksilver, or unloading a vault with `unloadvault`, while a
+  transfer's proof of work is running now stops that proof of work and waits
+  for it to end before the vault is closed. Cancelling now reaches only the
+  transfer it was meant for: a cancel no longer carries over to the next
+  transfer, and closing one vault no longer cancels another vault's transfer.
+- Home's Backup row now goes back to `Needed` as soon as an RPC or console
+  command changes what a backup must hold (`importdescriptors`,
+  `importvaultarchive`, deactivating a descriptor, `vaultpassphrasechange`).
+  Before, it showed the old state until the vault was selected again.
+- When the bundled Tor stops after the node has started, the node now
+  notices within about ten seconds and warns: `The bundled Tor has stopped,
+  so this node cannot reach onion peers. Restart Quicksilver to start it
+  again.`
+- A desktop started without consensus now writes `debug.log`. Before, it kept
+  its log lines in memory until consensus was turned on.
+- On Windows, a vault backup and a PSQT file can now be saved to, and a PSQT
+  file loaded from, a folder or file name with characters outside the
+  system's code page, such as `☿`.
+- The vault now refuses to co-sign an agent allotment spend that would take
+  the allotment over its daily limit in the current UTC day: `This spend
+  would take the agent allotment over its daily limit. The limit resets at
+  00:00 UTC.` The limit is still not a protocol guarantee.
+- Coin control is always available on the Transfer page; the "Enable coin
+  control" setting is gone.
+- On the Transfer page, Alt+A opens the address book and Alt+P pastes an
+  address, for the recipient row that has, or last had, the focus. "Clear
+  All" no longer has a shortcut. A payment link or agent funding request
+  that arrives while a transfer is being prepared now says `A transfer is
+  already being prepared, so this recipient was not added. Finish or cancel
+  that transfer, then try again.` If the available balance cannot be read,
+  "Use available balance" says so instead of entering 0.
+- Automatic coin selection, in the desktop's Send and in `sendmany`, `send`,
+  `sendall`, `fundrawtransaction` and `vaultcreatefundedpsqt`, now follows
+  the vault's `avoid_reuse` flag, as `sendtoaddress` did. Coins picked by
+  hand are still spent as picked.
+- The desktop's connection icon is now four signal bars: all shaded with no
+  peers, one more lit at each level, and a cross over them when networking is
+  off. The Mine / Mint icon is a Cuckatoo cycle around the Quicksilver mark,
+  and the other icons the desktop still uses are redrawn in the same outline
+  style.
+- `backupvault` now refuses a destination that already exists unless its new
+  `overwrite` argument is true, and returns the backup's absolute path. A
+  replaced file, from the RPC or the desktop, is replaced only after the new
+  copy passes its check. Save dialogs now ask before replacing a file whose
+  name the dialog completes with its extension.
+- Vault archives are now version 2 and keep each transaction's abandoned,
+  conflicted or pending state, so a cancelled transfer is not rebroadcast
+  after a restore. Archives of any size now restore. Version 1 archives still
+  import; 0.1.9 and earlier cannot read a version 2 archive.
+- The vault now overwrites deleted records on disk (SQLite secure delete)
+  and reports a failed write while encrypting or changing the passphrase.
+  Managing Vaults now says that encrypting an existing vault does not
+  guarantee its unencrypted keys are gone from the disk.
+- After a block reorganisation, a vault's pending balance no longer counts
+  coins twice: only the transactions of the most recently disconnected block
+  count, and a kept spend counts only if its own inputs were counted.
+- Secrets are kept out of logs: sensitive values read from `settings.json`,
+  I2P private keys in error messages and SOCKS5 credentials are no longer
+  written to `debug.log`. The console no longer keeps in its history commands
+  that can carry keys or descriptors, such as `createvault`,
+  `importdescriptors` and `exportvaultarchive`. A failed write of
+  `settings.json` is now reported, and Tor and I2P key files are replaced
+  only once the new file is complete.
+- RPC output: `getblockstats` `subsidy` now includes the block's transaction
+  mint allowance; with `-coinstatsindex`, `gettxoutsetinfo` adds
+  `total_subsidy` and `total_mint_allowance`; `getblockheader` reports the
+  block's own `target`; `decodepsqt` shows `"sighash": "DEFAULT"` instead of
+  `""`; transaction results gain `agent_allotment` on a spend co-signed for an
+  allotment; `lastprocessedblock` is left out until the vault has processed a
+  block, instead of stopping the node during `-reindex`.
+- Startup now refuses options it used to accept or misread: `-mocktime` other
+  than 0 outside sandbox, `-cuckatoosolvertimeout` outside 1 to 86400 seconds
+  (default 30), out-of-range `-maxsendbuffer`, `-maxreceivebuffer`,
+  `-bytespersigop` and `-zmqpub*hwm`, `-port=65535` with an onion service,
+  invalid mining options (now before the node reports ready), and ZMQ that was
+  asked for but could not start.
+- Tor: the node now uses a Unix-socket SOCKS listener that Tor reports
+  instead of guessing 127.0.0.1:9050, and recovers its Tor control
+  connection after it drops.
+- Mining with a graphics card: the miner now pauses after a window with no
+  solver or a failed solve instead of retrying at once; a card with a blank
+  name is no longer dropped; a saved card choice is found again by its
+  OpenCL id; a helper that closes its output but keeps running is stopped
+  after 5 seconds; and the desktop's mining status no longer waits behind a
+  card listing.
+- `-maxuploadtarget` now reserves room for one block every 5 minutes, the
+  chain's spacing, instead of every 10.
+- Command-line tools: `quicksilver-cli -generate` now passes on the node's
+  error; `quicksilver-vault create` exits 1 and leaves nothing behind when it
+  fails, and warns that it makes only unencrypted test vaults;
+  `quicksilver-tx sign` signs native P2WSH inputs from `witness_script`;
+  `combinepsqt` keeps proprietary records and sighash types that only a later
+  PSQT carries; `submitblock` refuses hex with trailing bytes.
+- `quicksilver-agent` now counts a peer as sent only after it acknowledges
+  the transaction, refuses outdated header versions, checks its allotment
+  ledger and recovery outputs, names `-allowcputxpow` when it has no solver,
+  and no longer prints `peer_count=` in `status`.
+- Desktop fixes: `0,001` and signed amounts are refused instead of misread;
+  a damaged receive request is skipped instead of closing the app; the
+  receive page offers only address types the vault can hand out; Mask values
+  now covers Home's transfer details and survives a launch without consensus;
+  a transfer note is capped at 4096 bytes as typed; a payment link's label
+  and message lose control and text-direction characters; deleting an
+  address asks first; exported CSV cells that could run as formulas are
+  quoted; Settings accepts a proxy host name and no longer warns of a restart
+  that is not needed; a vault that fails to open at startup, or a refused
+  header store, is now reported; the Linux autostart entry quotes its path.
+- Documentation: the tail-emission page explains that the emission curve is
+  a ceiling, not a schedule; the founding vault page gives its reading at
+  height 20100. Height 20000 was the last block on which the project's
+  miners claimed the block reward; every block they have mined since claims
+  nothing, and a reward that is not claimed is never created. The Frame-B
+  page says where the name comes from; `COPYING` now carries the full
+  Apache-2.0 and OFL-1.1 texts.
 - The REST interface is removed. Every REST answer had an authenticated RPC
   equivalent, and no Quicksilver component used it. The `-rest` option is still
   accepted so that existing configurations start, but it is ignored: the node
@@ -71,6 +213,15 @@ Unreleased changes
   | `/rest/getutxos/...` | `gettxout`, one output per call (`include_relaypool` for the `checkrelaypool` form) |
   | `/rest/relaypool/info.json` | `getrelaypoolinfo` |
   | `/rest/relaypool/contents.json` | `getrawrelaypool` |
+
+- Also removed: the `abandontransaction` RPC and the Ledger's "Abandon
+  transaction" action (a transfer whose anchor expires is still abandoned by
+  the vault); coin control's Bytes row; the HD and private-key status icons;
+  the create-vault dialog's "Disable Private Keys" and "Make Blank Vault"
+  boxes (`createvault` keeps both arguments); the `selectinputs` debug
+  category (`-debug=selectinputs` now stops startup); and, for source builds,
+  macOS support. Building now needs Qt 5.15 or later, and a GUI build without
+  the vault is refused.
 
 Changes in 0.1.9
 ================

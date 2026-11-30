@@ -57,6 +57,8 @@ private:
     void updateTransactionDisplay();
     QString renderTransaction(const PartiallySignedQuicksilverTransaction &psqtx);
     void showStatus(const QString &msg, StatusLevel level);
+    //! Shows why a PSQT was not loaded and offers no action on it.
+    void refuseTransaction(const QString& status);
     void showTransactionStatus(const PartiallySignedQuicksilverTransaction &psqtx);
     QuicksilverUnit displayUnit() const;
 };

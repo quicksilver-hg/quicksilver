@@ -6,9 +6,7 @@
 #ifndef QUICKSILVER_QT_VAULTCONTROLLER_H
 #define QUICKSILVER_QT_VAULTCONTROLLER_H
 
-#include <qt/sendcoinsrecipient.h>
 #include <support/allocators/secure.h>
-#include <sync.h>
 #include <util/translation.h>
 
 #include <functional>
@@ -20,7 +18,6 @@
 #include <QMessageBox>
 #include <QPointer>
 #include <QMutex>
-#include <QProgressDialog>
 #include <QThread>
 #include <QTimer>
 #include <QString>
@@ -57,15 +54,13 @@ class VaultController : public QObject
     void removeAndDeleteVault(VaultModel* vault_model);
 
 public:
-    VaultController(ClientModel& client_model, const PlatformStyle* platform_style, QObject* parent);
     VaultController(interfaces::Node& node, OptionsModel* options_model, const PlatformStyle* platform_style, QObject* parent);
     ~VaultController();
 
     void setClientModel(ClientModel* client_model);
     VaultModel* getOrCreateVault(std::unique_ptr<interfaces::Vault> vault);
 
-    //! Returns all vault names in the vault dir mapped to whether the vault
-    //! is loaded.
+    //! Returns each vault name mapped to its loaded state and database format.
     std::map<std::string, std::pair<bool, std::string>> listVaultDir() const;
 
     void closeVault(VaultModel* vault_model, QWidget* parent = nullptr);
@@ -113,7 +108,7 @@ public:
     //! Plain text listing the startup vaults that did not open; empty when none failed.
     static QString startupLoadNotice(const std::vector<bilingual_str>& failures);
 
-    //! Plain text describing why the thin header store is refused; empty when it is not.
+    //! Plain text notice when the thin header store refresh fails.
     QString thinHeaderNotice() const { return m_thin_header_notice; }
 
 Q_SIGNALS:
@@ -121,8 +116,6 @@ Q_SIGNALS:
     //! The thin header notice changed; empty when the store recovered.
     void thinHeaderNoticeChanged(const QString& notice);
     void vaultRemoved(VaultModel* vault_model);
-
-    void coinsSent(VaultModel* vault_model, SendCoinsRecipient recipient, QByteArray transaction);
 
 private:
     QThread* const m_activity_thread;

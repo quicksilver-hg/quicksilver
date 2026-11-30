@@ -64,6 +64,28 @@ BOOST_FIXTURE_TEST_CASE(txindex_initial_sync, TestChain100Setup)
         } else if (tx_disk->GetHash() != txn.GetHash()) {
             BOOST_ERROR("Read incorrect tx");
         }
+        BOOST_CHECK_EQUAL(block_hash, block.GetHash());
+    }
+
+    // S0373-B-01: a transaction after the coinbase sits at a nonzero offset in its block, and FindTx
+    // returns the containing block's hash as well as the transaction.
+    {
+        // Sandbox test chain: the anchored per-tx proof is checked without a Cuckatoo cycle, as in
+        // mining_anchor_tests and txvalidationcache_tests.
+        const_cast<Consensus::Params&>(Params().GetConsensus()).fTxPowNoCycle = true;
+        const CTransactionRef& input{m_coinbase_txns[0]};
+        const CScript dest{GetScriptForDestination(PKHash(coinbaseKey.GetPubKey()))};
+        CMutableTransaction spend{CreateValidTransaction({input}, {COutPoint{input->GetHash(), 0}}, /*input_height=*/1,
+                                                         {coinbaseKey}, {CTxOut{input->vout[0].nValue, dest}})};
+        WITH_LOCK(::cs_main, ProveTxPowForTest(spend, *Assert(m_node.chainman->ActiveChain().Tip()), Params().GetConsensus()));
+        const CTransaction spend_tx{spend};
+        const CBlock block{CreateAndProcessBlock({spend}, dest)};
+        BOOST_REQUIRE_EQUAL(block.vtx.size(), 2U);
+        BOOST_REQUIRE(block.vtx[1]->GetHash() == spend_tx.GetHash());
+        BOOST_CHECK(txindex.BlockUntilSyncedToCurrentChain());
+        BOOST_REQUIRE(txindex.FindTx(spend_tx.GetHash(), block_hash, tx_disk));
+        BOOST_CHECK(tx_disk->GetWitnessHash() == spend_tx.GetWitnessHash());
+        BOOST_CHECK_EQUAL(block_hash, block.GetHash());
     }
 
     // It is not safe to stop and destroy the index until it finishes handling

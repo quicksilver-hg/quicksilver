@@ -18,8 +18,11 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
+#include <chrono>
 #include <optional>
 #include <string>
+#include <vector>
 
 using namespace std::literals;
 using node::NodeContext;
@@ -449,13 +452,17 @@ BOOST_AUTO_TEST_CASE(getaddr_unfiltered)
     CNetAddr source = ResolveIP("250.1.2.1");
     BOOST_CHECK(addrman->Add({addr1, addr2}, source));
 
-    // Set time on this addr so isTerrible = false
+    // Set time on this addr so isTerrible = false. It has never succeeded (a
+    // previously successful address is the case below).
     CAddress addr3 = CAddress(ResolveService("250.251.2.3", 9998), NODE_NONE);
     addr3.nTime = Now<NodeSeconds>();
-    addrman->Good(addr3, /*time=*/Now<NodeSeconds>());
+    // addr3 is not in addrman yet, so this Good() records no success for it. It
+    // does move addrman's last-good time, and that is what lets each of the
+    // failures below count (one per later Good()); without it only the first does.
+    BOOST_CHECK(!addrman->Good(addr3, /*time=*/Now<NodeSeconds>()));
     BOOST_CHECK(addrman->Add({addr3}, source));
     // The time is set, but after ADDRMAN_RETRIES unsuccessful attempts not
-    // retried in the last minute, this addr should be isTerrible = true
+    // retried in the last minute, this never-successful addr should be isTerrible = true
     for (size_t i = 0; i < 3; ++i) {
         addrman->Attempt(addr3, /*fCountFailure=*/true, /*time=*/Now<NodeSeconds>() - 61s);
     }
@@ -464,6 +471,46 @@ BOOST_AUTO_TEST_CASE(getaddr_unfiltered)
     BOOST_CHECK_EQUAL(addrman->GetAddr(/*max_addresses=*/0, /*max_pct=*/0, /*network=*/std::nullopt).size(), 1U);
     // Unfiltered GetAddr should return all addrs
     BOOST_CHECK_EQUAL(addrman->GetAddr(/*max_addresses=*/0, /*max_pct=*/0, /*network=*/std::nullopt, /*filtered=*/false).size(), 3U);
+}
+
+BOOST_AUTO_TEST_CASE(addrman_getaddr_drops_a_once_good_address_after_max_failures)
+{
+    // A previously successful address becomes terrible after ADDRMAN_MAX_FAILURES (10)
+    // counted failures, but only once its last success is more than ADDRMAN_MIN_FAIL
+    // (a week) old. A failure counts once per later Good() anywhere in addrman, so
+    // each failure here follows a Good() of a second, healthy address.
+    const NodeSeconds now{std::chrono::seconds{1'800'000'000}};
+    SetMockTime(now.time_since_epoch());
+    const auto filtered_after = [&](std::chrono::seconds last_success_age, int failures) {
+        auto addrman = std::make_unique<AddrMan>(EMPTY_NETGROUPMAN, DETERMINISTIC, GetCheckRatio(m_node));
+        CAddress once_good{ResolveService("250.252.2.4", 9555), NODE_NONE};
+        once_good.nTime = now;
+        CAddress healthy{ResolveService("250.253.2.5", 9555), NODE_NONE};
+        healthy.nTime = now;
+        const CNetAddr source{ResolveIP("250.1.2.1")};
+        BOOST_REQUIRE(addrman->Add({once_good, healthy}, source));
+        NodeSeconds t{now - last_success_age};
+        BOOST_REQUIRE(addrman->Good(once_good, t));
+        for (int i = 0; i < failures; ++i) {
+            addrman->Good(healthy, t += 1min);
+            addrman->Attempt(once_good, /*fCountFailure=*/true, t += 1min);
+        }
+        BOOST_REQUIRE(now - t > 1min); // last tried more than a minute ago
+        std::vector<std::string> got;
+        for (const auto& a : addrman->GetAddr(/*max_addresses=*/0, /*max_pct=*/0, /*network=*/std::nullopt)) {
+            got.push_back(a.ToStringAddrPort());
+        }
+        std::sort(got.begin(), got.end());
+        return got;
+    };
+    const std::vector<std::string> both{"250.252.2.4:9555", "250.253.2.5:9555"};
+    const std::vector<std::string> healthy_only{"250.253.2.5:9555"};
+
+    BOOST_CHECK(filtered_after(8 * 24h, 9) == both);
+    BOOST_CHECK(filtered_after(8 * 24h, 10) == healthy_only);
+    // The same ten failures within a week of the last success are tolerated.
+    BOOST_CHECK(filtered_after(6 * 24h, 10) == both);
+    SetMockTime(0s);
 }
 
 BOOST_AUTO_TEST_CASE(caddrinfo_get_tried_bucket_legacy)
@@ -966,7 +1013,7 @@ BOOST_AUTO_TEST_CASE(addrman_evictionworks)
     BOOST_CHECK_EQUAL(addrman->SelectTriedCollision().first.ToStringAddrPort(), "250.1.1.36:0");
 
     // Eviction is also successful if too much time has passed since last try
-    SetMockTime(GetTime() + 4 * 60 *60);
+    SetMockTime(GetTime<std::chrono::seconds>() + 4h);
     addrman->ResolveCollisions();
     BOOST_CHECK(addrman->SelectTriedCollision().first.ToStringAddrPort() == "[::]:0");
     //Now 19 is in tried again, and 36 back to new

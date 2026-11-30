@@ -11,10 +11,8 @@
 
 #include <consensus/amount.h>
 
-#include <QObject>
+#include <QList>
 #include <QString>
-
-class SendCoinsRecipient;
 
 /** Data model for a vaultmodel transaction. */
 class VaultModelTransaction

@@ -63,7 +63,6 @@ public:
     bool addView(VaultView* vaultView);
     void setCurrentVault(VaultModel* vault_model);
     void removeVault(VaultModel* vault_model);
-    void removeAllVaults();
 
     bool handlePaymentRequest(const SendCoinsRecipient& recipient);
 
@@ -107,7 +106,7 @@ Q_SIGNALS:
     void miningStatusUpdated(const interfaces::MiningStatus& status);
 
 private:
-    PageStack* vaultStack;
+    PageStack* vaultStack{nullptr};
     DesktopLaunchPage* m_launch_page{nullptr};
     ConsensusReviewPage* m_consensus_review_page{nullptr};
     NetworkPage* m_network_page{nullptr};
@@ -127,9 +126,8 @@ private:
     bool m_consensus_start_failed{false};
     bool m_consensus_tor_missing{false};
     bool m_privacy{false};
-    bool m_vault_runtime_available{false};
 
-    const PlatformStyle *platformStyle;
+    const PlatformStyle* platformStyle{nullptr};
 
     QSize m_size_hint;
 
@@ -181,7 +179,7 @@ public Q_SLOTS:
     void gotoNetworkStatusPage();
     /** Switch to request page */
     void gotoReceiveCoinsPage();
-    /** Switch to transfer page */
+    /** Switch to the current vault's transfer page, or to the vault chooser when none is open. */
     void gotoSendCoinsPage(QString addr = "");
     /** Apply the global balance privacy mode to launch-surface summaries */
     void setPrivacy(bool privacy);
@@ -200,8 +198,6 @@ public Q_SLOTS:
     void backupVault();
     /** Change encrypted vault passphrase */
     void changePassphrase();
-    /** Ask for passphrase to unlock vault temporarily */
-    void unlockVault();
 
     /** Show used sending addresses */
     void usedSendingAddresses();

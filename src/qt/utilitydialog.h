@@ -7,11 +7,16 @@
 #define QUICKSILVER_QT_UTILITYDIALOG_H
 
 #include <QDialog>
+#include <QString>
 #include <QWidget>
 
 QT_BEGIN_NAMESPACE
 class QMainWindow;
 QT_END_NAMESPACE
+
+/** The licence text as HTML: escaped, with each <https://...> made a link and
+ *  each newline a break. */
+QString LicenseTextToHtml(const QString& license);
 
 namespace Ui {
     class HelpMessageDialog;
@@ -32,9 +37,6 @@ public:
 private:
     Ui::HelpMessageDialog *ui;
     QString text;
-
-private Q_SLOTS:
-    void on_okButton_accepted();
 };
 
 

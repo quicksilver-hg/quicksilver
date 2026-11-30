@@ -162,6 +162,7 @@ void SimulationTest(CCoinsView* base, bool fake_best_block)
     bool missed_an_entry = false;
     bool uncached_an_entry = false;
     bool flushed_without_erase = false;
+    bool added_without_possible_overwrite = false;
 
     // A simple map to track what we expect the cache stack to represent.
     std::map<COutPoint, Coin> result;
@@ -207,6 +208,10 @@ void SimulationTest(CCoinsView* base, bool fake_best_block)
             }
 
             if (m_rng.randrange(5) == 0 || coin.IsSpent()) {
+                // Overwrite intent comes from the state before this add: a coin the
+                // stack holds unspent must be overwritten, a spent or absent one may
+                // be added either way, so both values reach spendable adds.
+                const bool was_unspent = !coin.IsSpent();
                 Coin newcoin;
                 newcoin.out.nValue = RandMoney(m_rng);
                 newcoin.nHeight = 1;
@@ -222,7 +227,8 @@ void SimulationTest(CCoinsView* base, bool fake_best_block)
                     (coin.IsSpent() ? added_an_entry : updated_an_entry) = true;
                     coin = newcoin;
                 }
-                bool is_overwrite = !coin.IsSpent() || m_rng.rand32() & 1;
+                const bool is_overwrite = was_unspent || m_rng.rand32() & 1;
+                if (!is_overwrite && !newcoin.out.scriptPubKey.IsUnspendable()) added_without_possible_overwrite = true;
                 stack.back()->AddCoin(COutPoint(txid, 0), std::move(newcoin), is_overwrite);
             } else {
                 // Spend the coin.
@@ -300,6 +306,7 @@ void SimulationTest(CCoinsView* base, bool fake_best_block)
     BOOST_CHECK(reached_4_caches);
     BOOST_CHECK(added_an_entry);
     BOOST_CHECK(added_an_unspendable_entry);
+    BOOST_CHECK(added_without_possible_overwrite);
     BOOST_CHECK(removed_an_entry);
     BOOST_CHECK(updated_an_entry);
     BOOST_CHECK(found_an_entry);
@@ -342,6 +349,11 @@ UtxoData::iterator FindRandomFrom(const std::set<COutPoint> &utxoSet) {
 // random txs are created and UpdateCoins is used to update the cache stack
 // In particular it is tested that spending a duplicate coinbase tx
 // has the expected effect (the other duplicate is overwritten at all cache levels)
+//
+// The duplicate coinbase is a synthetic cache scenario, not a block Quicksilver can
+// connect: ConnectBlock refuses any transaction that would overwrite an unspent
+// output, from genesis on, with no historical exceptions. The test calls
+// UpdateCoins directly, below that guard, to keep the cache's overwrite path covered.
 BOOST_FIXTURE_TEST_CASE(updatecoins_simulation_test, UpdateTest)
 {
     SeedRandomForTest(SeedRand::ZEROS);

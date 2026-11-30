@@ -14,7 +14,7 @@ Before starting this tutorial, start the Quicksilver node in sandbox mode.
 
 This tutorial also uses the default WPKH derivation path to get the qpubs.
 
-At the time of writing, there is no way to extract a specific path from vaults in Quicksilver. For this, an external signer/qpub can be used.
+At the time of writing, there is no way to extract a specific path from vaults in Quicksilver. For this, a qpub exported from another tool can be used.
 
 ## 1.1 Basic Multisig Workflow
 

@@ -15,7 +15,8 @@ release series.
 - `quicksilver-daemon` is the headless full node.
 - `quicksilver-cli` sends RPC commands to a running node.
 - `quicksilver-agent` is the experimental thin agent client. Its limits are
-  client-side guardrails, not protocol-enforced spending guarantees; read the
+  guardrails checked by the agent, and the daily limit also by your vault; they
+  are not protocol-enforced spending guarantees; read the
   [v1 scope](design/v1-scope.md) before using it.
 
 The remaining command-line programs are described in
@@ -52,7 +53,8 @@ nothing fails and nothing warns:
   OK. That describes what happens *after* the step below, not on OK.
 - The main window then opens with **Consensus** shown as *Optional* and not
   running. No node has started, no peer has been dialled, no Tor has been
-  launched, and there is no `debug.log` in the network's datadir yet.
+  launched. Quicksilver writes its own log to `debug.log` in the network's
+  datadir, but no node has written to it yet.
 - Until you enable it, the **Node window** described under
   [Check node health](#check-node-health) reports `N/A` in every field —
   including Client version and Datadir. That is the opt-in being off, not a

@@ -235,10 +235,23 @@ void AddressBookPage::on_deleteAddress_clicked()
         return;
 
     QModelIndexList indexes = table->selectionModel()->selectedRows();
-    if(!indexes.isEmpty())
-    {
-        table->model()->removeRow(indexes.at(0).row());
-    }
+    if (indexes.isEmpty()) return;
+
+    // Deleting a saved address cannot be undone, so ask first (S0214-C-04).
+    const QPersistentModelIndex row{indexes.at(0)};
+    const QString address = row.sibling(row.row(), AddressTableModel::Address).data(Qt::EditRole).toString();
+    auto* box = new QMessageBox(QMessageBox::Question, tr("Delete address"),
+        //: %1 is the saved address. The delete cannot be undone.
+        tr("Delete the saved address %1? This cannot be undone.").arg(address),
+        QMessageBox::Yes | QMessageBox::Cancel, this);
+    box->setObjectName(QStringLiteral("addressBookDeleteConfirm"));
+    box->setTextFormat(Qt::PlainText);
+    box->setDefaultButton(QMessageBox::Cancel);
+    connect(box, &QMessageBox::finished, this, [this, row](int result) {
+        if (result != QMessageBox::Yes || !row.isValid()) return;
+        ui->tableView->model()->removeRow(row.row());
+    });
+    GUIUtil::ShowModalDialogAsynchronously(box);
 }
 
 void AddressBookPage::selectionChanged()
@@ -276,7 +289,12 @@ void AddressBookPage::done(int retval)
 {
     QTableView *table = ui->tableView;
     if(!table->selectionModel() || !table->model())
+    {
+        // With no model nothing can be chosen; close rather than ignore the
+        // button (S0214-C-03).
+        QDialog::done(Rejected);
         return;
+    }
 
     // Figure out which address was selected, and return it
     QModelIndexList indexes = table->selectionModel()->selectedRows(AddressTableModel::Address);
@@ -304,12 +322,13 @@ void AddressBookPage::on_exportButton_clicked()
             See: https://en.wikipedia.org/wiki/Comma-separated_values. */
         tr("Comma separated file") + QLatin1String(" (*.csv)"),
         [self](const QString& filename) {
-            if (!self || filename.isEmpty()) return;
+            // No model, no list to export (S0214-C-03).
+            if (!self || !self->proxyModel || filename.isEmpty()) return;
 
             CSVModelWriter writer(filename);
             writer.setModel(self->proxyModel);
-            writer.addColumn("Label", AddressTableModel::Label, Qt::EditRole);
-            writer.addColumn("Address", AddressTableModel::Address, Qt::EditRole);
+            writer.addColumn(self->tr("Label"), AddressTableModel::Label, Qt::EditRole);
+            writer.addColumn(self->tr("Address"), AddressTableModel::Address, Qt::EditRole);
 
             if(!writer.write()) {
                 auto* box = new QMessageBox(QMessageBox::Critical, self->tr("Exporting Failed"),

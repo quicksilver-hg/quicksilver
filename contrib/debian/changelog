@@ -1,10 +1,16 @@
-quicksilver (0.1.10-1) UNRELEASED; urgency=low
+quicksilver (0.1.10-1) unstable; urgency=low
 
-  * Development series after the 0.1.9 release. Not a release: the 0.1.9 tag
-    is what a release build identifies itself as, and this tree carries work
-    that has not been tagged.
+  * Quicksilver 0.1.10: a new desktop keeps the full chain by default, and a
+    pruned node now keeps and serves about a week of blocks; main now carries
+    trust anchors, and the miner on main waits until it has caught up with
+    its peers; quitting or unloading a vault during a transfer's proof of
+    work now stops it cleanly; and the node warns if the bundled Tor stops.
+    Height 20000 was the last block on which the project's miners claimed
+    the block reward; every block they have mined since claims nothing, and
+    a reward that is not claimed is never created.
+    Ubuntu 22.04, Ubuntu 24.04 and Windows x64, from public tag v0.1.10.
 
- -- The Quicksilver developers <quicksilver.maintainers@gmail.com>  Sun, 15 Nov 2026 00:00:00 +0000
+ -- The Quicksilver developers <quicksilver.maintainers@gmail.com>  Mon, 30 Nov 2026 03:00:00 -0500
 
 quicksilver (0.1.9-1) unstable; urgency=low
 

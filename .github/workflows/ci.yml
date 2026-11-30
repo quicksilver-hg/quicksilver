@@ -407,3 +407,36 @@ jobs:
 
       - name: Configure, build quicksilver, and run the COPY-relocation check
         run: ./ci/lto-qt-copy-reloc.sh
+
+  # F-711. The documented node-only build (doc/build-unix.md) is the only
+  # configuration that compiles src/dummyvault.cpp. Same configure as the
+  # release gate's node-only leg. No ccache: like the LTO job, one build per run.
+  node-only:
+    name: 'Node-only (ENABLE_VAULT=OFF, BUILD_GUI=OFF)'
+    runs-on: ubuntu-24.04
+    if: ${{ vars.SKIP_BRANCH_PUSH != 'true' || github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install node build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install clang-20 build-essential cmake pkgconf libevent-dev libboost-dev libsqlite3-dev -y
+
+      - name: Configure
+        run: |
+          cmake -S . -B build-nodeonly -DCMAKE_C_COMPILER=clang-20 -DCMAKE_CXX_COMPILER=clang++-20 -DCMAKE_BUILD_TYPE=RelWithDebInfo -DWERROR=ON -DWITH_CCACHE=OFF -DENABLE_VAULT=OFF -DBUILD_GUI=OFF
+          grep -q '^ENABLE_VAULT:BOOL=OFF$' build-nodeonly/CMakeCache.txt
+
+      - name: Build
+        run: |
+          cmake --build build-nodeonly -j $(nproc)
+          # The job exists to compile it; fail if it was not.
+          test -n "$(find build-nodeonly -name 'dummyvault.cpp.o' -print -quit)"
+
+      - name: Run test suite
+        run: ctest --test-dir build-nodeonly -j $(nproc) --output-on-failure

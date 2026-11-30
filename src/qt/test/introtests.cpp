@@ -16,12 +16,14 @@
 #include <util/fs.h>
 
 #include <fstream>
+#include <optional>
 
 #include <QCheckBox>
 #include <QDialogButtonBox>
 #include <QPushButton>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QLabel>
 #include <QMessageBox>
 #include <QRegularExpression>
@@ -624,6 +626,91 @@ void IntroTests::chainSetOnlyInTheConfigFileSelectsTheProbedNetwork()
         args->ForceSetArg("-conf", "other.conf");
         QCOMPARE(Intro::ChainTypeForDataDir(*args, datadir), ChainType::SANDBOX);
     }
+}
+
+//! S0292-C-04: datadirExistenceIsNotTheFirstRunQuestion covers the truth table only.
+//! This drives showIfNeeded itself, so the input it feeds that table is checked too:
+//! "this desktop has been set up" is the presence of strDataDir in QSettings, not the
+//! existence of the directory.
+void IntroTests::firstRunQuestionComesFromTheSavedDataDirSetting()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const fs::path root{GUIUtil::QStringToPath(temp.path())};
+    const fs::path configured{root / "configured"};
+    fs::create_directories(configured);
+
+    // Point the default data directory into the temporary tree. HOME decides it on
+    // POSIX; elsewhere (Windows: %LOCALAPPDATA%\Quicksilver) it stays where it is and
+    // is only read, never created.
+    const bool had_home{qEnvironmentVariableIsSet("HOME")};
+    const QByteArray old_home{qgetenv("HOME")};
+    qputenv("HOME", QFile::encodeName(GUIUtil::PathToQString(root / "home")));
+    const fs::path default_dir{GUIUtil::QStringToPath(GUIUtil::getDefaultDataDirectory())};
+    if (default_dir == root / "home" / ".quicksilver") fs::create_directories(default_dir);
+    // The unconfigured half separates "never set up" from "directory missing" only
+    // when the default directory exists. Where HOME does not move it and it is
+    // absent, the dialog would open for the missing directory alone, so that half
+    // proves nothing there and is skipped.
+    const bool default_dir_exists{fs::exists(default_dir)};
+
+    QSettings settings;
+    const QVariant saved = settings.value("strDataDir");
+    const QVariant saved_reset = settings.value("fReset");
+    settings.remove("fReset");
+    const auto saved_datadir = gArgs.GetArg("-datadir");
+    gArgs.ForceSetArg("-datadir", "");
+    const ChainType saved_chain = Params().GetChainType();
+
+    // Runs showIfNeeded and cancels any dialog it opens.
+    const auto show_if_needed = [&](bool& shown) {
+        QTimer driver;
+        connect(&driver, &QTimer::timeout, [&] {
+            if (auto* intro = qobject_cast<Intro*>(QApplication::activeModalWidget())) intro->reject();
+        });
+        driver.start(10);
+        std::optional<int64_t> prune;
+        const bool accepted = Intro::showIfNeeded(shown, prune);
+        driver.stop();
+        return accepted;
+    };
+
+    // Set up before, and the directory it names is there: no dialog.
+    settings.setValue("strDataDir", GUIUtil::PathToQString(configured));
+    settings.sync();
+    bool shown_configured{true};
+    const bool accepted_configured = show_if_needed(shown_configured);
+
+    // Never set up, though the default directory exists (F-123): the dialog opens,
+    // and cancelling it ends start-up.
+    settings.remove("strDataDir");
+    settings.sync();
+    bool shown_unconfigured{false};
+    bool accepted_unconfigured{true};
+    bool wrote_setting{true};
+    if (default_dir_exists) {
+        accepted_unconfigured = show_if_needed(shown_unconfigured);
+        wrote_setting = settings.contains("strDataDir");
+    }
+
+    SelectParams(saved_chain);
+    if (saved_datadir) gArgs.ForceSetArg("-datadir", *saved_datadir);
+    else gArgs.LockSettings([](common::Settings& s) { s.forced_settings.erase("datadir"); });
+    if (saved.isValid()) settings.setValue("strDataDir", saved);
+    else settings.remove("strDataDir");
+    if (saved_reset.isValid()) settings.setValue("fReset", saved_reset);
+    if (had_home) qputenv("HOME", old_home);
+    else qunsetenv("HOME");
+
+    QVERIFY(!shown_configured);
+    QVERIFY(accepted_configured);
+    if (!default_dir_exists) {
+        QSKIP("Unconfigured half skipped: on this platform (Windows) HOME does not move the "
+              "default data directory, and it does not exist on this host");
+    }
+    QVERIFY(shown_unconfigured);
+    QVERIFY(!accepted_unconfigured);
+    QVERIFY(!wrote_setting);
 }
 
 //! S0225-C-06: -prune given to this run locks the box, so no choice is made in the

@@ -14,6 +14,7 @@
 #include <common/init.h>
 #include <common/system.h>
 #include <init.h>
+#include <init/common.h>
 #include <interfaces/handler.h>
 #include <interfaces/init.h>
 #include <interfaces/node.h>
@@ -471,6 +472,9 @@ QString QuicksilverApplication::noDisplayMessageForTesting(bool daemon_available
 bool QuicksilverApplication::baseInitialize()
 {
     if (!node().baseInitialize()) return false;
+    // F-716: AppInitMain starts the logger, and without consensus it does not
+    // run, so open debug.log here.
+    if (!ConsensusEnabledOnThisDesktop() && !startVaultOnlyLogging()) return false;
 #ifdef ENABLE_VAULT
     // A persisted consensus opt-in means AppInitMain owns startup vault loading.
     // Creating the GUI controller here would race it by opening the same SQLite
@@ -549,21 +553,28 @@ void QuicksilverApplication::setRestartLauncherForTesting(std::function<bool(con
     m_restart_launcher = std::move(launcher);
 }
 
-void QuicksilverApplication::startPersistedConsensus()
+bool QuicksilverApplication::startVaultOnlyLogging()
+{
+    return init::StartLogging(gArgs);
+}
+
+bool QuicksilverApplication::startPersistedConsensus()
 {
 #ifdef ENABLE_VAULT
     if (window && LaunchOpensVaultOnly(gArgs, tor::LocateBundledTor)) {
-        // baseInitialize() left the vault to AppInitMain because consensus was
-        // on; nothing will start it now, so the desktop opens its vault itself.
+        // baseInitialize() left the vault and the logger to AppInitMain because
+        // consensus was on; nothing will start them now, so the desktop does.
         delete m_splash;
         m_splash = nullptr;
+        if (!startVaultOnlyLogging()) return false;
         createVaultController();
         showWindow();
         window->markConsensusTorMissing();
-        return;
+        return true;
     }
 #endif // ENABLE_VAULT
     requestInitialize();
+    return true;
 }
 
 void QuicksilverApplication::requestInitialize()
@@ -577,7 +588,6 @@ void QuicksilverApplication::requestInitialize()
 
 void QuicksilverApplication::showWindow()
 {
-    assert(window);
     if (m_window_shown) return;
     m_window_shown = true;
 
@@ -1164,7 +1174,8 @@ int GuiMain(int argc, char* argv[])
         // so the GUI thread won't be held up.
         if (app.baseInitialize()) {
             if (consensus_enabled) {
-                app.startPersistedConsensus();
+                // A dialog with detailed error will have been shown by InitError()
+                if (!app.startPersistedConsensus()) return EXIT_FAILURE;
             } else {
                 app.showWindow();
             }

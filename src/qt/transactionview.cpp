@@ -13,7 +13,6 @@
 #include <qt/guiutil.h>
 #include <qt/ledgerrows.h>
 #include <qt/optionsmodel.h>
-#include <qt/platformstyle.h>
 #include <qt/transactiondescdialog.h>
 #include <qt/transactionfilterproxy.h>
 #include <qt/transactionrecord.h>
@@ -23,7 +22,6 @@
 #include <node/interface_ui.h>
 
 #include <algorithm>
-#include <chrono>
 #include <optional>
 
 #include <QApplication>
@@ -37,7 +35,6 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QPoint>
-#include <QScrollBar>
 #include <QSettings>
 #include <QShowEvent>
 #include <QPointer>
@@ -47,8 +44,8 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
-TransactionView::TransactionView(const PlatformStyle *platformStyle, QWidget *parent)
-    : QWidget(parent), m_platform_style{platformStyle}
+TransactionView::TransactionView(QWidget* parent)
+    : QWidget(parent)
 {
     // Build filter row
     setContentsMargins(14, 14, 14, 14);
@@ -123,7 +120,7 @@ TransactionView::TransactionView(const PlatformStyle *platformStyle, QWidget *pa
     panel.body->addLayout(hlayout);
     panel.body->addWidget(createDateRangeWidget());
     panel.body->addWidget(transactionView, 1);
-    // What a bracketed amount and the clock mean, said once on the page.
+    // Explain the pending and maturing states below the table.
     auto* legend = new QLabel(tr("Pending and Maturing amounts are not spendable yet: a pending transfer is waiting for a block, and a maturing mining reward is still maturing. Point at a row's state for its details."), panel.frame);
     legend->setObjectName(QStringLiteral("transactionLedgerLegend"));
     legend->setProperty("class", QStringLiteral("benchNote"));
@@ -171,7 +168,7 @@ TransactionView::TransactionView(const PlatformStyle *platformStyle, QWidget *pa
     contextMenu->addAction(tr("Copy full transaction &details"), this, &TransactionView::copyTxPlainText);
     contextMenu->addAction(tr("&Show transaction details"), this, &TransactionView::showDetails);
     contextMenu->addSeparator();
-    contextMenu->addAction(tr("&Edit address label"), this, &TransactionView::editLabel);
+    editLabelAction = contextMenu->addAction(tr("&Edit address label"), this, &TransactionView::editLabel);
 
     connect(dateWidget, qOverload<int>(&QComboBox::activated), this, &TransactionView::chooseDate);
     connect(typeWidget, qOverload<int>(&QComboBox::activated), this, &TransactionView::chooseType);
@@ -210,7 +207,6 @@ void TransactionView::setModel(VaultModel *_model)
         transactionProxyModel->setSourceModel(_model->getTransactionTableModel());
         transactionProxyModel->setDynamicSortFilter(true);
         transactionProxyModel->setSortCaseSensitivity(Qt::CaseInsensitive);
-        transactionProxyModel->setFilterCaseSensitivity(Qt::CaseInsensitive);
         transactionProxyModel->setSortRole(Qt::EditRole);
         // The rows read as on Home: state word, friendly date with the state
         // dot, label, signed amount. Sorting and filtering stay underneath.
@@ -220,6 +216,7 @@ void TransactionView::setModel(VaultModel *_model)
             m_ledger_rows->setDisplay(options->getDisplayUnit(), /*privacy=*/false);
             connect(options, &OptionsModel::displayUnitChanged, m_ledger_rows, [this, options] {
                 m_ledger_rows->setDisplay(options->getDisplayUnit(), /*privacy=*/false);
+                changedAmount();
             });
         }
         transactionView->setModel(m_ledger_rows);
@@ -291,14 +288,6 @@ void TransactionView::fitColumns()
         if (transactionView->columnWidth(column) < content(column)) transactionView->setColumnWidth(column, content(column));
     }
     transactionView->setColumnWidth(TransactionTableModel::Amount, content(TransactionTableModel::Amount));
-}
-
-void TransactionView::changeEvent(QEvent* e)
-{
-    if (e->type() == QEvent::PaletteChange) {
-    }
-
-    QWidget::changeEvent(e);
 }
 
 void TransactionView::chooseDate(int idx)
@@ -414,17 +403,14 @@ void TransactionView::exportClicked()
 
 void TransactionView::contextualMenu(const QPoint &point)
 {
-    QModelIndex index = transactionView->indexAt(point);
-    QModelIndexList selection = transactionView->selectionModel()->selectedRows(0);
-    if (selection.empty())
-        return;
+    const QModelIndex index = transactionView->indexAt(point);
+    if (!index.isValid()) return;
 
+    transactionView->selectionModel()->setCurrentIndex(index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
     copyAddressAction->setEnabled(GUIUtil::hasEntryData(transactionView, 0, TransactionTableModel::AddressRole));
     copyLabelAction->setEnabled(GUIUtil::hasEntryData(transactionView, 0, TransactionTableModel::LabelRole));
-
-    if (index.isValid()) {
-        GUIUtil::PopupMenu(contextMenu, transactionView->viewport()->mapToGlobal(point));
-    }
+    editLabelAction->setEnabled(copyAddressAction->isEnabled());
+    GUIUtil::PopupMenu(contextMenu, transactionView->viewport()->mapToGlobal(point));
 }
 
 void TransactionView::copyAddress()
@@ -574,16 +560,6 @@ void TransactionView::dateRangeChanged()
             GUIUtil::StartOfDay(dateTo->date()).addDays(1));
 }
 
-void TransactionView::focusTransaction(const QModelIndex &idx)
-{
-    if(!transactionProxyModel)
-        return;
-    QModelIndex targetIdx = m_ledger_rows->mapFromSource(transactionProxyModel->mapFromSource(idx));
-    transactionView->scrollTo(targetIdx);
-    transactionView->setCurrentIndex(targetIdx);
-    transactionView->setFocus();
-}
-
 void TransactionView::focusTransaction(const uint256& txid)
 {
     if (!transactionProxyModel)
@@ -610,7 +586,7 @@ void TransactionView::focusTransaction(const uint256& txid)
     }
 }
 
-// Need to override default Ctrl+C action for amount as default behaviour is just to copy DisplayRole text
+// Copy the full transaction details instead of the focused cell.
 bool TransactionView::eventFilter(QObject *obj, QEvent *event)
 {
     if (event->type() == QEvent::KeyPress)

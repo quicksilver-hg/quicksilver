@@ -85,6 +85,8 @@ CASE_END = re.compile(r"^\}")
 # every shape the solver contract has needed so far, in both dialects.
 # --------------------------------------------------------------------------
 ALLOWED_WHOLE = {
+    # -- GAP: creating a directory symlink on Windows needs SeCreateSymbolicLinkPrivilege or Developer Mode (S0206-C-01).
+    ("src/vault/test/init_tests.cpp", "vaultinit_verify_vaultdir_symlink_is_canonicalised"): "GAP: a Windows directory symlink needs SeCreateSymbolicLinkPrivilege, which a test run need not hold",
     # -- GAP: /dev/full is a Linux device; Windows still needs a native failed-write fixture.
     ("src/test/settings_tests.cpp", "WriteFailureKeepsOldFile"): "GAP: /dev/full write failure has no Windows device equivalent",
     ("src/test/settings_tests.cpp", "WriteFailureReported"): "GAP: /dev/full write failure has no Windows device equivalent",
@@ -98,6 +100,10 @@ ALLOWED_WHOLE = {
     ("src/test/util_tests.cpp", "utf16_invalid_utf8_throws"): "BENIGN: exercises the Win32 UTF-8/UTF-16 conversion API",
     ("src/test/util_tests.cpp", "utf16_supplementary_round_trip"): "BENIGN: exercises the Win32 UTF-8/UTF-16 conversion API",
     ("src/test/util_tests.cpp", "utf16_unpaired_surrogate_throws"): "BENIGN: exercises the Win32 UTF-8/UTF-16 conversion API",
+    ("src/test/util_tests.cpp", "utf16_overlong_and_encoded_surrogate_throw"): "BENIGN: exercises the Win32 UTF-8/UTF-16 conversion API",
+    ("src/test/util_tests.cpp", "utf16_lone_low_surrogate_throws"): "BENIGN: exercises the Win32 UTF-8/UTF-16 conversion API",
+    ("src/test/util_tests.cpp", "utf16_embedded_nul_round_trip"): "BENIGN: exercises the Win32 UTF-8/UTF-16 conversion API",
+    ("src/test/util_coverage_tests.cpp", "win32_error_string_format"): "BENIGN: Win32ErrorString exists only on Windows",
     ("src/test/getarg_tests.cpp", "win_argv_valid_unicode_converts"): "BENIGN: exercises the Win32 command-line UTF-16 conversion, which exists only on Windows",
     ("src/test/getarg_tests.cpp", "win_argv_trailing_lone_high_names_argument_2"): "BENIGN: an unpaired UTF-16 surrogate is refused only on Windows, where the command line is wide",
     ("src/test/getarg_tests.cpp", "win_argv_lone_low_names_argument_1"): "BENIGN: an unpaired UTF-16 surrogate is refused only on Windows, where the command line is wide",

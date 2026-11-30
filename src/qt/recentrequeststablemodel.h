@@ -8,6 +8,8 @@
 
 #include <qt/sendcoinsrecipient.h>
 
+#include <cstdint>
+#include <limits>
 #include <string>
 
 #include <QAbstractTableModel>
@@ -21,17 +23,52 @@ class RecentRequestEntry
 public:
     RecentRequestEntry() : nVersion(RecentRequestEntry::CURRENT_VERSION) {}
 
-    static const int CURRENT_VERSION = 1;
+    //! Version 1 stored the date as 32-bit unsigned seconds, which wraps on
+    //! 2106-02-07. Version 2 keeps that slot, written clamped to the uint32_t
+    //! range, and appends the int64_t seconds after the recipient, so an older
+    //! reader still parses the record and ignores the trailing bytes (F-709).
+    static const int CURRENT_VERSION = 2;
+    //! The version the record was read as. A version 1 record keeps 1 here and is
+    //! written as CURRENT_VERSION only when it is next saved.
     int nVersion;
     int64_t id{0};
     QDateTime date;
     SendCoinsRecipient recipient;
 
+    //! The date as a version 1 reader sees it: seconds clamped to uint32_t.
+    static uint32_t ClampedDateV1(int64_t secs)
+    {
+        if (secs < 0) return 0;
+        if (secs > int64_t{std::numeric_limits<uint32_t>::max()}) return std::numeric_limits<uint32_t>::max();
+        return static_cast<uint32_t>(secs);
+    }
+
     SERIALIZE_METHODS(RecentRequestEntry, obj) {
-        unsigned int date_timet;
-        SER_WRITE(obj, date_timet = obj.date.toSecsSinceEpoch());
-        READWRITE(obj.nVersion, obj.id, date_timet, obj.recipient);
-        SER_READ(obj, obj.date = QDateTime::fromSecsSinceEpoch(date_timet));
+        // Every write is CURRENT_VERSION; a read takes the stored version.
+        int version{CURRENT_VERSION};
+        uint32_t date_v1{0};
+        int64_t date_secs{0};
+        SER_WRITE(obj, date_secs = obj.date.toSecsSinceEpoch());
+        SER_WRITE(obj, date_v1 = ClampedDateV1(date_secs));
+        READWRITE(version, obj.id, date_v1, obj.recipient);
+        if (version >= 2) {
+            if constexpr (decltype(ser_action)::ForRead()) {
+                // A record cut off before the appended int64_t keeps its row
+                // with the 32-bit date rather than failing the whole read.
+                if (s.empty()) {
+                    date_secs = date_v1;
+                } else {
+                    s >> date_secs;
+                }
+            } else {
+                READWRITE(date_secs);
+            }
+        } else {
+            // Only a read reaches this branch.
+            SER_READ(obj, date_secs = date_v1);
+        }
+        SER_READ(obj, obj.date = QDateTime::fromSecsSinceEpoch(date_secs));
+        SER_READ(obj, obj.nVersion = version);
     }
 };
 
@@ -71,7 +108,6 @@ public:
     int rowCount(const QModelIndex &parent) const override;
     int columnCount(const QModelIndex &parent) const override;
     QVariant data(const QModelIndex &index, int role) const override;
-    bool setData(const QModelIndex &index, const QVariant &value, int role) override;
     QVariant headerData(int section, Qt::Orientation orientation, int role) const override;
     QModelIndex index(int row, int column, const QModelIndex &parent = QModelIndex()) const override;
     bool removeRows(int row, int count, const QModelIndex &parent = QModelIndex()) override;

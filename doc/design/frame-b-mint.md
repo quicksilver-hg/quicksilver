@@ -4,6 +4,8 @@ Frame-B is Quicksilver's miner inclusion incentive for a feeless transaction
 system. Users spend electricity to produce transaction PoW; each fresh, valid
 transaction proof authorizes a capped mint to the block miner.
 
+"Frame-B" is the project's own name for this design. It was the second of two approaches considered for paying miners to include feeless transactions; the first, counting a transaction's proof of work toward the block's own work, was not adopted.
+
 This is the sole inflation arithmetic of the coin. A validator that implements
 this page incorrectly forks.
 

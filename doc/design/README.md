@@ -16,7 +16,7 @@ the trigger conditions attached to everything deliberately left out.
 - [Tail emission](tail-emission.md)
 - [Feeless transactions](feeless-transactions.md)
 - [Delegated grinding](delegation.md) — decided, scoped out of v1
-- [Who stores the chain](chain-storage.md) — decided; pruning is the default
+- [Who stores the chain](chain-storage.md) — decided; the full chain is the default, pruning is one checkbox away
 - [Vault backup](vault-backup.md) — decided; encrypted history export ships in v1
 - [Work-based relay](work-based-relay.md)
 - [Vault mining](vault-mining.md)

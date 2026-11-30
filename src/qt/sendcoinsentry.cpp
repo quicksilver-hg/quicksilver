@@ -15,6 +15,7 @@
 #include <qt/quicksilverstyle.h>
 #include <qt/vaultmodel.h>
 
+#include <QAbstractButton>
 #include <QApplication>
 #include <QSizePolicy>
 #include <QClipboard>
@@ -274,7 +275,7 @@ bool SendCoinsEntry::isClear()
     return ui->payTo->text().isEmpty();
 }
 
-void SendCoinsEntry::setFocus()
+void SendCoinsEntry::focusAddress()
 {
     ui->payTo->setFocus();
 }
@@ -282,14 +283,24 @@ void SendCoinsEntry::setFocus()
 void SendCoinsEntry::setIndex(int index)
 {
     ui->sendCoinsEntryIndex->setText(QString::number(index));
+    ui->sendCoinsEntryIndex->setAccessibleName(tr("Recipient %1").arg(index));
+}
+
+QAbstractButton* SendCoinsEntry::addressBookButton() const
+{
+    return ui->addressBookButton;
+}
+
+QAbstractButton* SendCoinsEntry::pasteButton() const
+{
+    return ui->pasteButton;
 }
 
 void SendCoinsEntry::updateDisplayUnit()
 {
     const QuicksilverUnit unit = model && model->getOptionsModel() ? model->getOptionsModel()->getDisplayUnit() : QuicksilverUnit::HGS;
-    if (model && model->getOptionsModel()) {
-        ui->payAmount->setDisplayUnit(unit);
-    }
+    // The field and its key name the same unit, with or without a model (S0244-B-02).
+    ui->payAmount->setDisplayUnit(unit);
     m_amount_key->setText(tr("Amount") + QLatin1Char(' ') + QuicksilverUnits::shortName(unit));
 }
 
@@ -332,8 +343,15 @@ bool SendCoinsEntry::updateLabel(const QString &address)
     if(!associatedLabel.isEmpty())
     {
         ui->addAsLabel->setText(associatedLabel);
+        m_autofilled_label = associatedLabel;
         return true;
     }
 
+    // A label filled in for the previous address does not belong to this one,
+    // and would be saved under it (S0244-B-01). A label the user typed stays.
+    if (!m_autofilled_label.isEmpty() && ui->addAsLabel->text() == m_autofilled_label) {
+        ui->addAsLabel->clear();
+    }
+    m_autofilled_label.clear();
     return false;
 }

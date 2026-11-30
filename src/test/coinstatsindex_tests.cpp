@@ -85,6 +85,36 @@ BOOST_FIXTURE_TEST_CASE(coinstatsindex_unclean_shutdown, TestChain100Setup)
 {
     Chainstate& chainstate = Assert(m_node.chainman)->ActiveChainstate();
     const CChainParams& params = Params();
+
+    // The UTXO set at the committed tip, computed without the index. The block
+    // connected below goes only to a scratch view and to the index, so the
+    // active chain and its coins stay at this tip. The flush queues a ChainStateFlushed notification; drain it before
+    // returning, so it cannot reach an index registered (or stopped) later.
+    const auto utxo_stats_at_active_tip = [&] {
+        std::optional<kernel::CCoinsStats> stats;
+        {
+            LOCK(cs_main);
+            chainstate.ForceFlushStateToDisk();
+            stats = kernel::ComputeUTXOStats(kernel::CoinStatsHashType::MUHASH, &chainstate.CoinsDB(), m_node.chainman->m_blockman);
+        }
+        m_node.validation_signals->SyncWithValidationInterfaceQueue();
+        return stats;
+    };
+    const auto check_index_matches = [](const char* what, const kernel::CCoinsStats& indexed, const kernel::CCoinsStats& expected) {
+        BOOST_TEST_CONTEXT(what)
+        {
+            BOOST_CHECK_EQUAL(indexed.hash, expected.hash);
+            BOOST_CHECK_EQUAL(indexed.nTransactionOutputs, expected.nTransactionOutputs);
+            BOOST_CHECK_EQUAL(indexed.nBogoSize, expected.nBogoSize);
+            BOOST_REQUIRE(indexed.total_amount && expected.total_amount);
+            BOOST_CHECK_EQUAL(*indexed.total_amount, *expected.total_amount);
+        }
+    };
+    const CBlockIndex* const committed_tip{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip())};
+    BOOST_REQUIRE_EQUAL(committed_tip->nHeight, 100);
+    const auto committed_stats{utxo_stats_at_active_tip()};
+    BOOST_REQUIRE(committed_stats);
+    uint256 uncommitted_hash;
     {
         CoinStatsIndex index{interfaces::MakeChain(m_node), 1 << 20};
         BOOST_REQUIRE(index.Init());
@@ -105,6 +135,7 @@ BOOST_FIXTURE_TEST_CASE(coinstatsindex_unclean_shutdown, TestChain100Setup)
             BOOST_REQUIRE(new_block_index != nullptr);
             CCoinsViewCache view(&chainstate.CoinsTip());
             BOOST_REQUIRE(chainstate.ConnectBlock(block, state, new_block_index, view));
+            uncommitted_hash = block.GetHash();
         }
         // Send block connected notification, then stop the index without
         // sending a chainstate flushed notification. Prior to #24138, this
@@ -118,6 +149,35 @@ BOOST_FIXTURE_TEST_CASE(coinstatsindex_unclean_shutdown, TestChain100Setup)
         BOOST_REQUIRE(index.Init());
         // Make sure the index can be loaded.
         BOOST_REQUIRE(index.StartBackgroundSync());
+        IndexWaitSynced(index, *Assert(m_node.shutdown_signal));
+
+        // The reloaded index resumes from the committed tip (height 100), not
+        // from the block whose BlockConnected was never followed by a flush.
+        const IndexSummary summary{index.GetSummary()};
+        BOOST_CHECK(summary.synced);
+        BOOST_CHECK_EQUAL(summary.best_block_height, 100);
+        BOOST_CHECK_EQUAL(summary.best_block_hash, committed_tip->GetBlockHash());
+        BOOST_CHECK(summary.best_block_hash != uncommitted_hash);
+
+        // Its row for the committed tip matches the UTXO set computed without it.
+        const auto indexed_committed{index.LookUpStats(*committed_tip)};
+        BOOST_REQUIRE(indexed_committed);
+        check_index_matches("committed tip h100", *indexed_committed, *committed_stats);
+
+        // The running state recovered at reload carries on correctly: the next
+        // connected block's row matches the UTXO set at the new tip.
+        const CScript script_pub_key{CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG};
+        CreateAndProcessBlock({}, script_pub_key);
+        BOOST_REQUIRE(index.BlockUntilSyncedToCurrentChain());
+        m_node.validation_signals->SyncWithValidationInterfaceQueue();
+        const CBlockIndex* const next_tip{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip())};
+        BOOST_REQUIRE_EQUAL(next_tip->nHeight, 101);
+        const auto next_stats{utxo_stats_at_active_tip()};
+        BOOST_REQUIRE(next_stats);
+        BOOST_CHECK(next_stats->hash != committed_stats->hash);
+        const auto indexed_next{index.LookUpStats(*next_tip)};
+        BOOST_REQUIRE(indexed_next);
+        check_index_matches("next tip h101", *indexed_next, *next_stats);
         index.Stop();
     }
 }

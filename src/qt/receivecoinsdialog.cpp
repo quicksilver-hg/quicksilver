@@ -3,8 +3,6 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#include <vault/vault.h>
-
 #include <qt/receivecoinsdialog.h>
 #include <qt/forms/ui_receivecoinsdialog.h>
 
@@ -12,7 +10,6 @@
 #include <qt/benchpanel.h>
 #include <qt/guiutil.h>
 #include <qt/optionsmodel.h>
-#include <qt/platformstyle.h>
 #include <qt/receiverequestdialog.h>
 #include <qt/recentrequeststablemodel.h>
 #include <qt/vaultmodel.h>
@@ -20,16 +17,16 @@
 #include <algorithm>
 
 #include <QAction>
+#include <QHeaderView>
 #include <QMessageBox>
 #include <QPointer>
-#include <QScrollBar>
 #include <QSettings>
-#include <QTextDocument>
+#include <QSignalBlocker>
+#include <QVariant>
 
-ReceiveCoinsDialog::ReceiveCoinsDialog(const PlatformStyle *_platformStyle, QWidget *parent) :
+ReceiveCoinsDialog::ReceiveCoinsDialog(const PlatformStyle* /*platformStyle*/, QWidget *parent) :
     QDialog(parent, GUIUtil::dialog_flags),
-    ui(new Ui::ReceiveCoinsDialog),
-    platformStyle(_platformStyle)
+    ui(new Ui::ReceiveCoinsDialog)
 {
     ui->setupUi(this);
 
@@ -105,30 +102,41 @@ void ReceiveCoinsDialog::setModel(VaultModel *_model)
             &QItemSelectionModel::selectionChanged, this,
             &ReceiveCoinsDialog::recentRequestsView_selectionChanged);
 
-        // Keep the vault-supported formats, with the advice visible beside the choice.
-        ui->addressType->clear();
-        auto add_address_type = [&](OutputType type, const QString& text, const QString& tooltip) {
-            const auto index = ui->addressType->count();
-            ui->addressType->addItem(text, (int) type);
-            ui->addressType->setItemData(index, tooltip, Qt::ToolTipRole);
-            if (model->vault().getDefaultAddressType() == type) ui->addressType->setCurrentIndex(index);
-        };
-        add_address_type(OutputType::BECH32, tr("Bech32 (recommended)"), tr("Recommended. Smaller transfers and better protection against mistyped addresses."));
-        if (model->vault().taprootEnabled()) {
-            add_address_type(OutputType::BECH32M, tr("Bech32m"), tr("Same benefits as Bech32, with a stronger checksum."));
-        }
+        updateAddressTypes();
 
-        add_address_type(OutputType::BASE58, tr("Base58"), tr("Not recommended: larger transfers and weaker typo protection."));
-        ui->addressFormatAdvice->setText(ui->addressType->currentData(Qt::ToolTipRole).toString());
-
-        // Set the button to be enabled or disabled based on whether the vault can give out new addresses.
-        ui->receiveButton->setEnabled(model->vault().canGetAddresses());
-
-        // Enable/disable the receive button if the vault is now able/unable to give out new addresses.
-        connect(model, &VaultModel::canGetAddressesChanged, this, [this] {
-            ui->receiveButton->setEnabled(model->vault().canGetAddresses());
-        });
+        // The offered formats and the button follow the vault's receiving
+        // descriptors as they are activated or removed (F-708).
+        connect(model, &VaultModel::canGetAddressesChanged, this, &ReceiveCoinsDialog::updateAddressTypes);
     }
+}
+
+void ReceiveCoinsDialog::updateAddressTypes()
+{
+    if (!model) return;
+    // Offer each format only when the vault has an active receiving descriptor
+    // for it (F-708), with the advice visible beside the choice. A rebuild keeps
+    // the current choice while it is still offered.
+    const QVariant previous = ui->addressType->currentData();
+    const QSignalBlocker block(ui->addressType);
+    ui->addressType->clear();
+    int keep{-1};
+    auto add_address_type = [&](OutputType type, const QString& text, const QString& tooltip) {
+        if (!model->vault().hasActiveReceiveDescriptor(type)) return;
+        const auto index = ui->addressType->count();
+        ui->addressType->addItem(text, (int) type);
+        ui->addressType->setItemData(index, tooltip, Qt::ToolTipRole);
+        if (previous.isValid() && previous.toInt() == int(type)) keep = index;
+        if (model->vault().getDefaultAddressType() == type) ui->addressType->setCurrentIndex(index);
+    };
+    add_address_type(OutputType::BECH32, tr("Bech32 (recommended)"), tr("Recommended. Smaller transfers and better protection against mistyped addresses."));
+    add_address_type(OutputType::BECH32M, tr("Bech32m"), tr("Same benefits as Bech32, with a stronger checksum."));
+    add_address_type(OutputType::BASE58, tr("Base58"), tr("Not recommended: larger transfers and weaker typo protection."));
+    if (keep >= 0) ui->addressType->setCurrentIndex(keep);
+    ui->addressFormatAdvice->setText(ui->addressType->currentData(Qt::ToolTipRole).toString());
+
+    // The button needs a vault that can give out addresses and a type to ask for:
+    // an empty combo would otherwise read as OutputType 0 (Base58).
+    ui->receiveButton->setEnabled(model->vault().canGetAddresses() && ui->addressType->count() > 0);
 }
 
 ReceiveCoinsDialog::~ReceiveCoinsDialog()
@@ -177,7 +185,10 @@ void ReceiveCoinsDialog::on_receiveButton_clicked()
 
     QString label = ui->reqLabel->text();
     /* Generate new receiving address */
-    const OutputType address_type = static_cast<OutputType>(ui->addressType->currentData().toInt());
+    // No offered type means no request: never read an empty combo as type 0 (F-708).
+    const QVariant type_data = ui->addressType->currentData();
+    if (!type_data.isValid()) return;
+    const OutputType address_type = static_cast<OutputType>(type_data.toInt());
     QString address = model->getAddressTableModel()->addRow(AddressTableModel::Receive, label, "", address_type);
     if (model->getAddressTableModel()->getEditStatus() == AddressTableModel::EditStatus::VAULT_UNLOCK_FAILURE) {
         QPointer<ReceiveCoinsDialog> self(this);

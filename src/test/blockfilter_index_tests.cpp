@@ -63,6 +63,10 @@ static bool CheckFilterLookups(BlockFilterIndex& filter_index, const CBlockIndex
     BOOST_CHECK_EQUAL(filter_header, expected_filter.ComputeHeader(last_header));
     BOOST_CHECK_EQUAL(filters[0].GetHash(), expected_filter.GetHash());
     BOOST_CHECK_EQUAL(filter_hashes[0], expected_filter.GetHash());
+    // GetHash() covers only the encoded bytes; the block a filter belongs to is a
+    // separate field, served to peers and RPC with it.
+    BOOST_CHECK_EQUAL(filter.GetBlockHash(), block_index->GetBlockHash());
+    BOOST_CHECK_EQUAL(filters[0].GetBlockHash(), block_index->GetBlockHash());
 
     filters.clear();
     filter_hashes.clear();
@@ -263,6 +267,17 @@ BOOST_FIXTURE_TEST_CASE(blockfilter_index_initial_sync, BuildChainTestingSetup)
          BOOST_CHECK(filter_index.BlockUntilSyncedToCurrentChain());
          CheckFilterLookups(filter_index, block_index, chainB_last_header, m_node.chainman->m_blockman);
      }
+     // And A's new tip, the one block B never had a height for.
+     {
+         BOOST_TEST_CONTEXT("chain A tip after the second reorg")
+         {
+             const CBlockIndex* block_index{WITH_LOCK(cs_main, return m_node.chainman->m_blockman.LookupBlockIndex(chainA[3]->GetHash()))};
+             BOOST_REQUIRE(block_index);
+             BOOST_CHECK_EQUAL(block_index->nHeight, 104);
+             BOOST_CHECK(filter_index.BlockUntilSyncedToCurrentChain());
+             CheckFilterLookups(filter_index, block_index, chainA_last_header, m_node.chainman->m_blockman);
+         }
+     }
 
     // Test lookups for a range of filters/hashes.
     std::vector<BlockFilter> filters;
@@ -276,8 +291,18 @@ BOOST_FIXTURE_TEST_CASE(blockfilter_index_initial_sync, BuildChainTestingSetup)
     BOOST_CHECK(filter_index.LookupFilterHashRange(0, tip, filter_hashes));
 
     assert(tip->nHeight >= 0);
-    BOOST_CHECK_EQUAL(filters.size(), tip->nHeight + 1U);
-    BOOST_CHECK_EQUAL(filter_hashes.size(), tip->nHeight + 1U);
+    BOOST_REQUIRE_EQUAL(filters.size(), tip->nHeight + 1U);
+    BOOST_REQUIRE_EQUAL(filter_hashes.size(), tip->nHeight + 1U);
+    // Each range entry is the active chain's filter at that height, in order.
+    BOOST_CHECK_EQUAL(tip->GetBlockHash(), chainA[3]->GetHash());
+    for (const CBlockIndex* block_index = tip; block_index; block_index = block_index->pprev) {
+        const size_t h{static_cast<size_t>(block_index->nHeight)};
+        BlockFilter expected_filter;
+        BOOST_REQUIRE(ComputeFilter(filter_index.GetFilterType(), *block_index, expected_filter, m_node.chainman->m_blockman));
+        BOOST_CHECK_MESSAGE(filters[h].GetHash() == expected_filter.GetHash(), "range filter at height " << h);
+        BOOST_CHECK_MESSAGE(filters[h].GetBlockHash() == block_index->GetBlockHash(), "range filter block at height " << h);
+        BOOST_CHECK_MESSAGE(filter_hashes[h] == expected_filter.GetHash(), "range filter hash at height " << h);
+    }
 
     filters.clear();
     filter_hashes.clear();

@@ -13,6 +13,7 @@
 class VaultModel;
 class PlatformStyle;
 QT_BEGIN_NAMESPACE
+class QAbstractButton;
 class QLabel;
 QT_END_NAMESPACE
 
@@ -47,9 +48,14 @@ public:
      */
     QWidget *setupTabChain(QWidget *prev);
 
-    void setFocus();
+    //! Put the focus in the recipient address field.
+    void focusAddress();
     //! The row's position in the recipient list, from 1.
     void setIndex(int index);
+    //! The row's address-book and paste buttons, for the page's Alt+A and
+    //! Alt+P shortcuts.
+    QAbstractButton* addressBookButton() const;
+    QAbstractButton* pasteButton() const;
 
     //! Column widths shared with the recipient list's heading row.
     static constexpr int INDEX_WIDTH{16};
@@ -84,6 +90,9 @@ private:
     const PlatformStyle *platformStyle;
     //! Names the amount field and its unit on the recipient's second line.
     QLabel* m_amount_key{nullptr};
+
+    //! The label this entry last filled in from the address book.
+    QString m_autofilled_label;
 
     bool updateLabel(const QString &address);
     //! The label field's minimum follows its font and the style's frame.

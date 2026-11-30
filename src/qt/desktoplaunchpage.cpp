@@ -189,7 +189,7 @@ QPushButton* MakeQuietButton(const QString& object_name, QWidget* parent)
 
 } // namespace
 
-DesktopLaunchPage::DesktopLaunchPage(const PlatformStyle*, uint64_t blockchain_size_gb, uint64_t chain_state_size_gb, QWidget* parent)
+DesktopLaunchPage::DesktopLaunchPage(uint64_t blockchain_size_gb, uint64_t chain_state_size_gb, QWidget* parent)
     : QWidget(parent),
       m_blockchain_size_gb(blockchain_size_gb),
       m_chain_state_size_gb(chain_state_size_gb)

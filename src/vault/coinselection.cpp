@@ -33,12 +33,23 @@ static bool DescendingRawValueThenWeight(const OutputGroup& a, const OutputGroup
 
 struct ExactCandidate {
     int weight{0};
+    size_t witness_inputs{0};
+    size_t plain_inputs{0};
     std::vector<size_t> indexes;
+
+    void Add(const OutputGroup& group, size_t index)
+    {
+        weight += group.m_weight;
+        witness_inputs += group.m_witness_inputs;
+        plain_inputs += group.m_plain_inputs;
+        indexes.push_back(index);
+    }
+    int SelectionWeight() const { return vault::SelectionWeight(weight, witness_inputs, plain_inputs); }
 };
 
 static bool BetterExactCandidate(const ExactCandidate& candidate, const ExactCandidate& current)
 {
-    if (candidate.weight != current.weight) return candidate.weight < current.weight;
+    if (candidate.SelectionWeight() != current.SelectionWeight()) return candidate.SelectionWeight() < current.SelectionWeight();
     return candidate.indexes.size() < current.indexes.size();
 }
 
@@ -77,9 +88,8 @@ util::Result<SelectionResult> SelectCoinsExactOrLargest(std::vector<OutputGroup>
             if (next_sum > target_value) continue;
 
             ExactCandidate next{candidate};
-            next.weight += group.m_weight;
-            next.indexes.push_back(index);
-            if (next.weight > max_selection_weight) {
+            next.Add(group, index);
+            if (next.SelectionWeight() > max_selection_weight) {
                 max_weight_exceeded = true;
                 continue;
             }
@@ -117,16 +127,15 @@ util::Result<SelectionResult> SelectCoinsExactOrLargest(std::vector<OutputGroup>
 
     SelectionResult result(target_value, SelectionAlgorithm::LARGEST_FIRST);
     CAmount selected{0};
-    int selected_weight{0};
     for (const OutputGroup& group : utxo_pool) {
         if (selected >= target_value) break;
-        if (selected_weight + group.m_weight > fallback_weight) {
+        if (SelectionWeight(result.GetInputWeight() + group.m_weight, result.GetWitnessInputs() + group.m_witness_inputs,
+                            result.GetPlainInputs() + group.m_plain_inputs) > fallback_weight) {
             max_weight_exceeded = true;
             continue;
         }
         result.AddInput(group);
         selected += group.m_value;
-        selected_weight += group.m_weight;
     }
     if (selected < target_value) {
         return max_weight_exceeded ? ErrorMaxWeightExceeded() : util::Error();
@@ -150,6 +159,7 @@ void OutputGroup::Insert(const std::shared_ptr<COutput>& output, size_t ancestor
     if (coin.input_bytes > 0) {
         m_weight += coin.input_bytes * WITNESS_SCALE_FACTOR;
     }
+    ++(coin.spends_witness ? m_witness_inputs : m_plain_inputs);
 }
 
 bool OutputGroup::EligibleForSpending(const CoinEligibilityFilter& eligibility_filter) const
@@ -192,6 +202,8 @@ void SelectionResult::AddInput(const OutputGroup& group)
 {
     InsertInputs(group.m_outputs);
     m_weight += group.m_weight;
+    m_witness_inputs += group.m_witness_inputs;
+    m_plain_inputs += group.m_plain_inputs;
 }
 
 void SelectionResult::AddInputs(const std::set<std::shared_ptr<COutput>>& inputs)
@@ -200,6 +212,7 @@ void SelectionResult::AddInputs(const std::set<std::shared_ptr<COutput>>& inputs
     m_weight += std::accumulate(inputs.cbegin(), inputs.cend(), 0, [](int sum, const auto& coin) {
         return sum + std::max(coin->input_bytes, 0) * WITNESS_SCALE_FACTOR;
     });
+    for (const auto& coin : inputs) ++(coin->spends_witness ? m_witness_inputs : m_plain_inputs);
 }
 
 void SelectionResult::Merge(const SelectionResult& other)
@@ -210,6 +223,8 @@ void SelectionResult::Merge(const SelectionResult& other)
         m_algo = other.m_algo;
     }
     m_weight += other.m_weight;
+    m_witness_inputs += other.m_witness_inputs;
+    m_plain_inputs += other.m_plain_inputs;
 }
 
 std::vector<std::shared_ptr<COutput>> SelectionResult::GetShuffledInputVector() const

@@ -62,6 +62,7 @@ add_executable(test_quicksilver
   httpserver_tests.cpp
   i2p_tests.cpp
   interfaces_tests.cpp
+  kernel_coverage_tests.cpp
   key_io_tests.cpp
   key_tests.cpp
   logging_tests.cpp
@@ -124,6 +125,7 @@ add_executable(test_quicksilver
   txvalidation_tests.cpp
   txvalidationcache_tests.cpp
   uint256_tests.cpp
+  util_coverage_tests.cpp
   util_string_tests.cpp
   util_tests.cpp
   util_threadnames_tests.cpp

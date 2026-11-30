@@ -31,7 +31,7 @@ class AddressTableModel : public QAbstractTableModel
     Q_OBJECT
 
 public:
-    explicit AddressTableModel(VaultModel *parent = nullptr);
+    explicit AddressTableModel(VaultModel *parent);
     ~AddressTableModel();
 
     enum ColumnIndex {
@@ -76,7 +76,7 @@ public:
     /** Look up label for address in address book, if not found return empty string. */
     QString labelForAddress(const QString &address) const;
 
-    /** Look up purpose for address in address book, if not found return empty string. */
+    /** Look up purpose for address in address book, if not found return std::nullopt. */
     std::optional<vault::AddressPurpose> purposeForAddress(const QString &address) const;
 
     /* Look up row index of an address in the model.
@@ -85,6 +85,11 @@ public:
     int lookupAddress(const QString &address) const;
 
     EditStatus getEditStatus() const { return editStatus; }
+
+    /** Whether the row at \a index may take \a address: sets the edit status to
+        INVALID_ADDRESS, NO_CHANGES or DUPLICATE_ADDRESS and returns false if not.
+        Writes nothing. */
+    bool checkAddressEdit(const QModelIndex& index, const QString& address);
 
     OutputType GetDefaultAddressType() const;
 

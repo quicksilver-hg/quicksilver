@@ -75,7 +75,6 @@ const struct {
     {"cmd-request", ":/icons/tx_input"},
     {"cmd-reply", ":/icons/tx_output"},
     {"cmd-error", ":/icons/tx_output"},
-    {"misc", ":/icons/tx_inout"},
     {nullptr, nullptr}
 };
 
@@ -902,11 +901,13 @@ static QString categoryClass(int category)
 {
     switch(category)
     {
-    case RPCConsole::CMD_REQUEST:  return "cmd-request"; break;
-    case RPCConsole::CMD_REPLY:    return "cmd-reply"; break;
-    case RPCConsole::CMD_ERROR:    return "cmd-error"; break;
-    default:                       return "misc";
+    case RPCConsole::CMD_REQUEST:  return "cmd-request";
+    case RPCConsole::CMD_REPLY:    return "cmd-reply";
+    case RPCConsole::CMD_ERROR:    return "cmd-error";
     }
+    // Every caller passes a MessageClass: the console's own messages and
+    // RPCExecutor::reply, which emits only CMD_REPLY and CMD_ERROR.
+    assert(false);
 }
 
 void RPCConsole::fontBigger()

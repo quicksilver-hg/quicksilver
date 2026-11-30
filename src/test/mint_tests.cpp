@@ -22,6 +22,8 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <vector>
+
 BOOST_FIXTURE_TEST_SUITE(mint_tests, BasicTestingSetup)
 
 BOOST_AUTO_TEST_CASE(sandbox_mint_param_is_one_coin_test_fixture)
@@ -161,6 +163,82 @@ BOOST_AUTO_TEST_CASE(allowance_excludes_bad_anchor_tx)
     block.vtx.push_back(MakeTransactionRef(bad_anchor));
 
     BOOST_CHECK_EQUAL(GetBlockMintAllowance(block, cp, &tip), 0);
+}
+
+// A chain of `n` block indexes, heights 0..n-1, each with its own distinct hash
+// (height h has hash h+1). The tip is the last element.
+struct AnchorChain {
+    std::vector<uint256> hashes;
+    std::vector<CBlockIndex> blocks;
+    explicit AnchorChain(int n) : hashes(n), blocks(n)
+    {
+        for (int h = 0; h < n; ++h) {
+            hashes[h] = ArithToUint256(arith_uint256(uint64_t(h) + 1));
+            blocks[h].nHeight = h;
+            blocks[h].pprev = h > 0 ? &blocks[h - 1] : nullptr;
+            blocks[h].phashBlock = &hashes[h];
+            blocks[h].BuildSkip();
+        }
+    }
+    const CBlockIndex* tip() const { return &blocks.back(); }
+};
+
+// A tx mints alone in a block, or not at all: one coinbase plus `tx`.
+static CAmount AllowanceForOne(const CMutableTransaction& tx, const Consensus::Params& cp,
+                               const CBlockIndex* tip)
+{
+    CBlock block;
+    block.vtx.push_back(MakeCoinbaseRef());
+    block.vtx.push_back(MakeTransactionRef(tx));
+    return GetBlockMintAllowance(block, cp, tip);
+}
+
+BOOST_AUTO_TEST_CASE(allowance_excludes_stale_anchor_tx)
+{
+    // An anchor one block older than the window mints nothing; the oldest anchor
+    // inside the window still mints. Both proofs are ground against their own
+    // anchor's real hash, so only the window decides.
+    SelectParams(ChainType::SANDBOX);
+    const Consensus::Params& cp = Params().GetConsensus();
+    BOOST_REQUIRE_EQUAL(cp.nMaxAnchorAge, 20);
+    const AnchorChain chain(cp.nMaxAnchorAge + 2); // tip height 21: the window is heights 1..21
+    BOOST_REQUIRE_EQUAL(chain.tip()->nHeight, 21);
+
+    CMutableTransaction oldest_in_window = MakeUnprovenTx(300);
+    oldest_in_window.nAnchorHeight = 1;
+    GrindProof(oldest_in_window, cp.nTxEdgeBits, chain.hashes[1]);
+    BOOST_CHECK_EQUAL(AllowanceForOne(oldest_in_window, cp, chain.tip()), 1 * cp.nTxPowMint);
+
+    CMutableTransaction stale = MakeUnprovenTx(301);
+    stale.nAnchorHeight = 0;
+    GrindProof(stale, cp.nTxEdgeBits, chain.hashes[0]);
+    BOOST_CHECK_EQUAL(AllowanceForOne(stale, cp, chain.tip()), 0);
+}
+
+BOOST_AUTO_TEST_CASE(allowance_excludes_proof_for_wrong_hash_at_anchor_height)
+{
+    // The anchor height exists on the branch, but the proof was ground against a
+    // different block's hash (the tip's, then a neighbour's). It mints nothing;
+    // the same height with a proof for its own hash mints.
+    SelectParams(ChainType::SANDBOX);
+    const Consensus::Params& cp = Params().GetConsensus();
+    const AnchorChain chain(6); // heights 0..5
+    const int anchor_h = 2;
+
+    CMutableTransaction right = MakeUnprovenTx(310);
+    right.nAnchorHeight = anchor_h;
+    GrindProof(right, cp.nTxEdgeBits, chain.hashes[anchor_h]);
+    BOOST_CHECK_EQUAL(AllowanceForOne(right, cp, chain.tip()), 1 * cp.nTxPowMint);
+
+    CMutableTransaction tip_hash = MakeUnprovenTx(311);
+    tip_hash.nAnchorHeight = anchor_h;
+    GrindProof(tip_hash, cp.nTxEdgeBits, chain.hashes[5]);
+    BOOST_CHECK_EQUAL(AllowanceForOne(tip_hash, cp, chain.tip()), 0);
+
+    CMutableTransaction neighbour_hash = MakeUnprovenTx(312);
+    neighbour_hash.nAnchorHeight = anchor_h;
+    GrindProof(neighbour_hash, cp.nTxEdgeBits, chain.hashes[anchor_h + 1]);
+    BOOST_CHECK_EQUAL(AllowanceForOne(neighbour_hash, cp, chain.tip()), 0);
 }
 
 BOOST_AUTO_TEST_CASE(allowance_guards_moneyrange_overflow)

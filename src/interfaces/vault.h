@@ -288,8 +288,9 @@ public:
     //! avoid_reuse vault flag). Automatic coin selection follows it (F-696).
     virtual bool avoidAddressReuse() = 0;
 
-    // Return whether the vault contains a Taproot scriptPubKeyMan
-    virtual bool taprootEnabled() = 0;
+    //! Return whether the vault has an active receiving (external) descriptor
+    //! for this address type, so it can hand out addresses of that type (F-708).
+    virtual bool hasActiveReceiveDescriptor(OutputType type) = 0;
 
     // Get default address type.
     virtual OutputType getDefaultAddressType() = 0;

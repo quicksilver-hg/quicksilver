@@ -8,6 +8,8 @@
 
 #include <QList>
 #include <QObject>
+#include <QString>
+#include <QVariant>
 
 QT_BEGIN_NAMESPACE
 class QAbstractItemModel;
@@ -18,8 +20,6 @@ QT_END_NAMESPACE
  */
 class CSVModelWriter : public QObject
 {
-    Q_OBJECT
-
 public:
     explicit CSVModelWriter(const QString &filename, QObject *parent = nullptr);
 
@@ -30,6 +30,10 @@ public:
         @returns true on success, false otherwise
     */
     bool write();
+
+    /** The text written for one cell: a text cell that starts like a formula is
+        prefixed with a quote, numbers are written as they are. */
+    static QString cellText(const QVariant& data);
 
 private:
     QString filename;

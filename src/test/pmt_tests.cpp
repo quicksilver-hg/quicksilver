@@ -63,11 +63,14 @@ BOOST_AUTO_TEST_CASE(pmt_test1)
             // build random subset of txid's
             std::vector<bool> vMatch(nTx, false);
             std::vector<uint256> vMatchTxid1;
+            std::vector<unsigned int> vIndex1;
             for (unsigned int j=0; j<nTx; j++) {
                 bool fInclude = m_rng.randbits(att / 2) == 0;
                 vMatch[j] = fInclude;
-                if (fInclude)
+                if (fInclude) {
                     vMatchTxid1.push_back(vTxid[j]);
+                    vIndex1.push_back(j);
+                }
             }
 
             // build the partial merkle tree
@@ -96,13 +99,16 @@ BOOST_AUTO_TEST_CASE(pmt_test1)
 
             // check that it contains the matched transactions (in the same order!)
             BOOST_CHECK(vMatchTxid1 == vMatchTxid2);
+            // S0357-C-01: and their positions in the block.
+            BOOST_CHECK(vIndex == vIndex1);
 
             // check that random bit flips break the authentication
             for (int j=0; j<4; j++) {
                 CPartialMerkleTreeTester pmt3(pmt2);
                 pmt3.Damage();
                 std::vector<uint256> vMatchTxid3;
-                uint256 merkleRoot3 = pmt3.ExtractMatches(vMatchTxid3, vIndex);
+                std::vector<unsigned int> vIndex3;
+                uint256 merkleRoot3 = pmt3.ExtractMatches(vMatchTxid3, vIndex3);
                 BOOST_CHECK(merkleRoot3 != merkleRoot1);
             }
         }

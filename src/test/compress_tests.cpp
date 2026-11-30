@@ -70,6 +70,16 @@ BOOST_AUTO_TEST_CASE(compress_amounts)
         BOOST_CHECK(TestDecode(i));
 }
 
+// S0334-B-02: every positive CompressScript case must also decode back to the original script.
+static void CheckDecompressesTo(const CompressedScript& out, const CScript& script)
+{
+    BOOST_REQUIRE(!out.empty());
+    const CompressedScript payload(out.begin() + 1, out.end());
+    CScript decoded;
+    BOOST_REQUIRE(DecompressScript(decoded, out[0], payload));
+    BOOST_CHECK(decoded == script);
+}
+
 BOOST_AUTO_TEST_CASE(compress_script_to_ckey_id)
 {
     // case CKeyID
@@ -87,6 +97,7 @@ BOOST_AUTO_TEST_CASE(compress_script_to_ckey_id)
     BOOST_CHECK_EQUAL(out.size(), 21U);
     BOOST_CHECK_EQUAL(out[0], 0x00);
     BOOST_CHECK_EQUAL(memcmp(out.data() + 1, script.data() + 3, 20), 0); // compare the 20 relevant chars of the CKeyId in the script
+    CheckDecompressesTo(out, script);
 }
 
 BOOST_AUTO_TEST_CASE(compress_script_to_cscript_id)
@@ -104,6 +115,7 @@ BOOST_AUTO_TEST_CASE(compress_script_to_cscript_id)
     BOOST_CHECK_EQUAL(out.size(), 21U);
     BOOST_CHECK_EQUAL(out[0], 0x01);
     BOOST_CHECK_EQUAL(memcmp(out.data() + 1, script.data() + 2, 20), 0); // compare the 20 relevant chars of the CScriptId in the script
+    CheckDecompressesTo(out, script);
 }
 
 BOOST_AUTO_TEST_CASE(compress_script_to_compressed_pubkey_id)
@@ -121,6 +133,7 @@ BOOST_AUTO_TEST_CASE(compress_script_to_compressed_pubkey_id)
     BOOST_CHECK_EQUAL(out.size(), 33U);
     BOOST_CHECK_EQUAL(memcmp(out.data(), script.data() + 1, 1), 0);
     BOOST_CHECK_EQUAL(memcmp(out.data() + 1, script.data() + 2, 32), 0); // compare the 32 chars of the compressed CPubKey
+    CheckDecompressesTo(out, script);
 }
 
 BOOST_AUTO_TEST_CASE(compress_script_to_uncompressed_pubkey_id)
@@ -137,6 +150,7 @@ BOOST_AUTO_TEST_CASE(compress_script_to_uncompressed_pubkey_id)
     BOOST_CHECK_EQUAL(out.size(), 33U);
     BOOST_CHECK_EQUAL(memcmp(out.data() + 1, script.data() + 2, 32), 0); // first 32 chars of CPubKey are copied into out[1:]
     BOOST_CHECK_EQUAL(out[0], 0x04 | (script[65] & 0x01)); // least significant bit (lsb) of last char of pubkey is mapped into out[0]
+    CheckDecompressesTo(out, script);
 }
 
 BOOST_AUTO_TEST_CASE(compress_p2pk_scripts_not_on_curve)

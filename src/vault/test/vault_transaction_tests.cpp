@@ -112,5 +112,71 @@ BOOST_AUTO_TEST_CASE(disk_format_omits_merkle_compat_padding)
     CheckDiskRoundTrip(defaults);
 }
 
+BOOST_AUTO_TEST_CASE(disk_format_matches_fixed_bytes)
+{
+    // S0210-A-01: vault.dat is a persistent mainnet format. ExpectedVaultTxDisk mirrors
+    // Serialize, so a change made to both passes the round trip; these fixed bytes do not
+    // move with either. Layout: the transaction (version 2, no inputs or outputs, nLockTime
+    // 777, the 176-byte PoW tail), the state's block hash and index, mapValue (with "n" and
+    // "timesmart" folded in), vOrderForm, nTimeReceived, fFromMe.
+    CMutableTransaction mtx;
+    mtx.version = 2;
+    mtx.nLockTime = 777;
+
+    CVaultTx defaults{MakeTransactionRef(mtx), TxStateInactive{}};
+    DataStream defaults_disk;
+    defaults_disk << defaults;
+    BOOST_CHECK_EQUAL(HexStr(defaults_disk), "020000000000090300000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                                             "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                                             "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                                             "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                                             "00000000000000000000000000000000000000000000000000000000000000000000000000");
+
+    CVaultTx with_metadata{MakeTransactionRef(mtx), TxStateBlockUnresolved{uint256{3}, /*index=*/5}};
+    FillSampleMetadata(with_metadata);
+    DataStream metadata_disk;
+    metadata_disk << with_metadata;
+    BOOST_CHECK_EQUAL(HexStr(metadata_disk), "020000000000090300000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                                             "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                                             "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                                             "000000000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000"
+                                             "0000000000000000000000000000000000000000000000000000050000000407636f6d6d656e74046d656d6f016e0234"
+                                             "320974696d65736d6172740a3137303030303031303002746f05616c69636501074d65737361676502686900f1536501");
+}
+
+BOOST_AUTO_TEST_CASE(live_states_serialize_and_reload)
+{
+    // S0210-A-04: the states a running vault holds map to these (hash, index) pairs on disk,
+    // and reload, before any chain lookup, as these states. A confirmed transaction's height
+    // is not stored, so it reloads unresolved; a relay-pool one reloads inactive.
+    const uint256 block{7};
+    const TxState confirmed{TxStateConfirmed{block, /*height=*/10, /*index=*/3}};
+    BOOST_CHECK_EQUAL(TxStateSerializedBlockHash(confirmed), block);
+    BOOST_CHECK_EQUAL(TxStateSerializedIndex(confirmed), 3);
+    const TxState conflicted{TxStateBlockConflicted{block, /*height=*/10}};
+    BOOST_CHECK_EQUAL(TxStateSerializedBlockHash(conflicted), block);
+    BOOST_CHECK_EQUAL(TxStateSerializedIndex(conflicted), -1);
+    const TxState in_relay_pool{TxStateInRelayPool{}};
+    BOOST_CHECK_EQUAL(TxStateSerializedBlockHash(in_relay_pool), uint256::ZERO);
+    BOOST_CHECK_EQUAL(TxStateSerializedIndex(in_relay_pool), 0);
+
+    CMutableTransaction mtx;
+    mtx.version = 2;
+    mtx.nLockTime = 777;
+    const auto reload{[&](const TxState& state) {
+        CVaultTx wtx{MakeTransactionRef(mtx), TxStateInactive{}};
+        wtx.m_state = state;
+        DataStream disk;
+        disk << wtx;
+        CVaultTx loaded{MakeTransactionRef(CMutableTransaction{}), TxStateInactive{}};
+        disk >> loaded;
+        BOOST_CHECK(disk.empty());
+        return TxStateString(loaded.m_state);
+    }};
+    BOOST_CHECK_EQUAL(reload(confirmed), TxStateString(TxState{TxStateBlockUnresolved{block, 3}}));
+    BOOST_CHECK_EQUAL(reload(conflicted), TxStateString(TxState{TxStateBlockUnresolved{block, -1}}));
+    BOOST_CHECK_EQUAL(reload(in_relay_pool), TxStateString(TxState{TxStateInactive{}}));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 } // namespace vault

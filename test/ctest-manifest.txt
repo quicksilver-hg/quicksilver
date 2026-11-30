@@ -81,6 +81,7 @@ httpserver_tests  tests  never  -
 i2p_tests  tests  never  -
 init_tests  tests,vault  never  -
 interfaces_tests  tests  never  -
+kernel_coverage_tests  tests  never  -
 key_io_tests  tests  never  -
 key_tests  tests  never  -
 logging_tests  tests  never  -
@@ -160,6 +161,7 @@ uint256_tests  tests  never  -
 univalue_object_test  tests  never  -
 univalue_test  tests  never  -
 util_rpcauth_test  tests,python  never  -
+util_coverage_tests  tests  never  -
 util_string_tests  tests  never  -
 util_test_runner  tests,python,tx  never  -
 util_tests  tests  never  -

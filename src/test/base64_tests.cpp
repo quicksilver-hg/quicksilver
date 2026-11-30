@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <string>
+#include <vector>
 
 using namespace std::literals;
 
@@ -38,6 +39,13 @@ BOOST_AUTO_TEST_CASE(base64_testvectors)
     }
 
     BOOST_CHECK(DecodeBase64("nQB/pZw=")); // valid
+    // S0326-B-01: compare the decoded bytes, not only success.
+    {
+        const auto decoded{DecodeBase64("nQB/pZw=")};
+        BOOST_REQUIRE(decoded);
+        const std::vector<unsigned char> expected{0x9d, 0x00, 0x7f, 0xa5, 0x9c};
+        BOOST_CHECK_EQUAL_COLLECTIONS(decoded->begin(), decoded->end(), expected.begin(), expected.end());
+    }
 
     // Decoding strings with embedded NUL characters should fail
     BOOST_CHECK(!DecodeBase64("invalid\0"sv)); // correct size, invalid due to \0
@@ -55,6 +63,11 @@ BOOST_AUTO_TEST_CASE(base64_padding)
     BOOST_CHECK(!DecodeBase64("a==="));
     BOOST_CHECK( DecodeBase64("YQ=="));
     BOOST_CHECK( DecodeBase64("YWE="));
+    const auto one{DecodeBase64("YQ==")};
+    const auto two{DecodeBase64("YWE=")};
+    BOOST_REQUIRE(one && two);
+    BOOST_CHECK_EQUAL(std::string(one->begin(), one->end()), "a");
+    BOOST_CHECK_EQUAL(std::string(two->begin(), two->end()), "aa");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

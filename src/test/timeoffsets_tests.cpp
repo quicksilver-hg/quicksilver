@@ -11,6 +11,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <chrono>
+#include <string>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -69,5 +70,53 @@ BOOST_AUTO_TEST_CASE(timeoffsets_warning)
     BOOST_CHECK(!IsWarningRaised({100, 3min}));
 }
 
+
+// The warning object itself, on one TimeOffsets that lives through all of it: the
+// threshold is strict (exactly 10 minutes either way stays clear), an out-of-sync
+// median raises exactly one clock warning, and an in-range median clears it again.
+// Warnings may also hold unrelated messages (a pre-release build's), so only the
+// clock warning is counted.
+static size_t ClockWarnings(const node::Warnings& warnings)
+{
+    const std::string prefix{"Your computer's date and time appear to be more than 10 minutes out of sync with the network"};
+    size_t n{0};
+    for (const auto& message : warnings.GetMessages()) {
+        if (message.original.substr(0, prefix.size()) == prefix) ++n;
+    }
+    return n;
+}
+
+BOOST_AUTO_TEST_CASE(timeoffsets_warning_state_and_boundary)
+{
+    node::Warnings warnings{};
+    TimeOffsets offsets{warnings};
+    const size_t unrelated{warnings.GetMessages().size()};
+    BOOST_REQUIRE_EQUAL(ClockWarnings(warnings), 0U);
+
+    AddMulti(offsets, {50, 10min});
+    BOOST_CHECK(offsets.Median() == 10min);
+    BOOST_CHECK(!offsets.WarnIfOutOfSync());
+    BOOST_CHECK_EQUAL(ClockWarnings(warnings), 0U);
+
+    AddMulti(offsets, {50, -10min});
+    BOOST_CHECK(offsets.Median() == -10min);
+    BOOST_CHECK(!offsets.WarnIfOutOfSync());
+    BOOST_CHECK_EQUAL(ClockWarnings(warnings), 0U);
+
+    AddMulti(offsets, {50, -10min - 1s});
+    BOOST_CHECK(offsets.WarnIfOutOfSync());
+    BOOST_CHECK_EQUAL(ClockWarnings(warnings), 1U);
+    BOOST_CHECK_EQUAL(warnings.GetMessages().size(), unrelated + 1);
+
+    AddMulti(offsets, {50, 10min + 1s});
+    BOOST_CHECK(offsets.WarnIfOutOfSync());
+    BOOST_CHECK_EQUAL(ClockWarnings(warnings), 1U);
+    BOOST_CHECK_EQUAL(warnings.GetMessages().size(), unrelated + 1);
+
+    AddMulti(offsets, {50, 0s});
+    BOOST_CHECK(!offsets.WarnIfOutOfSync());
+    BOOST_CHECK_EQUAL(ClockWarnings(warnings), 0U);
+    BOOST_CHECK_EQUAL(warnings.GetMessages().size(), unrelated);
+}
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -1443,7 +1443,7 @@ BOOST_AUTO_TEST_CASE(solved_block_time_follows_the_clock_not_the_template)
     bool released{false};
     std::vector<uint32_t> window_times;
 
-    const int64_t time_built{GetTime()};
+    const int64_t time_built{GetTime<std::chrono::seconds>().count()};
     constexpr int64_t delta{1000};
     const int start_height{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Height())};
     const uint256 parent{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip()->GetBlockHash())};
@@ -1605,7 +1605,7 @@ BOOST_AUTO_TEST_CASE(rpc_generated_block_time_follows_the_clock_not_the_template
         return in ? static_cast<std::streamoff>(in.tellg()) : 0;
     };
 
-    const int64_t time_built{GetTime()};
+    const int64_t time_built{GetTime<std::chrono::seconds>().count()};
     constexpr int64_t delta{1000};
     const uint256 parent{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip()->GetBlockHash())};
 

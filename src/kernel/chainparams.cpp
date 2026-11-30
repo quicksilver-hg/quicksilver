@@ -133,11 +133,15 @@ public:
         consensus.defaultAssumeValid = uint256{};
         // Name each value before the list: MSVC 14.39 rejects a consteval
         // uint256{"..."} inside the braced TrustAnchor list (C7595).
-        // Provisional, read 2026-11-16 (tip 18220); the v0.1.10 freeze appends the release anchor.
+        // 17000: provisional, read 2026-11-16 (tip 18220).
+        // 21000: the v0.1.10 release anchor, read 2026-11-30 (tip 21725).
         const uint256 anchor_17000_hash{"ff79c0ed2df2c3156141aeb0fe507a0d616218fe5eef55d694fd172ac38c439e"};
         const uint256 anchor_17000_work{"0000000000000000000000000000000000000000000000000000000000020553"};
+        const uint256 anchor_21000_hash{"323fa4c1cce8d1259c46fc1624fb2fb0b813fd41e2124eedf361f62d9dd77d72"};
+        const uint256 anchor_21000_work{"000000000000000000000000000000000000000000000000000000000002a15c"};
         SetTrustAnchors({
             {17000, anchor_17000_hash, anchor_17000_work},
+            {21000, anchor_21000_hash, anchor_21000_work},
         });
 
         // The mainnet message prefix is the ASCII sequence HGQS.
@@ -194,12 +198,12 @@ public:
         fDefaultConsistencyChecks = false;
         m_is_mockable_chain = false;
 
-        // Data from RPC: getchaintxstats 4096 dd1082dabd5ac4bab31b248121642542637bd9dae314d15cbc3bf8e4053ccb87
-        // height 17550
+        // Data from RPC: getchaintxstats 4096 323fa4c1cce8d1259c46fc1624fb2fb0b813fd41e2124eedf361f62d9dd77d72
+        // height 21000
         chainTxData = ChainTxData{
-            .nTime    = 1794685092,
-            .tx_count = 17574,
-            .dTxRate  = 0.003285386399413581,
+            .nTime    = 1795807418,
+            .tx_count = 21024,
+            .dTxRate  = 0.003104893238973687,
         };
     }
 };

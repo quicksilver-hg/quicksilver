@@ -6,7 +6,6 @@
 #ifndef QUICKSILVER_QT_VAULTMODEL_H
 #define QUICKSILVER_QT_VAULTMODEL_H
 
-#include <key.h>
 
 #include <qt/vaultmodeltransaction.h>
 
@@ -16,14 +15,13 @@
 #include <sync.h>
 
 #include <atomic>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <set>
 #include <vector>
 
 #include <QObject>
-
-enum class OutputType;
 
 class AddressTableModel;
 class ClientModel;
@@ -34,9 +32,7 @@ class SendCoinsRecipient;
 class TransactionTableModel;
 class VaultModelTransaction;
 
-class CKeyID;
 class COutPoint;
-class CPubKey;
 class uint256;
 
 namespace interfaces {
@@ -59,6 +55,10 @@ public:
     explicit VaultModel(std::unique_ptr<interfaces::Vault> vault, ClientModel& client_model, const PlatformStyle* platformStyle, QObject* parent = nullptr);
     explicit VaultModel(std::unique_ptr<interfaces::Vault> vault, interfaces::Node& node, OptionsModel* options_model, const PlatformStyle* platformStyle, QObject* parent = nullptr);
     ~VaultModel();
+
+    //! Largest local transfer note, in UTF-8 bytes, that sendCoins() saves.
+    //! The Transfer page caps its note box at the same limit.
+    static constexpr size_t MAX_TRANSFER_NOTE_BYTES{4096};
 
     enum StatusCode // Returned by sendCoins
     {
@@ -174,7 +174,6 @@ public:
 
     interfaces::Node& node() const { return m_node; }
     interfaces::Vault& vault() const { return *m_vault; }
-    ClientModel& clientModel() const;
     void setClientModel(ClientModel* client_model);
 
     QString getVaultName() const;
@@ -202,6 +201,9 @@ public:
 
     // If coin control has selected outputs, searches the total amount inside the vault.
     // Otherwise, uses the vault's cached available balance.
+    //! An unavailable vault has no amount to offer. A ready vault may offer zero.
+    std::optional<CAmount> tryGetAvailableBalance(const vault::CCoinControl* control);
+    //! Compatibility for the Transfer dialog until it handles an unavailable amount.
     CAmount getAvailableBalance(const vault::CCoinControl* control);
 
 private:

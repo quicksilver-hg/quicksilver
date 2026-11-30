@@ -15,7 +15,6 @@
 #include <cstdint>
 #include <functional>
 
-class PlatformStyle;
 class TransactionFilterProxy;
 class VaultModel;
 namespace interfaces { struct MiningStatus; }
@@ -45,7 +44,7 @@ public:
     //! Storage sizes are injected rather than read from Params() so this screen can be
     //! tested at the figures a mainnet user actually sees; the Qt suite runs on sandbox,
     //! where both are zero. Same reason Intro takes them. See doc/design/chain-storage.md.
-    explicit DesktopLaunchPage(const PlatformStyle* platform_style, uint64_t blockchain_size_gb, uint64_t chain_state_size_gb, QWidget* parent);
+    explicit DesktopLaunchPage(uint64_t blockchain_size_gb, uint64_t chain_state_size_gb, QWidget* parent);
     ~DesktopLaunchPage() override;
 
     //! The vault the instruments describe. agent_summary is empty when the vault has

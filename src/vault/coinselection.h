@@ -28,13 +28,20 @@ struct COutput {
     COutPoint outpoint;
     CTxOut txout;
     int depth;
+    //! The signed input's size. For a coin that spends no witness program it is the size in a
+    //! transaction without a witness; the stack count a witness would add is the transaction's
+    //! cost, counted by SelectionWeight (F-714).
     int input_bytes;
     bool solvable;
     bool safe;
     int64_t time;
     bool from_me;
+    //! Whether spending this coin gives the transaction a witness: it spends a witness program,
+    //! or its size was supplied and nothing more is known. Callers that build coins only for the
+    //! selection algorithms leave it false.
+    bool spends_witness;
 
-    COutput(const COutPoint& outpoint, const CTxOut& txout, int depth, int input_bytes, bool solvable, bool safe, int64_t time, bool from_me)
+    COutput(const COutPoint& outpoint, const CTxOut& txout, int depth, int input_bytes, bool solvable, bool safe, int64_t time, bool from_me, bool spends_witness = false)
         : outpoint{outpoint},
           txout{txout},
           depth{depth},
@@ -42,12 +49,26 @@ struct COutput {
           solvable{solvable},
           safe{safe},
           time{time},
-          from_me{from_me}
+          from_me{from_me},
+          spends_witness{spends_witness}
     {
     }
 
     bool operator<(const COutput& rhs) const { return outpoint < rhs.outpoint; }
 };
+
+/** Witness weight a transaction carries once any input spends a witness program: the marker and flag bytes. */
+static constexpr int WITNESS_MARKER_FLAG_WEIGHT{2};
+/** Witness weight of each input that spends no witness program, in a transaction that has a witness: its empty stack count. */
+static constexpr int EMPTY_WITNESS_STACK_WEIGHT{1};
+
+/** The weight a set of inputs adds to a transaction (F-714): their own weight, plus the witness
+ * marker, flag and empty stack counts only when at least one of them spends a witness program. */
+constexpr int SelectionWeight(int inputs_weight, size_t witness_inputs, size_t plain_inputs)
+{
+    if (witness_inputs == 0) return inputs_weight;
+    return inputs_weight + WITNESS_MARKER_FLAG_WEIGHT + static_cast<int>(plain_inputs) * EMPTY_WITNESS_STACK_WEIGHT;
+}
 
 /** Parameters for one iteration of coin selection. */
 struct CoinSelectionParams {
@@ -91,7 +112,10 @@ struct OutputGroup
     int m_depth{999};
     size_t m_ancestors{0};
     size_t m_descendants{0};
+    //! The inputs' own weight; SelectionWeight adds what their witness costs the transaction.
     int m_weight{0};
+    size_t m_witness_inputs{0};
+    size_t m_plain_inputs{0};
 
     OutputGroup() = default;
 
@@ -134,6 +158,8 @@ private:
     bool m_algo_completed{true};
     size_t m_selections_evaluated{0};
     int m_weight{0};
+    size_t m_witness_inputs{0};
+    size_t m_plain_inputs{0};
 
     template<typename T>
     void InsertInputs(const T& inputs)
@@ -164,7 +190,11 @@ public:
     std::vector<std::shared_ptr<COutput>> GetShuffledInputVector() const;
     CAmount GetTarget() const { return m_target; }
     SelectionAlgorithm GetAlgo() const { return m_algo; }
-    int GetWeight() const { return m_weight; }
+    int GetInputWeight() const { return m_weight; }
+    size_t GetWitnessInputs() const { return m_witness_inputs; }
+    size_t GetPlainInputs() const { return m_plain_inputs; }
+    //! The weight the selected inputs add to the transaction, their witness overhead included.
+    int GetWeight() const { return SelectionWeight(m_weight, m_witness_inputs, m_plain_inputs); }
 };
 
 util::Result<SelectionResult> SelectCoinsExactOrLargest(std::vector<OutputGroup>& utxo_pool, CAmount target_value, int max_selection_weight, std::optional<int> fallback_max_selection_weight = std::nullopt);

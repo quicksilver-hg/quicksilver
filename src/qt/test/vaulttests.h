@@ -33,6 +33,8 @@ private Q_SLOTS:
     void agentsPageHasNoSideScrollAt1200();
     void pagesKeepTheirTextInsidePanels();
     void receivePageSaysTheLedgerIsPublic();
+    void receiveOffersOnlyTypesWithAnActiveDescriptor();
+    void receiveRebuildsTypesWhenDescriptorsChange();
     void agentAllotmentSetupAsksToUnlock();
     void agentAllotmentStatusNeverPromisesEnforcementLater();
     void agentAllotmentStopAsksThenRefusesCosign();
@@ -54,6 +56,8 @@ private Q_SLOTS:
     void homeAndLedgerReadTransactionsAlike();
     void transferSummaryTracksAmountsAgainstSpendable();
     void captureBenchPageScreenshots();
+    void transferNoteBoxHoldsAtMost4096Utf8Bytes();
+    void transferNoteMidTextPasteKeepsTheOldText();
     void transferRecipientsAreCompactRows();
     void transferKeepsTheAddressReadableAndReviewInReach();
     void transferLabelFieldHoldsAReferenceLabel();
@@ -178,6 +182,8 @@ private Q_SLOTS:
     void transactionBurstPostsOneImmediateNotification();
     void homeLedgerBurstCoalescesColumnFits();
     // G-01 (slice FL)
+    void transferHidesReadyPanelAfterAFailedCommit();
+    void transferQuestionEscapesTheLabelOnce();
     void transferSaysAFullPoolLeftItSavedNotSent();
     void transferSaysARefusalLeftItSavedNotSent();
     void transferThroughARefusingNodeSaysSavedNotSent();
@@ -213,6 +219,9 @@ private Q_SLOTS:
     void unitControlSelectsWithoutClientModel();
     void psqtDialogWorksWithoutClientModel();
     void psqtDialogRefusesOutOfRangeOutputs();
+    void psqtDialogOffersNothingAfterARefusedLoad();
+    void psqtDialogKeepsCopyAndSaveWhenTheVaultCannotFillIt();
+    void shutdownWindowCentresOnTheMainWindow();
     void psqtSaveReportsAWriteFailure();
     void psqtBroadcastFailureNamesTheReason();
     void vaultViewRescanProgressIsOwnedAndSingle();
@@ -220,12 +229,33 @@ private Q_SLOTS:
     void homeLedgerDetailsRespectMaskValues();
     void networkPageShowsNetworkingOff();
     void networkPageAddPeerRejectsAnyWhitespace();
+    void vaultFrameReportsInvalidPeerAndUnavailablePeerList();
     void recentRequestsSkipACorruptRecord();
+    void recentRequestsKeepDatesPast2106();
+    void psqtSaveReportsAFailedWrite();
+    void psqtSaveKeepsTheEarlierFileOnAFailedWrite();
+    void coinControlUnselectsTheSpentCoinItNames();
+    void coinControlOffDropsTheCustomChange();
     void recentRequestsRemoveListsOnlyWhatWasDeleted();
     void receiveRequestMenuActsOnTheRowUnderTheCursor();
     void thinHeaderSourceIgnoresARemovedStoreOnceATipIsApplied();
     void vaultControllerNoticesAThinHeaderRefusalOncePerChange();
+    void vaultControllerLogsAThinHeaderRefusalThroughTheStartedLogger();
+    void ledgerShowsAllChangeTransaction();
+    void ledgerSortsFourDigitOutputIndexes();
+    void ledgerDateRangeExcludesUpperBound();
+    void ledgerProcessesQueuedChangesInOrder();
+    void measureLedgerWorkWithSeveralVaults();
     void startupVaultThatFailsToLoadIsReported();
+    // slice HU (F-689 remainder)
+    void sentTransferIsInHistoryWhenCoinsSentFires();
+    void pasteWhileATransferIsPreparedSaysSo();
+    void useAvailableBalanceOnABusyVaultKeepsTheAmount();
+    void recipientShortcutsActOnTheFocusedRow();
+    void recipientShortcutsReachTheOnlyRowFromOutsideIt();
+    void recipientRowNumberHasAnAccessibleName();
+    void qrCodeKeepsItsQuietZoneWithAndWithoutCaption();
+    void licenceTextIsEscapedBeforeLinking();
 };
 
 #endif // QUICKSILVER_QT_TEST_VAULTTESTS_H

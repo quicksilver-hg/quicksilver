@@ -24,10 +24,12 @@
 #include <util/time.h>
 #include <util/translation.h>
 #include <validation.h>
+#include <vault/crypter.h>
 #include <vault/scriptpubkeyman.h>
 #include <vault/test/util.h>
 #include <vault/types.h>
 #include <vault/vault.h>
+#include <vault/vaultdb.h>
 #include <vault/vaultutil.h>
 
 #include <map>
@@ -121,10 +123,44 @@ FUZZ_TARGET(scriptpubkeyman, .init = initialize_spkm)
 
     // S0212-C-03: also run against an encrypted, locked vault. Encryption is
     // after the descriptors are added, as a user would encrypt an existing vault.
+    // The state is the one EncryptVault leaves, built without its timed key
+    // derivation (two calibration rounds aimed at 100 ms each) or its strong-random
+    // master key and seed, so each input is cheap and replays byte for byte: the
+    // master key, salt and new seed come from the fuzz input, and the passphrase key
+    // takes one derivation round.
+    const SecureString passphrase{"fuzz passphrase"};
     const bool locked{fuzzed_data_provider.ConsumeBool()};
     if (locked) {
-        assert(vault.EncryptVault("fuzz passphrase"));
-        if (!vault.IsLocked()) assert(vault.Lock());
+        const auto master_bytes{ConsumeFixedLengthByteVector(fuzzed_data_provider, VAULT_CRYPTO_KEY_SIZE)};
+        const CKeyingMaterial master_key{master_bytes.begin(), master_bytes.end()};
+        CMasterKey master;
+        master.vchSalt = ConsumeFixedLengthByteVector(fuzzed_data_provider, VAULT_CRYPTO_SALT_SIZE);
+        master.nDeriveIterations = 1;
+        CCrypter crypter;
+        assert(crypter.SetKeyFromPassphrase(passphrase, master.vchSalt, master.nDeriveIterations));
+        assert(crypter.Encrypt(master_key, master.vchCryptedKey));
+        {
+            LOCK(vault.cs_vault);
+            VaultBatch batch{vault.GetDatabase()};
+            vault.mapMasterKeys[++vault.nMasterKeyMaxID] = master;
+            assert(batch.WriteMasterKey(vault.nMasterKeyMaxID, master));
+            for (ScriptPubKeyMan* spkm : vault.GetAllScriptPubKeyMans()) {
+                assert(spkm->Encrypt(master_key, &batch));
+            }
+        }
+        // EncryptVault then unlocks with the passphrase, which checks the master key
+        // against every manager, and sets up descriptors from a new seed.
+        assert(vault.IsLocked());
+        assert(vault.Unlock(passphrase));
+        {
+            LOCK(vault.cs_vault);
+            const auto seed{ConsumeFixedLengthByteVector(fuzzed_data_provider, 32)};
+            CExtKey seed_key;
+            seed_key.SetSeed(MakeByteSpan(seed));
+            VaultBatch batch{vault.GetDatabase()};
+            vault.SetupDescriptorScriptPubKeyMans(batch, seed_key);
+        }
+        assert(vault.Lock());
         assert(vault.IsLocked());
     }
 

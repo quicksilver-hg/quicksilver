@@ -12,11 +12,12 @@
 
 // The two constants below are node-local anti-DoS policy, computed on
 // 2026-11-16 using contrib/devtools/headerssync-params.py
-// --minchainwork-headers 17000: main's minimum chain work now comes from its
-// newest trust anchor, at height 17000 (F-565 (a)). Re-run the script at every
-// re-pin. The model assumes 300-second blocks, 220-byte compact headers,
-// 253-byte wire headers and a conservative 6 Gbit/s attacker bound. The
-// one-year minimum-chain-work horizon used on 2026-09-25 is superseded.
+// --minchainwork-headers 17000. Main's minimum chain work comes from its
+// newest trust anchor (F-565 (a)), so re-run the script at every new anchor.
+// Re-checked 2026-11-30 at the height-21000 anchor: 1.239x the security
+// target, so they stay. The model assumes 300-second blocks, 220-byte compact
+// headers, 253-byte wire headers and a conservative 6 Gbit/s attacker bound.
+// The one-year minimum-chain-work horizon used on 2026-09-25 is superseded.
 
 //! Store one header commitment per HEADER_COMMITMENT_PERIOD blocks.
 constexpr size_t HEADER_COMMITMENT_PERIOD{208};

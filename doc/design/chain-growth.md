@@ -1,9 +1,9 @@
 # Chain Growth and Transaction Cost
 
-> Status: **designed and landed.** The Stage 2 byte-pricing flag day added the
+> Status: **designed and landed.** The byte-pricing flag day added the
 > rules below before launch. Measurements and the public decision record are in
 > [`tools/calibration/`](../../tools/calibration/) and
-> [the Stage 2 byte-pricing record](../../tools/calibration/stage2-byte-pricing.md).
+> [the byte-pricing record](../../tools/calibration/stage2-byte-pricing.md).
 > An earlier version of this document was an open problem statement. The problem is
 > the same; the answer is now written down.
 
@@ -62,7 +62,7 @@ which is what motivated pricing UTXO creation:
 
 **At those shapes the binding storage cost is the UTXO set, not block size.** The split
 inverts at the honest 2-output shape, where blocks and undo are 84% and chainstate is
-16% — which is why pruning is an effective default for an ordinary operator even though
+16% — which is why pruning is an effective option for an ordinary operator even though
 it does nothing about the shapes above. See [chain-storage.md](chain-storage.md) §2.
 
 Honest traffic at the
@@ -205,7 +205,8 @@ condition that would reopen the decision are in
 - ~~**Who stores the chain.**~~ **Decided 2026-08-04:** consensus nodes prune by
   default, archival storage is the opt-in, and the maintainer runs one archival node at
   launch. What happens if that node disappears is written down rather than mitigated.
-  See [chain-storage.md](chain-storage.md).
+  See [chain-storage.md](chain-storage.md). Reversed 2026-11-21: consensus nodes keep the full chain
+  by default; see chain-storage.md.
 - ~~**Block-capacity scaling.**~~ **Deferred 2026-08-04 with a measured trigger**, and
   the old framing corrected: block capacity reaches only the congestion multiplier, not
   the `mean_block_work / K` base coupling that actually drives per-transaction latency
@@ -219,7 +220,8 @@ condition that would reopen the decision are in
 
 - [stage2-byte-pricing.md](../../tools/calibration/stage2-byte-pricing.md) — method,
   criteria, and the public decision record
-- [feasible-region.md](../../tools/calibration/feasible-region.md) — the Stage 1 working
+- [feasible-region.md](../../tools/calibration/feasible-region.md) — the hardware
+  measurements and the feasible region they define
 - [stage2-byte-pricing.md](../../tools/calibration/stage2-byte-pricing.md) — the
   byte-denominated model run
 - [transaction-pow.md](transaction-pow.md) — the mechanism itself

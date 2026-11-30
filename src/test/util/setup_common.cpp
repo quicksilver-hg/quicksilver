@@ -430,7 +430,7 @@ void TestChain100Setup::mineBlocks(int num_blocks)
     for (int i = 0; i < num_blocks; i++) {
         std::vector<CMutableTransaction> noTxns;
         CBlock b = CreateAndProcessBlock(noTxns, scriptPubKey);
-        SetMockTime(GetTime() + 1);
+        SetMockTime(GetTime<std::chrono::seconds>() + 1s);
         m_coinbase_txns.push_back(b.vtx[0]);
     }
 }

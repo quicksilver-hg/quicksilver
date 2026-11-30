@@ -27,7 +27,7 @@ BOOST_AUTO_TEST_CASE(file)
             "{ \"banned_nets\": ["
             "  { \"version\": 1, \"ban_created\": 0, \"banned_until\": 778, \"address\": \"aaaaaaaaa\" },"
             "  { \"version\": 2, \"ban_created\": 0, \"banned_until\": 778, \"address\": \"bbbbbbbbb\" },"
-            "  { \"version\": 1, \"ban_created\": 0, \"banned_until\": 778, \"address\": \"1.0.0.0/8\" }"
+            "  { \"version\": 1, \"ban_created\": 5, \"banned_until\": 778, \"address\": \"1.0.0.0/8\" }"
             "] }",
         };
         BOOST_REQUIRE(WriteBinaryFile(banlist_path + ".json", entries_write));
@@ -38,7 +38,15 @@ BOOST_AUTO_TEST_CASE(file)
             BanMan banman{banlist_path, /*client_interface=*/nullptr, /*default_ban_time=*/0};
             banmap_t entries_read;
             banman.GetBanned(entries_read);
-            BOOST_CHECK_EQUAL(entries_read.size(), 1);
+            BOOST_REQUIRE_EQUAL(entries_read.size(), 1);
+            // The survivor is the valid row itself, with its own fields.
+            const auto& [subnet, entry] = *entries_read.begin();
+            BOOST_CHECK_EQUAL(subnet.ToString(), "1.0.0.0/8");
+            BOOST_CHECK_EQUAL(entry.nVersion, 1);
+            BOOST_CHECK_EQUAL(entry.nCreateTime, 5);
+            BOOST_CHECK_EQUAL(entry.nBanUntil, 778);
+            BOOST_CHECK(banman.IsBanned(LookupHost("1.2.3.4", false).value()));
+            BOOST_CHECK(!banman.IsBanned(LookupHost("2.0.0.1", false).value()));
         }
     }
 }

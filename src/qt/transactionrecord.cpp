@@ -5,26 +5,17 @@
 
 #include <qt/transactionrecord.h>
 
-#include <chain.h>
 #include <interfaces/vault.h>
 #include <key_io.h>
 #include <vault/types.h>
 
 #include <stdint.h>
 
-#include <QDateTime>
+#include <tinyformat.h>
 
 using vault::ISMINE_NO;
 using vault::ISMINE_SPENDABLE;
 using vault::isminetype;
-
-/* Return positive answer if transaction should be shown in list.
- */
-bool TransactionRecord::showTransaction()
-{
-    // There are currently no cases where we hide transactions.
-    return true;
-}
 
 /*
  * Decompose CVault transaction to model transaction records.
@@ -37,7 +28,7 @@ QList<TransactionRecord> TransactionRecord::decomposeTransaction(const interface
     CAmount nDebit = wtx.debit;
     CAmount nNet = nCredit - nDebit;
     uint256 hash = wtx.tx->GetHash();
-    std::map<std::string, std::string> mapValue = wtx.value_map;
+    const auto to = wtx.value_map.find("to");
 
     isminetype fAllFromMe = ISMINE_SPENDABLE;
     bool any_from_me = false;
@@ -80,7 +71,7 @@ QList<TransactionRecord> TransactionRecord::decomposeTransaction(const interface
                 {
                     // Non-address output (for example a bare script or OP_RETURN)
                     sub.type = TransactionRecord::SendToOther;
-                    sub.address = mapValue["to"];
+                    if (to != wtx.value_map.end()) sub.address = to->second;
                 }
 
                 CAmount nValue = txout.nValue;
@@ -119,6 +110,9 @@ QList<TransactionRecord> TransactionRecord::decomposeTransaction(const interface
                 parts.append(sub);
             }
         }
+        if (fAllFromMe && parts.isEmpty()) {
+            parts.append(TransactionRecord(hash, nTime, TransactionRecord::Other, "", nNet, 0));
+        }
     } else {
         //
         // Mixed debit transaction, can't break down payees
@@ -129,7 +123,7 @@ QList<TransactionRecord> TransactionRecord::decomposeTransaction(const interface
     return parts;
 }
 
-void TransactionRecord::updateStatus(const interfaces::VaultTxStatus& wtx, const uint256& block_hash, int numBlocks, int64_t block_time)
+void TransactionRecord::updateStatus(const interfaces::VaultTxStatus& wtx, const uint256& block_hash)
 {
     // Determine transaction status
 
@@ -143,7 +137,7 @@ void TransactionRecord::updateStatus(const interfaces::VaultTxStatus& wtx, const
     default:
         typesort = 9;
     }
-    status.sortKey = strprintf("%010d-%01d-%010u-%03d-%d",
+    status.sortKey = strprintf("%010d-%01d-%010u-%010d-%d",
         wtx.block_height,
         wtx.is_coinbase ? 1 : 0,
         wtx.time_received,
@@ -199,7 +193,6 @@ void TransactionRecord::updateStatus(const interfaces::VaultTxStatus& wtx, const
 
 bool TransactionRecord::statusUpdateNeeded(const uint256& block_hash) const
 {
-    assert(!block_hash.IsNull());
     return status.m_cur_block_hash != block_hash || status.needsUpdate;
 }
 

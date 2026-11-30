@@ -11,6 +11,7 @@ import re
 import struct
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 
 
@@ -37,25 +38,49 @@ HUD_ICON_SOURCES = [
     Path("src/qt/res/src/hud_lock_open.svg"),
     Path("src/qt/res/src/hud_tx_input.svg"),
     Path("src/qt/res/src/hud_tx_output.svg"),
-    Path("src/qt/res/src/hud_tx_inout.svg"),
+    Path("src/qt/res/src/hud_connect_0.svg"),
+    Path("src/qt/res/src/hud_connect_1.svg"),
+    Path("src/qt/res/src/hud_connect_2.svg"),
+    Path("src/qt/res/src/hud_connect_3.svg"),
+    Path("src/qt/res/src/hud_connect_4.svg"),
+    Path("src/qt/res/src/hud_network_disabled.svg"),
+    Path("src/qt/res/src/hud_fontbigger.svg"),
+    Path("src/qt/res/src/hud_fontsmaller.svg"),
+    Path("src/qt/res/src/hud_mine.svg"),
 ]
-HUD_ICON_OUTPUTS = [
-    Path("src/qt/res/icons/send.png"),
-    Path("src/qt/res/icons/receive.png"),
-    Path("src/qt/res/icons/history.png"),
-    Path("src/qt/res/icons/agent.png"),
-    Path("src/qt/res/icons/overview.png"),
-    Path("src/qt/res/icons/address-book.png"),
-    Path("src/qt/res/icons/editcopy.png"),
-    Path("src/qt/res/icons/editpaste.png"),
-    Path("src/qt/res/icons/remove.png"),
-    Path("src/qt/res/icons/chevron.png"),
-    Path("src/qt/res/icons/lock_closed.png"),
-    Path("src/qt/res/icons/lock_open.png"),
-    Path("src/qt/res/icons/tx_input.png"),
-    Path("src/qt/res/icons/tx_output.png"),
-    Path("src/qt/res/icons/tx_inout.png"),
-]
+# Each output keeps the pixel size its callers were written for; the glyphs
+# redrawn for F-713 kept their upstream sizes, so no consumer changes.
+HUD_ICON_OUTPUTS = {
+    Path("src/qt/res/icons/send.png"): (128, 128),
+    Path("src/qt/res/icons/receive.png"): (128, 128),
+    Path("src/qt/res/icons/history.png"): (128, 128),
+    Path("src/qt/res/icons/agent.png"): (128, 128),
+    Path("src/qt/res/icons/overview.png"): (128, 128),
+    Path("src/qt/res/icons/address-book.png"): (128, 128),
+    Path("src/qt/res/icons/editcopy.png"): (128, 128),
+    Path("src/qt/res/icons/editpaste.png"): (128, 128),
+    Path("src/qt/res/icons/remove.png"): (128, 128),
+    Path("src/qt/res/icons/chevron.png"): (128, 128),
+    Path("src/qt/res/icons/lock_closed.png"): (128, 128),
+    Path("src/qt/res/icons/lock_open.png"): (128, 128),
+    Path("src/qt/res/icons/tx_input.png"): (128, 128),
+    Path("src/qt/res/icons/tx_output.png"): (128, 128),
+    Path("src/qt/res/icons/connect0.png"): (92, 92),
+    Path("src/qt/res/icons/connect1.png"): (92, 92),
+    Path("src/qt/res/icons/connect2.png"): (92, 92),
+    Path("src/qt/res/icons/connect3.png"): (92, 92),
+    Path("src/qt/res/icons/connect4.png"): (92, 92),
+    Path("src/qt/res/icons/network_disabled.png"): (92, 92),
+    Path("src/qt/res/icons/fontbigger.png"): (120, 78),
+    Path("src/qt/res/icons/fontsmaller.png"): (120, 78),
+    Path("src/qt/res/icons/tx_mined.png"): (128, 128),
+    # The spin-box arrows: the stylesheet rule draws them at 9x5. Their @2x
+    # variants must be exactly twice this, which lint-qt-resources.py checks.
+    Path("src/qt/res/icons/spin_up.png"): (9, 5),
+    Path("src/qt/res/icons/spin_down.png"): (9, 5),
+    Path("src/qt/res/icons/spin_up_off.png"): (9, 5),
+    Path("src/qt/res/icons/spin_down_off.png"): (9, 5),
+}
 
 
 def repo_root() -> Path:
@@ -68,6 +93,64 @@ def png_size(path: Path) -> tuple[int, int]:
     if len(header) != 24 or header[:8] != b"\x89PNG\r\n\x1a\n" or header[12:16] != b"IHDR":
         raise ValueError(f"{path} is not a PNG with an IHDR header")
     return struct.unpack(">II", header[16:24])
+
+
+def png_alpha_column_max(path: Path) -> list[int]:
+    """Per column, the highest alpha of an 8-bit RGBA, non-interlaced PNG."""
+    data = path.read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"{path} is not a PNG")
+    pos, idat, header = 8, b"", None
+    while pos < len(data):
+        length, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + length]
+        if kind == b"IHDR":
+            header = struct.unpack(">IIBBBBB", body)
+        elif kind == b"IDAT":
+            idat += body
+        pos += 12 + length
+    if header is None or header[2:] != (8, 6, 0, 0, 0):
+        raise ValueError(f"{path} must be an 8-bit RGBA, non-interlaced PNG")
+    width, height = header[0], header[1]
+    raw, stride, bpp = zlib.decompress(idat), width * 4, 4
+    previous, column_max = bytearray(stride), [0] * width
+    for row in range(height):
+        start = row * (stride + 1)
+        kind, line = raw[start], bytearray(raw[start + 1:start + 1 + stride])
+        for i in range(stride):
+            left = line[i - bpp] if i >= bpp else 0
+            up = previous[i]
+            upper_left = previous[i - bpp] if i >= bpp else 0
+            if kind == 1:
+                line[i] = (line[i] + left) & 0xFF
+            elif kind == 2:
+                line[i] = (line[i] + up) & 0xFF
+            elif kind == 3:
+                line[i] = (line[i] + (left + up) // 2) & 0xFF
+            elif kind == 4:
+                estimate = left + up - upper_left
+                pa, pb, pc = abs(estimate - left), abs(estimate - up), abs(estimate - upper_left)
+                predictor = left if pa <= pb and pa <= pc else up if pb <= pc else upper_left
+                line[i] = (line[i] + predictor) & 0xFF
+            elif kind != 0:
+                raise ValueError(f"{path} has an unknown PNG filter {kind}")
+        for x in range(width):
+            column_max[x] = max(column_max[x], line[x * 4 + 3])
+        previous = line
+    return column_max
+
+
+def shaded_bar_runs(column_max: list[int]) -> list[int]:
+    """The peak alpha of each run of inked columns, left to right."""
+    runs: list[int] = []
+    inside = False
+    for alpha in column_max:
+        if alpha and not inside:
+            runs.append(alpha)
+        elif alpha:
+            runs[-1] = max(runs[-1], alpha)
+        inside = alpha > 0
+    return runs
 
 
 def bmp_size(path: Path) -> tuple[int, int, int, int]:
@@ -165,14 +248,28 @@ def main() -> int:
         if "stroke=\"#000000\"" not in text:
             failures.append(f"{source} must render as a single-color Qt icon source")
 
-    for output in HUD_ICON_OUTPUTS:
+    for output, expected in HUD_ICON_OUTPUTS.items():
         path = root / output
         if not path.exists():
             failures.append(f"{output} is missing")
             continue
         try:
-            if png_size(path) != (128, 128):
-                failures.append(f"{output} must be exactly 128x128")
+            if png_size(path) != expected:
+                failures.append(f"{output} must be exactly {expected[0]}x{expected[1]}")
+        except ValueError as err:
+            failures.append(str(err))
+
+    # 0 peers is connect0's four bars, all shaded: present, but at a partial
+    # alpha that Qt's single-colour tint keeps, so none of them reads as lit.
+    connect0 = root / "src/qt/res/icons/connect0.png"
+    if connect0.exists():
+        try:
+            runs = shaded_bar_runs(png_alpha_column_max(connect0))
+            if len(runs) != 4 or not all(0 < alpha < 255 for alpha in runs):
+                failures.append(
+                    "src/qt/res/icons/connect0.png must show four bars, each at partial alpha "
+                    f"(found peak alphas {runs})"
+                )
         except ValueError as err:
             failures.append(str(err))
 

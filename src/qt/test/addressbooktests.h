@@ -25,6 +25,8 @@ private Q_SLOTS:
     void addressBookTests();
     void newSendingAddressDoesNotNestEventLoop();
     void exportDoesNotNestEventLoop();
+    void csvExportNeutralisesFormulasAndWritesUtf8();
+    void validatedLineEditChecksTextHoweverSet();
 };
 
 #endif // QUICKSILVER_QT_TEST_ADDRESSBOOKTESTS_H

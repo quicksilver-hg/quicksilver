@@ -59,6 +59,9 @@
        <property name="toolTip">
         <string>Choose previously used address</string>
        </property>
+       <property name="accessibleName">
+        <string>Address book</string>
+       </property>
        <property name="text">
         <string/>
        </property>
@@ -67,9 +70,6 @@
          <width>16</width>
          <height>16</height>
         </size>
-       </property>
-       <property name="shortcut">
-        <string>Alt+A</string>
        </property>
       </widget>
      </item>
@@ -78,6 +78,9 @@
        <property name="toolTip">
         <string>Paste address from clipboard</string>
        </property>
+       <property name="accessibleName">
+        <string>Paste address</string>
+       </property>
        <property name="text">
         <string/>
        </property>
@@ -86,9 +89,6 @@
          <width>16</width>
          <height>16</height>
         </size>
-       </property>
-       <property name="shortcut">
-        <string>Alt+P</string>
        </property>
       </widget>
      </item>

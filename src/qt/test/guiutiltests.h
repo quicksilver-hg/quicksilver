@@ -20,6 +20,7 @@ private Q_SLOTS:
     void timeOffsetPluralAtEveryUnit();
     void timeOffsetPairsYearsWithWeeks();
     void timeOffsetBoundariesPickTheIntendedUnit();
+    void timeOffsetOfANegativeAgeIsLeftToTheCaller();
     void saveDialogAsksBeforeReplacingTheSuffixedFile();
     void messageBoxHandsOverALiveButton();
 #if defined(Q_OS_LINUX)

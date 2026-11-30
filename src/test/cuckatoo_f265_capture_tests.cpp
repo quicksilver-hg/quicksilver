@@ -237,6 +237,26 @@ BOOST_AUTO_TEST_CASE(an_overfull_graph_is_skipped_and_logged)
     BOOST_REQUIRE_EQUAL(g_sunk.size(), 1U);
     BOOST_CHECK_MESSAGE(g_sunk[0].rfind("F265-CAPTURE SKIP a=2239 b=2048 ", 0) == 0, g_sunk[0].substr(0, 200));
     BOOST_CHECK_MESSAGE(Has(g_sunk[0], " nonce=84 len=12523 hdr="), g_sunk[0].substr(0, 200));
+
+    // The whole 12,523-byte header, as the solver saw it (nonce 84 in its last four
+    // bytes), ends the line: a capture cut anywhere past the synthetic case's 4,096
+    // bytes, but still claiming len=12523, would not replay.
+    const auto raw = test::data::f265_nonce84_prepow;
+    BOOST_REQUIRE_EQUAL(raw.size(), 12523U);
+    std::vector<unsigned char> hdr(raw.size());
+    std::memcpy(hdr.data(), raw.data(), raw.size());
+    for (int i = 0; i < 4; i++) hdr[hdr.size() - 4 + i] = (unsigned char)((84u >> (8 * i)) & 0xff);
+    std::string hex;
+    for (const unsigned char c : hdr) {
+        hex += "0123456789abcdef"[c >> 4];
+        hex += "0123456789abcdef"[c & 15];
+    }
+    const std::string tail{" nonce=84 len=12523 hdr=" + hex};
+    const size_t at{g_sunk[0].find(" nonce=84 ")};
+    BOOST_REQUIRE(at != std::string::npos);
+    BOOST_CHECK_EQUAL(g_sunk[0].size() - at, tail.size());
+    BOOST_CHECK_MESSAGE(g_sunk[0].substr(at) == tail, "the line does not end with the full 25,046-digit header");
+    BOOST_CHECK(!Has(g_sunk[0], "hdr_truncated"));
 }
 
 BOOST_AUTO_TEST_CASE(a_graph_that_fits_still_solves)

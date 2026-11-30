@@ -5,13 +5,40 @@
 
 #include <qt/qvalidatedlineedit.h>
 
-#include <qt/quicksilveraddressvalidator.h>
 #include <qt/guiconstants.h>
+
+#include <QEvent>
+#include <QValidator>
 
 QValidatedLineEdit::QValidatedLineEdit(QWidget* parent)
     : QLineEdit(parent)
 {
-    connect(this, &QValidatedLineEdit::textChanged, this, &QValidatedLineEdit::markValid);
+    // Text set by any path, including a QDataWidgetMapper or a call through a
+    // QLineEdit pointer, is checked; typing in the focused field is not, so it
+    // never flashes red, and focus-out checks it (S0239-B-02).
+    connect(this, &QValidatedLineEdit::textChanged, this, &QValidatedLineEdit::textChangedCheck);
+}
+
+void QValidatedLineEdit::textChangedCheck()
+{
+    if (hasFocus()) {
+        markValid();
+    } else {
+        checkValidity();
+    }
+}
+
+void QValidatedLineEdit::changeEvent(QEvent* event)
+{
+    // QWidget::setEnabled through a base pointer reaches here too (S0239-B-02).
+    if (event->type() == QEvent::EnabledChange) {
+        if (isEnabled()) {
+            checkValidity();
+        } else {
+            setValid(true);
+        }
+    }
+    QLineEdit::changeEvent(event);
 }
 
 void QValidatedLineEdit::setText(const QString& text)
@@ -87,23 +114,10 @@ void QValidatedLineEdit::checkValidity()
     {
         setValid(true);
     }
-    else if (hasAcceptableInput())
-    {
-        setValid(true);
-
-        // Check contents on focus out
-        if (checkValidator)
-        {
-            QString address = text();
-            int pos = 0;
-            if (checkValidator->validate(address, pos) == QValidator::Acceptable)
-                setValid(true);
-            else
-                setValid(false);
-        }
-    }
     else
-        setValid(false);
+    {
+        setValid(textAccepted());
+    }
 
     Q_EMIT validationDidChange(this);
 }
@@ -114,16 +128,22 @@ void QValidatedLineEdit::setCheckValidator(const QValidator *v)
     checkValidity();
 }
 
-bool QValidatedLineEdit::isValid()
+bool QValidatedLineEdit::textAccepted() const
 {
-    // use checkValidator in case the QValidatedLineEdit is disabled
-    if (checkValidator)
-    {
-        QString address = text();
-        int pos = 0;
-        if (checkValidator->validate(address, pos) == QValidator::Acceptable)
-            return true;
-    }
+    if (!hasAcceptableInput()) return false;
+    if (!checkValidator) return true;
+    QString input = text();
+    int pos = 0;
+    return checkValidator->validate(input, pos) == QValidator::Acceptable;
+}
 
+bool QValidatedLineEdit::isValid() const
+{
+    // An enabled field whose text the validators reject is never valid, whether
+    // or not it has been checked since it last changed (S0239-B-03). A disabled
+    // field is valid, as setEnabled(false) marks it: a proxy the user switched
+    // off is not checked (d23630fe, OptionTests). Otherwise the mark stands: a
+    // caller may mark a required empty field invalid.
+    if (isEnabled() && !text().isEmpty() && !textAccepted()) return false;
     return valid;
 }

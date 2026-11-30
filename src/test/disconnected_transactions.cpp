@@ -6,7 +6,15 @@
 #include <boost/test/unit_test.hpp>
 #include <core_memusage.h>
 #include <kernel/disconnected_transactions.h>
+#include <memusage.h>
+#include <primitives/transaction.h>
+#include <script/script.h>
 #include <test/util/setup_common.h>
+
+#include <limits>
+#include <list>
+#include <utility>
+#include <vector>
 
 BOOST_FIXTURE_TEST_SUITE(disconnected_transactions, TestChain100Setup)
 
@@ -91,6 +99,64 @@ BOOST_AUTO_TEST_CASE(disconnectpool_memory_limits)
 
         disconnectpool.clear();
     }
+}
+
+// S0076-B-06: removeForBlock drops only the named transactions and releases their usage; take() returns
+// the queue in reorg order (each block's transactions reversed, blocks in the order they were added)
+// and leaves the pool empty.
+BOOST_AUTO_TEST_CASE(disconnectpool_remove_and_take)
+{
+    // Two queued transactions of different sizes, so that a removal charged twice, or charged with
+    // the other transaction's size, changes the usage drop.
+    const auto make_tx{[](size_t outputs, size_t script_len) {
+        CMutableTransaction mtx;
+        mtx.vin.resize(1);
+        mtx.vin[0].prevout = COutPoint{Txid::FromUint256(uint256::ONE), 0};
+        mtx.vin[0].scriptSig = CScript() << std::vector<unsigned char>(script_len, 0x51);
+        mtx.vout.resize(outputs);
+        for (size_t i{0}; i < outputs; ++i) mtx.vout[i].nValue = static_cast<CAmount>(i + 1);
+        return MakeTransactionRef(std::move(mtx));
+    }};
+    const CTransactionRef small_tx{make_tx(1, 10)};
+    const CTransactionRef big_tx{make_tx(3, 200)};
+    BOOST_REQUIRE(RecursiveDynamicUsage(small_tx) != RecursiveDynamicUsage(big_tx));
+
+    std::vector<CTransactionRef> higher_block(m_coinbase_txns.begin(), m_coinbase_txns.begin() + 5);
+    std::vector<CTransactionRef> lower_block(m_coinbase_txns.begin() + 5, m_coinbase_txns.begin() + 10);
+    higher_block[2] = small_tx;
+    lower_block[1] = big_tx;
+    DisconnectedBlockTransactions disconnectpool{std::numeric_limits<size_t>::max()};
+    BOOST_CHECK(disconnectpool.AddTransactionsFromBlock(higher_block).empty());
+    BOOST_CHECK(disconnectpool.AddTransactionsFromBlock(lower_block).empty());
+    BOOST_REQUIRE_EQUAL(disconnectpool.size(), 10U);
+    const size_t full_usage{disconnectpool.DynamicMemoryUsage()};
+
+    // A block that confirms the two queued transactions and one that was never queued.
+    disconnectpool.removeForBlock({small_tx, big_tx, m_coinbase_txns[50]});
+    BOOST_CHECK_EQUAL(disconnectpool.size(), 8U);
+    // The usage drops by exactly the two transactions plus one list node and one map node each: the
+    // map's bucket array does not shrink on erase.
+    const size_t node_usage{
+        memusage::MallocUsage(sizeof(memusage::list_node<CTransactionRef>)) +
+        memusage::MallocUsage(sizeof(memusage::unordered_node<std::pair<const uint256, std::list<CTransactionRef>::iterator>>))};
+    BOOST_CHECK_EQUAL(full_usage - disconnectpool.DynamicMemoryUsage(),
+                      RecursiveDynamicUsage(small_tx) + RecursiveDynamicUsage(big_tx) + 2 * node_usage);
+    // Removing the same transactions again changes nothing.
+    const size_t after_remove{disconnectpool.DynamicMemoryUsage()};
+    disconnectpool.removeForBlock({small_tx, big_tx});
+    BOOST_CHECK_EQUAL(disconnectpool.size(), 8U);
+    BOOST_CHECK_EQUAL(disconnectpool.DynamicMemoryUsage(), after_remove);
+
+    const std::vector<CTransactionRef> expected{higher_block[4], higher_block[3], higher_block[1], higher_block[0],
+                                                lower_block[4], lower_block[3], lower_block[2], lower_block[0]};
+    const std::list<CTransactionRef> taken{disconnectpool.take()};
+    BOOST_CHECK_EQUAL_COLLECTIONS(taken.begin(), taken.end(), expected.begin(), expected.end());
+    BOOST_CHECK_EQUAL(disconnectpool.size(), 0U);
+    BOOST_CHECK(disconnectpool.take().empty());
+    // The drained pool accepts the same transactions again (their txid index was cleared too).
+    BOOST_CHECK(disconnectpool.AddTransactionsFromBlock(higher_block).empty());
+    BOOST_CHECK_EQUAL(disconnectpool.size(), 5U);
+    disconnectpool.clear();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

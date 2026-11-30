@@ -9,15 +9,15 @@
 #include <qt/quicksilverunits.h>
 
 #include <QAbstractTableModel>
-#include <QStringList>
+#include <QString>
 
+#include <array>
 #include <memory>
 
 namespace interfaces {
 class Handler;
 }
 
-class PlatformStyle;
 class TransactionRecord;
 class TransactionTablePriv;
 class VaultModel;
@@ -29,7 +29,7 @@ class TransactionTableModel : public QAbstractTableModel
     Q_OBJECT
 
 public:
-    explicit TransactionTableModel(const PlatformStyle *platformStyle, VaultModel *parent = nullptr);
+    explicit TransactionTableModel(VaultModel* parent);
     ~TransactionTableModel();
 
     enum ColumnIndex {
@@ -46,7 +46,7 @@ public:
     enum RoleIndex {
         /** Type of transaction */
         TypeRole = Qt::UserRole,
-        /** Date and time this transaction was created */
+        /** Vault transaction time (smart time when available, otherwise received time). */
         DateRole,
         /** Long description (HTML format) */
         LongDescriptionRole,
@@ -66,12 +66,10 @@ public:
         ConfirmedRole,
         /** Formatted amount, without brackets when unconfirmed */
         FormattedAmountRole,
-        /** Transaction status (TransactionRecord::Status) */
+        /** Transaction status (TransactionStatus::Status) */
         StatusRole,
         /** Blocks remaining until an immature coinbase matures */
         MaturesInRole,
-        /** Unprocessed icon */
-        RawDecorationRole,
     };
 
     int rowCount(const QModelIndex &parent) const override;
@@ -80,12 +78,13 @@ public:
     QVariant headerData(int section, Qt::Orientation orientation, int role) const override;
     QModelIndex index(int row, int column, const QModelIndex & parent = QModelIndex()) const override;
     bool processingQueuedTransactions() const { return fProcessingQueuedTransactions; }
+    void updateConfirmations();
 
     //! The words every ledger view reads a transaction with: Home's and the
     //! Ledger page's. One source, so the two never disagree.
     static QString typeWord(int type);
     static QString stateWord(int status);
-    //! The net amount with its sign ("+ 2.00000000", "− 1.50000000"); masked
+    //! The net amount with its sign, formatted in the selected unit. Masked
     //! when \p privacy is set.
     static QString signedAmount(QuicksilverUnit unit, qint64 net, bool privacy);
 
@@ -93,10 +92,9 @@ private:
     VaultModel *vaultModel;
     std::unique_ptr<interfaces::Handler> m_handler_transaction_changed;
     std::unique_ptr<interfaces::Handler> m_handler_show_progress;
-    QStringList columns;
-    TransactionTablePriv *priv;
+    std::array<QString, Amount + 1> columns;
+    std::shared_ptr<TransactionTablePriv> priv;
     bool fProcessingQueuedTransactions{false};
-    const PlatformStyle *platformStyle;
 
     void subscribeToCoreSignals();
     void unsubscribeFromCoreSignals();
@@ -107,18 +105,14 @@ private:
     QString formatTxDate(const TransactionRecord *wtx) const;
     QString formatTxType(const TransactionRecord *wtx) const;
     QString formatTxToAddress(const TransactionRecord *wtx, bool tooltip) const;
-    QString formatTxAmount(const TransactionRecord *wtx, bool showUnconfirmed=true, QuicksilverUnits::SeparatorStyle separators=QuicksilverUnits::SeparatorStyle::ALWAYS) const;
+    QString formatTxAmount(const TransactionRecord* wtx) const;
     QString formatTooltip(const TransactionRecord *rec) const;
-    QVariant txStatusDecoration(const TransactionRecord *wtx) const;
-    QVariant txAddressDecoration(const TransactionRecord *wtx) const;
+    void updateAmountColumnTitle();
 
 public Q_SLOTS:
     /* New transaction, or transaction changed status */
-    void updateTransaction(const QString &hash, int status, bool showTransaction);
-    void updateConfirmations();
+    void updateTransaction(const QString& hash, int status);
     void updateDisplayUnit();
-    /** Updates the column title to "Amount (DisplayUnit)" and emits headerDataChanged() signal for table headers to react. */
-    void updateAmountColumnTitle();
     /* Needed to update fProcessingQueuedTransactions through a QueuedConnection */
     void setProcessingQueuedTransactions(bool value) { fProcessingQueuedTransactions = value; }
 

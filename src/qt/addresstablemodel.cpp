@@ -9,6 +9,7 @@
 #include <qt/vaultmodel.h>
 
 #include <key_io.h>
+#include /* This is a source header, so hide it from AUTOUIC. */ <util/ui_change_type.h>
 #include <vault/types.h>
 #include <vault/vault.h>
 
@@ -24,11 +25,10 @@ struct AddressTableEntry
 {
     enum Type {
         Sending,
-        Receiving,
-        Hidden /* QSortFilterProxyModel will filter these out */
+        Receiving
     };
 
-    Type type;
+    Type type{Sending};
     QString label;
     QString address;
 
@@ -54,7 +54,7 @@ struct AddressTableEntryLessThan
 };
 
 /* Determine address type from address purpose */
-constexpr AddressTableEntry::Type translateTransactionType(vault::AddressPurpose purpose, bool isMine)
+constexpr AddressTableEntry::Type translateTransactionType(vault::AddressPurpose purpose)
 {
     // Change addresses aren't returned by getAddresses at all.
     switch (purpose) {
@@ -80,20 +80,19 @@ public:
         {
             for (const auto& address : vault.getAddresses())
             {
-                AddressTableEntry::Type addressType = translateTransactionType(
-                        address.purpose, address.is_mine);
+                AddressTableEntry::Type addressType = translateTransactionType(address.purpose);
                 cachedAddressTable.append(AddressTableEntry(addressType,
                                   QString::fromStdString(address.name),
                                   QString::fromStdString(EncodeDestination(address.dest))));
             }
         }
-        // std::lower_bound() and std::upper_bound() require our cachedAddressTable list to be sorted in asc order
-        // Even though the map is already sorted this re-sorting step is needed because the originating map
-        // is sorted by binary address, not by base58() address.
+        // std::lower_bound() and std::upper_bound() require our cachedAddressTable list to be sorted in asc order.
+        // The vault returns its address book in destination order, not in the order of the encoded
+        // address string, so the list is sorted here by that string.
         std::sort(cachedAddressTable.begin(), cachedAddressTable.end(), AddressTableEntryLessThan());
     }
 
-    void updateEntry(const QString &address, const QString &label, bool isMine, vault::AddressPurpose purpose, int status)
+    void updateEntry(const QString &address, const QString &label, vault::AddressPurpose purpose, int status)
     {
         // Find address / label in model
         QList<AddressTableEntry>::iterator lower = std::lower_bound(
@@ -103,7 +102,7 @@ public:
         int lowerIndex = (lower - cachedAddressTable.begin());
         int upperIndex = (upper - cachedAddressTable.begin());
         bool inModel = (lower != upper);
-        AddressTableEntry::Type newEntryType = translateTransactionType(purpose, isMine);
+        AddressTableEntry::Type newEntryType = translateTransactionType(purpose);
 
         switch(status)
         {
@@ -222,8 +221,6 @@ QVariant AddressTableModel::data(const QModelIndex &index, int role) const
             return Send;
         case AddressTableEntry::Receiving:
             return Receive;
-        case AddressTableEntry::Hidden:
-            return {};
         } // no default case, so the compiler can warn about missing cases
         assert(false);
     }
@@ -251,39 +248,51 @@ bool AddressTableModel::setData(const QModelIndex &index, const QVariant &value,
             }
             vaultModel->vault().setAddressBook(curAddress, value.toString().toStdString(), purpose);
         } else if(index.column() == Address) {
-            CTxDestination newAddress = DecodeDestination(value.toString().toStdString());
-            // Refuse to set invalid address, set error status and return false
-            if(std::get_if<CNoDestination>(&newAddress))
-            {
-                editStatus = INVALID_ADDRESS;
-                return false;
-            }
-            // Do nothing, if old address == new address
-            else if(newAddress == curAddress)
-            {
-                editStatus = NO_CHANGES;
-                return false;
-            }
-            // Check for duplicate addresses to prevent accidental deletion of addresses, if you try
-            // to paste an existing address over another address (with a different label)
-            if (vaultModel->vault().getAddress(
-                    newAddress, /* name= */ nullptr, /* is_mine= */ nullptr, /* purpose= */ nullptr))
-            {
-                editStatus = DUPLICATE_ADDRESS;
-                return false;
-            }
+            if (!checkAddressEdit(index, value.toString())) return false;
             // Double-check that we're not overwriting a receiving address
-            else if(rec->type == AddressTableEntry::Sending)
+            if(rec->type == AddressTableEntry::Sending)
             {
+                CTxDestination newAddress = DecodeDestination(value.toString().toStdString());
+                // The new entry keeps the label the vault holds for the old one, which
+                // a label edit just before may have changed; it was the address text
+                // before (S0222-A-01).
+                std::string name;
+                vaultModel->vault().getAddress(curAddress, &name, /* is_mine= */ nullptr, /* purpose= */ nullptr);
                 // Remove old entry
                 vaultModel->vault().delAddressBook(curAddress);
                 // Add new entry with new address
-                vaultModel->vault().setAddressBook(newAddress, value.toString().toStdString(), purpose);
+                vaultModel->vault().setAddressBook(newAddress, name, purpose);
             }
         }
         return true;
     }
     return false;
+}
+
+bool AddressTableModel::checkAddressEdit(const QModelIndex& index, const QString& address)
+{
+    editStatus = OK;
+    if (!index.isValid()) return false;
+    const AddressTableEntry* rec = static_cast<AddressTableEntry*>(index.internalPointer());
+    const CTxDestination curAddress = DecodeDestination(rec->address.toStdString());
+    const CTxDestination newAddress = DecodeDestination(address.toStdString());
+    // Refuse to set invalid address, set error status and return false
+    if (std::get_if<CNoDestination>(&newAddress)) {
+        editStatus = INVALID_ADDRESS;
+        return false;
+    }
+    // Do nothing, if old address == new address
+    if (newAddress == curAddress) {
+        editStatus = NO_CHANGES;
+        return false;
+    }
+    // Check for duplicate addresses to prevent accidental deletion of addresses, if you try
+    // to paste an existing address over another address (with a different label)
+    if (vaultModel->vault().getAddress(newAddress, /* name= */ nullptr, /* is_mine= */ nullptr, /* purpose= */ nullptr)) {
+        editStatus = DUPLICATE_ADDRESS;
+        return false;
+    }
+    return true;
 }
 
 QVariant AddressTableModel::headerData(int section, Qt::Orientation orientation, int role) const
@@ -330,10 +339,11 @@ QModelIndex AddressTableModel::index(int row, int column, const QModelIndex &par
 }
 
 void AddressTableModel::updateEntry(const QString &address,
-        const QString &label, bool isMine, vault::AddressPurpose purpose, int status)
+        const QString &label, bool /*isMine*/, vault::AddressPurpose purpose, int status)
 {
-    // Update address book model from Quicksilver core
-    priv->updateEntry(address, label, isMine, purpose, status);
+    // Update address book model from Quicksilver core. The row type follows
+    // the purpose alone.
+    priv->updateEntry(address, label, purpose, status);
 }
 
 QString AddressTableModel::addRow(const QString &type, const QString &label, const QString &address, const OutputType address_type)
@@ -436,11 +446,11 @@ int AddressTableModel::lookupAddress(const QString &address) const
     }
 }
 
-OutputType AddressTableModel::GetDefaultAddressType() const { return vaultModel->vault().getDefaultAddressType(); };
+OutputType AddressTableModel::GetDefaultAddressType() const { return vaultModel->vault().getDefaultAddressType(); }
 
 void AddressTableModel::emitDataChanged(int idx)
 {
     Q_EMIT dataChanged(index(idx, 0, QModelIndex()), index(idx, columns.length()-1, QModelIndex()));
 }
 
-QString AddressTableModel::GetVaultDisplayName() const { return vaultModel->getDisplayName(); };
+QString AddressTableModel::GetVaultDisplayName() const { return vaultModel->getDisplayName(); }

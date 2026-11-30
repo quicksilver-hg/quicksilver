@@ -12,9 +12,9 @@
 #include <QList>
 #include <QString>
 
+#include <string>
+
 namespace interfaces {
-class Node;
-class Vault;
 struct VaultTx;
 struct VaultTxStatus;
 }
@@ -53,7 +53,7 @@ struct TransactionStatus {
     /** Current block hash (to know whether cached status is still valid) */
     uint256 m_cur_block_hash{};
 
-    bool needsUpdate{false};
+    bool needsUpdate{true};
 };
 
 /** UI model for a transaction. A core transaction can be represented by multiple UI transactions if it has
@@ -96,7 +96,6 @@ public:
 
     /** Decompose CVault transaction to model transaction records.
      */
-    static bool showTransaction();
     static QList<TransactionRecord> decomposeTransaction(const interfaces::VaultTx& wtx);
 
     /** @name Immutable transaction attributes
@@ -115,7 +114,7 @@ public:
     /** Status: can change with block chain update */
     TransactionStatus status;
 
-    /** Return the unique identifier for this transaction (part) */
+    /** Return the transaction ID shared by all rows for this transaction. */
     QString getTxHash() const;
 
     /** Return the output index of the subtransaction  */
@@ -123,7 +122,7 @@ public:
 
     /** Update status from core vault tx.
      */
-    void updateStatus(const interfaces::VaultTxStatus& wtx, const uint256& block_hash, int numBlocks, int64_t block_time);
+    void updateStatus(const interfaces::VaultTxStatus& wtx, const uint256& block_hash);
 
     /** Return whether a status update is needed.
      */

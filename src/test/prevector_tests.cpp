@@ -11,6 +11,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <forward_list>
 #include <ranges>
 #include <vector>
@@ -67,6 +68,31 @@ BOOST_AUTO_TEST_CASE(forward_list_range_constructs_and_inserts)
     values.insert(values.end(), source.begin(), source.end());
     const std::vector<uint64_t> expected{1, 2, 3, 1, 2, 3};
     BOOST_CHECK_EQUAL_COLLECTIONS(values.begin(), values.end(), expected.begin(), expected.end());
+}
+
+// S0360-A-02: the production script type, prevector<28, unsigned char>, takes the byte branch of
+// (un)serialization. Pin its wire bytes against std::vector<unsigned char> and round-trip it across the
+// inline/heap boundary and across the 5,000,000-byte read chunk.
+BOOST_AUTO_TEST_CASE(byte_prevector_serialization_round_trips)
+{
+    using ScriptVec = prevector<28, unsigned char>;
+    for (const size_t size : {size_t{0}, size_t{1}, size_t{27}, size_t{28}, size_t{29}, size_t{300}, size_t{5'000'001}}) {
+        std::vector<unsigned char> real(size);
+        for (size_t i = 0; i < size; ++i) real[i] = static_cast<unsigned char>(i * 7 + (i >> 8));
+        const ScriptVec pre(real.begin(), real.end());
+
+        DataStream real_stream{};
+        DataStream pre_stream{};
+        real_stream << real;
+        pre_stream << pre;
+        BOOST_CHECK_MESSAGE(real_stream.str() == pre_stream.str(), "size " << size);
+
+        ScriptVec decoded(3, 0x55);
+        pre_stream >> decoded;
+        BOOST_CHECK(pre_stream.empty());
+        BOOST_CHECK_EQUAL(decoded.size(), size);
+        BOOST_CHECK_MESSAGE(std::equal(decoded.begin(), decoded.end(), real.begin(), real.end()), "size " << size);
+    }
 }
 
 template<unsigned int N, typename T>

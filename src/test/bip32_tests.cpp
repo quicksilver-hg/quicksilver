@@ -8,12 +8,15 @@
 #include <chainparams.h>
 #include <clientversion.h>
 #include <key.h>
+#include <base58.h>
 #include <key_io.h>
 #include <util/chaintype.h>
 #include <streams.h>
 #include <test/util/setup_common.h>
+#include <util/bip32.h>
 #include <util/strencodings.h>
 
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -131,9 +134,25 @@ void RunTest(const TestVector& test)
     key.SetSeed(seed);
     pubkey = key.Neuter();
     for (const TestDerivation &derive : test.vDerive) {
-        unsigned char data[74];
+        // S0327-B-02: the raw 74-byte forms are the payloads of the Base58Check strings, and decode back.
+        unsigned char data[BIP32_EXTKEY_SIZE];
+        std::vector<unsigned char> payload;
         key.Encode(data);
+        BOOST_REQUIRE(DecodeBase58Check(derive.prv, payload, 100));
+        std::vector<unsigned char> expected_payload{Params().Base58Prefix(CChainParams::EXT_SECRET_KEY)};
+        expected_payload.insert(expected_payload.end(), data, data + BIP32_EXTKEY_SIZE);
+        BOOST_CHECK(payload == expected_payload);
+        CExtKey raw_key;
+        raw_key.Decode(data);
+        BOOST_CHECK(raw_key == key);
         pubkey.Encode(data);
+        BOOST_REQUIRE(DecodeBase58Check(derive.pub, payload, 100));
+        expected_payload = Params().Base58Prefix(CChainParams::EXT_PUBLIC_KEY);
+        expected_payload.insert(expected_payload.end(), data, data + BIP32_EXTKEY_SIZE);
+        BOOST_CHECK(payload == expected_payload);
+        CExtPubKey raw_pubkey;
+        raw_pubkey.Decode(data);
+        BOOST_CHECK(raw_pubkey == pubkey);
 
         // Test private key
         BOOST_CHECK(EncodeExtKey(key) == derive.prv);
@@ -221,6 +240,19 @@ BOOST_AUTO_TEST_CASE(quicksilver_extkey_prefixes)
     BOOST_CHECK(EncodeExtKey(key).rfind("sqrv", 0) == 0);
     BOOST_CHECK(EncodeExtPubKey(pub).rfind("squb", 0) == 0);
     SelectParams(ChainType::MAIN); // restore
+}
+
+BOOST_AUTO_TEST_CASE(hd_keypath_formats)
+{
+    // Hardened elements carry the top bit; the formatter clears it and marks
+    // the element with 'h' by default or with an apostrophe on request.
+    const std::vector<uint32_t> path{0x80000000U | 44, 0x80000000U | 0, 7, 0x7fffffffU, 0xffffffffU};
+    BOOST_CHECK_EQUAL(FormatHDKeypath(path), "/44h/0h/7/2147483647/2147483647h");
+    BOOST_CHECK_EQUAL(FormatHDKeypath(path, /*apostrophe=*/true), "/44'/0'/7/2147483647/2147483647'");
+    BOOST_CHECK_EQUAL(WriteHDKeypath(path), "m/44h/0h/7/2147483647/2147483647h");
+    BOOST_CHECK_EQUAL(WriteHDKeypath(path, /*apostrophe=*/true), "m/44'/0'/7/2147483647/2147483647'");
+    BOOST_CHECK_EQUAL(WriteHDKeypath({}), "m");
+    BOOST_CHECK_EQUAL(FormatHDKeypath({}), "");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

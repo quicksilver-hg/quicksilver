@@ -51,6 +51,27 @@ class SignMessageTest(QuicksilverTestFramework):
             assert base58.startswith("S")
             assert node.verifymessage(base58, node.signmessage(base58, "message"), "message")
 
+            # S0201-C-01: the vault's own errors. Each check names its code and text.
+            vault = node.get_vault_rpc("signer")
+            assert_raises_rpc_error(-5, "Invalid address", vault.signmessage, "not-an-address", "message")
+            # A key-hash address whose key this vault does not hold.
+            assert_raises_rpc_error(-4, "Private key not available", vault.signmessage, signer.p2pkh_addr, "message")
+            # The signature verifies against the address it was made for, and only that message.
+            signature = vault.signmessage(base58, "Quicksilver message")
+            assert node.verifymessage(base58, signature, "Quicksilver message")
+            assert not node.verifymessage(base58, signature, "Quicksilver message altered")
+            assert not node.verifymessage(signer.p2pkh_addr, signature, "Quicksilver message")
+
+            # An encrypted vault signs only while unlocked.
+            node.createvault("locked_signer", passphrase="pass")
+            locked = node.get_vault_rpc("locked_signer")
+            locked_addr = locked.getnewaddress("", "base58")
+            assert_raises_rpc_error(-13, "Please enter the vault passphrase with vaultpassphrase first", locked.signmessage, locked_addr, "message")
+            locked.vaultpassphrase("pass", 60)
+            assert node.verifymessage(locked_addr, locked.signmessage(locked_addr, "message"), "message")
+            locked.vaultlock()
+            assert_raises_rpc_error(-13, "Please enter the vault passphrase with vaultpassphrase first", locked.signmessage, locked_addr, "message")
+
 
 if __name__ == "__main__":
     SignMessageTest(__file__).main()

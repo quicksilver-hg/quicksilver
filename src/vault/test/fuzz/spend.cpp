@@ -147,12 +147,8 @@ FUZZ_TARGET(vault_create_transaction, .init = initialize_setup)
                 assert(std::find(preselected.begin(), preselected.end(), in.prevout) != preselected.end());
             }
         }
-        // m_max_tx_weight is drawn and set above but the resulting weight is not
-        // asserted against it: the selection's no-input estimate (spend.cpp,
-        // tx_noinputs_size) omits the 176-byte anchor and proof tail, so a
-        // result can exceed the cap by up to 704 WU. That is a production defect
-        // (slice HN handback, proposed flag); the failing assertion is kept in
-        // gates/slice-hn, not here, so the fuzz job stays green until it is fixed.
+        // A transaction never exceeds the caller's max_tx_weight (F-714).
+        if (max_tx_weight) assert(GetTransactionWeight(*result->tx) <= *max_tx_weight);
         // A requested in-range change position is honoured when there is change.
         if (change_pos && result->change_pos && *change_pos <= recipients.size()) {
             assert(*result->change_pos == *change_pos);

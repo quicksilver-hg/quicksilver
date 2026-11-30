@@ -27,10 +27,10 @@
 #include <interfaces/vault.h>
 #include <support/allocators/secure.h>
 #include <node/interface_ui.h>
-#include <util/strencodings.h>
 #include <vault/vault.h>
 
-#include <QAction>
+#include <cassert>
+
 #include <QInputDialog>
 #include <QLineEdit>
 #include <QPointer>
@@ -49,7 +49,7 @@ VaultView::VaultView(VaultModel* vault_model, const PlatformStyle* _platformStyl
     // The ledger brings its own page margins and its Export command.
     QVBoxLayout *vbox = new QVBoxLayout();
     vbox->setContentsMargins(0, 0, 0, 0);
-    transactionView = new TransactionView(platformStyle, this);
+    transactionView = new TransactionView(this);
     transactionView->setModel(vaultModel);
     vbox->addWidget(transactionView);
     transactionsPage->setLayout(vbox);
@@ -143,13 +143,12 @@ void VaultView::setClientModel(ClientModel *_clientModel)
         miningModel = nullptr;
     }
 
-    if (_clientModel && vaultModel && !miningModel) {
+    if (_clientModel && !miningModel) {
         miningModel = new MiningModel(_clientModel->node(), vaultModel, this);
         connect(mineMintPage, &MineMintPage::startRequested, miningModel, &MiningModel::start);
         connect(mineMintPage, &MineMintPage::startScriptRequested, miningModel, &MiningModel::startScript);
         connect(mineMintPage, &MineMintPage::stopRequested, miningModel, &MiningModel::stop);
-        connect(mineMintPage, &MineMintPage::newAddressRequested, this, [this]{
-            if (!miningModel) return;
+        connect(mineMintPage, &MineMintPage::newAddressRequested, miningModel, [this]{
             mineMintPage->setPayoutAddress(miningModel->freshPayoutAddress());
         });
         connect(miningModel, &MiningModel::statusUpdated, mineMintPage, &MineMintPage::setStatus);

@@ -17,6 +17,12 @@
 //   ControlPortWriteToFile <path>   where the `port` directive writes
 //   __OwningControllerProcess <pid> exit as soon as that process is gone
 //
+// The owner directive is required, with a positive pid that is alive when the
+// stub starts: a torrc without it fails as misconfigured, so the supervised
+// start tests cannot pass on a torrc that would let a real tor outlive the node.
+// The owner is checked before every directive and at least every 50 ms during a
+// sleep, so a long sleep does not keep an orphan alive.
+//
 // The second is not decoration. On POSIX a process group does not die with the
 // process that created it, so the supervisor's promise that no Tor outlives the
 // node rests on this mechanism; a stub that ignored it would let the orphan case
@@ -32,11 +38,14 @@
 //   sleep <ms>      sleep for <ms> milliseconds
 //   append <path>   append one byte to <path>, so a parent can watch a process
 //                   that writes nothing at all still be alive
+//   owner <path>    write the owner pid read from the torrc, in decimal, to
+//                   <path>, so a test can check whose pid the torrc names
 //   loop            jump back to the first directive (runs forever)
 //   exit <code>     exit with <code>
 //
 // Running off the end exits 0.
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -117,7 +126,6 @@ std::string Unescape(const std::string& text)
 //! __OwningControllerProcess.
 bool OwnerAlive(long pid)
 {
-    if (pid <= 0) return true;
 #ifdef WIN32
     HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
     if (!h) return false;
@@ -143,6 +151,7 @@ int main(int argc, char* argv[])
     if (torrc.empty()) return kMisconfigured;
     const std::string port_file = TorrcValue(torrc, "ControlPortWriteToFile");
     const long owner_pid = ParseLong(TorrcValue(torrc, "__OwningControllerProcess"));
+    if (owner_pid <= 0 || !OwnerAlive(owner_pid)) return kMisconfigured;
 
     const char* script = std::getenv("QS_TOR_STUB_SCRIPT");
     if (!script || !script[0]) return kMisconfigured;
@@ -162,10 +171,19 @@ int main(int argc, char* argv[])
             f << Unescape(rest);
             f.flush();
         } else if (verb == "sleep") {
-            std::this_thread::sleep_for(std::chrono::milliseconds(ParseLong(rest)));
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ParseLong(rest));
+            while (std::chrono::steady_clock::now() < until) {
+                if (!OwnerAlive(owner_pid)) return 0;
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now());
+                std::this_thread::sleep_for(std::min(left, std::chrono::milliseconds{50}));
+            }
         } else if (verb == "append") {
             std::ofstream f(rest, std::ios::binary | std::ios::app);
             f << 'x';
+            f.flush();
+        } else if (verb == "owner") {
+            std::ofstream f(rest, std::ios::binary | std::ios::trunc);
+            f << owner_pid;
             f.flush();
         } else if (verb == "loop") {
             i = static_cast<size_t>(-1);   // ++i restarts at 0

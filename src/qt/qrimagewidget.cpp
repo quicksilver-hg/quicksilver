@@ -10,7 +10,6 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QDrag>
-#include <QFontDatabase>
 #include <QMenu>
 #include <QMimeData>
 #include <QMouseEvent>
@@ -66,7 +65,10 @@ bool QRImageWidget::setQR(const QString& data, const QString& text)
     qrAddrImage.fill(0xffffff);
     {
         QPainter painter(&qrAddrImage);
-        painter.drawImage(QR_IMAGE_MARGIN, 0, qrImage.scaled(QR_IMAGE_SIZE, QR_IMAGE_SIZE));
+        // Without a caption the canvas is the code's own width, so the code
+        // starts at 0: at the margin it lost its right edge (S0233-C-01).
+        const int qr_left = text.isEmpty() ? 0 : QR_IMAGE_MARGIN;
+        painter.drawImage(qr_left, 0, qrImage.scaled(QR_IMAGE_SIZE, QR_IMAGE_SIZE));
 
         if (!text.isEmpty()) {
             QRect paddedRect = qrAddrImage.rect();

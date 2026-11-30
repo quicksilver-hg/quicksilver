@@ -54,7 +54,7 @@ static RPCHelpMan setmocktime()
     // this could have an effect on relaypool time-based eviction, as well as
     // IsInitialBlockDownload().
     // TODO: figure out the right way to synchronize around mocktime, and
-    // ensure all call sites of GetTime() are accessing this safely.
+    // ensure all readers of the mockable clock are accessing this safely.
     LOCK(cs_main);
 
     const int64_t time{request.params[0].getInt<int64_t>()};

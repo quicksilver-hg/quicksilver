@@ -13,6 +13,8 @@
 #include <vault/vault.h>
 
 #include <map>
+#include <utility>
+#include <vector>
 
 namespace vault {
 isminetype InputIsMine(const CVault& vault, const CTxIn& txin)
@@ -326,29 +328,124 @@ static CAmount TxGetDelegatedCredit(const CVault& vault, const CVaultTx& wtx, co
 //! F-698: a revived transaction that spends the same coins as one from a more recently
 //! disconnected block, directly or through a parent in the vault, is not counted as pending.
 //! Only transactions that are inactive and not abandoned compete; one with no stamp is oldest.
+//! The walk through parents keeps its own stack, so a long revived chain cannot overflow the
+//! thread's stack; it visits and memoizes in the same order a recursive walk would.
 static bool IsSupersededRevival(const CVault& vault, const CVaultTx& wtx, std::map<uint256, bool>& memo) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault)
 {
     AssertLockHeld(vault.cs_vault);
     if (const auto it{memo.find(wtx.GetHash())}; it != memo.end()) return it->second;
     const auto competes{[](const CVaultTx& tx) { return tx.isInactive() && tx.isUnconfirmed(); }};
-    bool superseded{false};
-    const int64_t own{wtx.GetRevivalSequence().value_or(0)};
-    for (const uint256& rival_id : vault.GetTxConflicts(wtx)) {
-        const auto rival{vault.mapVault.find(rival_id)};
-        if (rival == vault.mapVault.end() || !competes(rival->second)) continue;
-        if (rival->second.GetRevivalSequence().value_or(0) > own) {
-            superseded = true;
+    // Whether a rival of the transaction itself is from a more recent disconnect.
+    const auto has_newer_rival{[&](const CVaultTx& tx) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault) {
+        const int64_t own{tx.GetRevivalSequence().value_or(0)};
+        for (const uint256& rival_id : vault.GetTxConflicts(tx)) {
+            const auto rival{vault.mapVault.find(rival_id)};
+            if (rival == vault.mapVault.end() || !competes(rival->second)) continue;
+            if (rival->second.GetRevivalSequence().value_or(0) > own) return true;
+        }
+        return false;
+    }};
+    if (has_newer_rival(wtx)) {
+        memo.emplace(wtx.GetHash(), true);
+        return true;
+    }
+    // Each frame is a transaction with no newer rival and the next input to look at. A frame
+    // whose parent is pushed resumes at the same input and reads the parent's memoized result.
+    std::vector<std::pair<const CVaultTx*, size_t>> stack{{&wtx, 0}};
+    while (!stack.empty()) {
+        auto& [tx, next] = stack.back();
+        bool superseded{false};
+        bool descended{false};
+        for (; next < tx->tx->vin.size(); ++next) {
+            const auto parent{vault.mapVault.find(tx->tx->vin[next].prevout.hash)};
+            if (parent == vault.mapVault.end() || !competes(parent->second)) continue;
+            if (const auto it{memo.find(parent->second.GetHash())}; it != memo.end()) {
+                if (it->second) {
+                    superseded = true;
+                    break;
+                }
+                continue;
+            }
+            if (has_newer_rival(parent->second)) {
+                memo.emplace(parent->second.GetHash(), true);
+                superseded = true;
+                break;
+            }
+            stack.emplace_back(&parent->second, 0);
+            descended = true;
             break;
         }
+        if (descended) continue;
+        memo.emplace(tx->GetHash(), superseded);
+        stack.pop_back();
     }
-    for (size_t i{0}; !superseded && i < wtx.tx->vin.size(); ++i) {
-        const auto parent{vault.mapVault.find(wtx.tx->vin[i].prevout.hash)};
-        if (parent != vault.mapVault.end() && competes(parent->second)) {
-            superseded = IsSupersededRevival(vault, parent->second, memo);
+    return memo.at(wtx.GetHash());
+}
+
+//! Whether GetBalance counts a transaction of this vault that is outside the relay pool as
+//! pending: kept, not sent yet, or revived by a disconnect (F-579). Among revived transactions
+//! that spend the same coins, only the set from the most recently disconnected block is kept
+//! (F-698).
+//!
+//! F-712 amends F-579 ruling A: a kept transaction's change counts as pending only while each
+//! input spending this vault's coins comes from a parent that is confirmed, in the relay pool,
+//! or kept itself. The change stands in for those coins, which IsSpent took out of the balance,
+//! so it may count only if they were counted. A vault cannot see a conflict on an ancestor it
+//! does not hold, so without this rule a revived spend of such a parent showed coins that do
+//! not exist. The accepted cost: while an outsider's parent is out of the relay pool (evicted,
+//! or not re-accepted after a deep reorg because of the anchor rule), the change drops out of
+//! pending until the parent is resubmitted or confirmed.
+//!
+//! The walk through kept parents keeps its own stack, so a long kept chain cannot overflow the
+//! thread's stack; it visits and memoizes in the same order a recursive walk would.
+static bool IsKeptTx(const CVault& vault, const CVaultTx& wtx, std::map<uint256, bool>& superseded_memo,
+                     std::map<uint256, bool>& kept_memo) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault)
+{
+    AssertLockHeld(vault.cs_vault);
+    if (const auto it{kept_memo.find(wtx.GetHash())}; it != kept_memo.end()) return it->second;
+    // The conditions on the transaction itself, before its parents are looked at.
+    const auto kept_itself{[&](const CVaultTx& tx) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault) {
+        return tx.isUnconfirmed() && !tx.InRelayPool() && CachedTxIsFromMe(vault, tx, ISMINE_SPENDABLE) &&
+               !IsSupersededRevival(vault, tx, superseded_memo);
+    }};
+    if (!kept_itself(wtx)) {
+        kept_memo.emplace(wtx.GetHash(), false);
+        return false;
+    }
+    // Each frame is a transaction kept by its own conditions and the next input to look at. A
+    // frame whose parent is pushed resumes at the same input and reads the parent's memoized result.
+    std::vector<std::pair<const CVaultTx*, size_t>> stack{{&wtx, 0}};
+    while (!stack.empty()) {
+        auto& [tx, next] = stack.back();
+        bool kept{true};
+        bool descended{false};
+        for (; next < tx->tx->vin.size(); ++next) {
+            const COutPoint& prevout{tx->tx->vin[next].prevout};
+            const CVaultTx* parent{vault.GetVaultTx(prevout.hash)};
+            if (parent == nullptr || prevout.n >= parent->tx->vout.size()) continue;
+            if (!(vault.IsMine(parent->tx->vout[prevout.n]) & ISMINE_SPENDABLE)) continue;
+            if (parent->isConfirmed() || parent->InRelayPool()) continue;
+            if (const auto it{kept_memo.find(parent->GetHash())}; it != kept_memo.end()) {
+                if (!it->second) {
+                    kept = false;
+                    break;
+                }
+                continue;
+            }
+            if (!kept_itself(*parent)) {
+                kept_memo.emplace(parent->GetHash(), false);
+                kept = false;
+                break;
+            }
+            stack.emplace_back(parent, 0);
+            descended = true;
+            break;
         }
+        if (descended) continue;
+        kept_memo.emplace(tx->GetHash(), kept);
+        stack.pop_back();
     }
-    memo.emplace(wtx.GetHash(), superseded);
-    return superseded;
+    return kept_memo.at(wtx.GetHash());
 }
 
 Balance GetBalance(const CVault& vault, const int min_depth, bool avoid_reuse)
@@ -366,6 +463,7 @@ Balance GetBalance(const CVault& vault, const int min_depth, bool avoid_reuse)
 
         std::set<uint256> trusted_parents;
         std::map<uint256, bool> superseded_revivals;
+        std::map<uint256, bool> kept_txs;
         for (const auto& entry : vault.mapVault)
         {
             const CVaultTx& wtx = entry.second;
@@ -386,10 +484,8 @@ Balance GetBalance(const CVault& vault, const int min_depth, bool avoid_reuse)
             // inputs as spent. Its change must count here, or the balance drops by the
             // whole change the moment it is kept (F-579). The conditions are IsSpent's,
             // so an abandoned or conflicted one frees its inputs instead. Others'
-            // transactions still need the pool. Among revived transactions that spend the
-            // same coins, only the set from the most recently disconnected block is kept (F-698).
-            const bool kept{wtx.isUnconfirmed() && !wtx.InRelayPool() && CachedTxIsFromMe(vault, wtx, ISMINE_SPENDABLE) &&
-                            !IsSupersededRevival(vault, wtx, superseded_revivals)};
+            // transactions still need the pool. IsKeptTx holds the rest (F-698, F-712).
+            const bool kept{IsKeptTx(vault, wtx, superseded_revivals, kept_txs)};
             if (!is_trusted && tx_depth == 0 && (wtx.InRelayPool() || kept)) {
                 ret.m_mine_untrusted_pending += tx_credit_mine;
             }

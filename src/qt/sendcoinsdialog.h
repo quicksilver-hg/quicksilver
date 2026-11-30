@@ -7,35 +7,36 @@
 #define QUICKSILVER_QT_SENDCOINSDIALOG_H
 
 #include <crypto/cuckatoo/gpu_devices.h>
-#include <qt/clientmodel.h>
 #include <qt/vaultmodel.h>
 #include <vault/coincontrol.h>
 
 #include <QDialog>
 #include <QElapsedTimer>
 #include <QMessageBox>
+#include <QPointer>
 #include <QString>
-#include <QStringList>
 #include <QTimer>
 
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 
+class ClientModel;
 class PlatformStyle;
 class SendCoinsEntry;
 class SendCoinsRecipient;
-enum class SynchronizationState;
 
 namespace Ui {
     class SendCoinsDialog;
 }
 
 QT_BEGIN_NAMESPACE
+class QAbstractButton;
+class QKeySequence;
 class QLabel;
 class QLineEdit;
 class QShowEvent;
-class QUrl;
 QT_END_NAMESPACE
 
 /** Dialog for Quicksilver transfers. */
@@ -87,6 +88,8 @@ public:
     static QString sendWorkGraphsConfirmationTextForTesting(quint64 graphs_tried) { return sendWorkGraphsConfirmationText(graphs_tried); }
     static bool cpuFallbackWarningRequiredForTesting(bool slow_network, bool card_will_work, bool warning_enabled);
     static QMessageBox* createCpuFallbackWarning(QWidget* parent, const std::optional<cuckatoo::GpuDiscovery>& discovery);
+    //! Writes a serialized PSQT to \a filename; false when the file was not fully written.
+    static bool writePSQTFile(const QString& filename, const std::string& serialized);
 
 public Q_SLOTS:
     void clear();
@@ -109,6 +112,8 @@ protected:
     void showEvent(QShowEvent* event) override;
 
 private:
+    //! The amounts of the visible recipient rows.
+    QList<CAmount> payAmounts() const;
     Ui::SendCoinsDialog *ui;
     ClientModel* clientModel{nullptr};
     VaultModel* model{nullptr};
@@ -135,13 +140,26 @@ private:
     std::optional<cuckatoo::GpuDiscovery> m_gpu_discovery;
     bool m_startup_notice_pending{false};
     bool m_startup_warning_queued{false};
+    //! The recipient row that last held the focus. A QPointer, so a removed
+    //! row's deletion clears it.
+    QPointer<SendCoinsEntry> m_last_focused_row;
+    //! The app-wide focusChanged connection; dropped first in the destructor.
+    QMetaObject::Connection m_focus_changed_connection;
+
+    //! The listed, not removed, row that `widget` is in, or nullptr.
+    SendCoinsEntry* recipientRowOf(QWidget* widget) const;
+    //! The row the page's Alt+A and Alt+P act on: the one holding the focus,
+    //! else the one that last held it, else the first row.
+    SendCoinsEntry* shortcutTargetRow() const;
+    //! One page-wide shortcut per key, so the key is never ambiguous however
+    //! many rows there are (c05b-10).
+    void addRecipientShortcut(const QKeySequence& key, QAbstractButton* (SendCoinsEntry::*button)() const);
 
     // Copy PSQT to clipboard and offer to save it.
     void presentPSQT(PartiallySignedQuicksilverTransaction& psqt);
     // Process VaultModel::SendCoinsReturn and generate a pair consisting
     // of a message and message flags for use in Q_EMIT message().
-    // Additional parameter msgArg can be used via .arg(msgArg).
-    void processSendCoinsReturn(const VaultModel::SendCoinsReturn &sendCoinsReturn, const QString &msgArg = QString());
+    void processSendCoinsReturn(const VaultModel::SendCoinsReturn &sendCoinsReturn);
     bool prepareTransactionForAsync(std::unique_ptr<VaultModelTransaction>& transaction, vault::CCoinControl& coin_control);
     // Format confirmation message for m_current_transaction after prepare succeeds.
     bool PrepareSendText(QString& question_string, QString& informative_text, QString& detailed_text) const;
@@ -186,7 +204,6 @@ private Q_SLOTS:
     void coinControlClipboardQuantity();
     void coinControlClipboardAmount();
     void coinControlClipboardChange();
-    void updateNumberOfBlocks(int count, const QDateTime& blockDate, double nVerificationProgress, SyncType synctype, SynchronizationState sync_state);
 
 Q_SIGNALS:
     // Fired when a message should be reported to the user
@@ -194,7 +211,7 @@ Q_SIGNALS:
 };
 
 
-#define SEND_CONFIRM_DELAY   3
+static constexpr int SEND_CONFIRM_DELAY{3};
 
 class SendConfirmationDialog : public QMessageBox
 {

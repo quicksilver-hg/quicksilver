@@ -57,10 +57,10 @@ cannot alter or steal the payment. This is backed by existing code — see
 [delegation.md](delegation.md) §1.
 
 **Must never be said: that limits are guarantees.** The script does not contain a limit,
-and the vault also refuses a co-signature over the daily limit: it co-signs any request for an active allotment that
-passes its checks. A limit is the agent's own check, applied by its own software, and an
-agent that ignores it is stopped only when the user stops the allotment. Stop binds only
-spends the vault has not already signed. Do not call it a protocol guarantee either. The
+and the vault co-signs any request for an active allotment that passes its checks. The
+funding limit is the agent's own check; an agent that ignores it is stopped only when the
+user stops the allotment. The daily limit is also checked by the vault before it co-signs.
+Stop binds only spends the vault has not already signed. Do not call it a protocol guarantee either. The
 interface says this in as many words — the word *guarantee* appears once on the agent
 screen, negated (`src/qt/agentallotmentpage.cpp`) — and it must stay that way.
 

@@ -126,8 +126,12 @@ void DoTest(const CScript& scriptPubKey, const CScript& scriptSig, const CScript
     BOOST_CHECK_MESSAGE(err == scriptError, FormatScriptError(err) + " where " + FormatScriptError((ScriptError_t)scriptError) + " expected: " + message);
 
     // Verify that removing flags from a passing test or adding flags to a failing test does not change the result.
+    // Draw from every declared flag (bits 0 to SCRIPT_VERIFY_END_MARKER's predecessor),
+    // not only the low 16, so Taproot and the newer policy flags are toggled too.
+    static_assert(SCRIPT_VERIFY_END_MARKER == (1U << 20) + 1, "update the flag mask below");
+    constexpr uint32_t all_flags{(1U << 21) - 1};
     for (int i = 0; i < 16; ++i) {
-        uint32_t extra_flags(m_rng.randbits(16));
+        uint32_t extra_flags(m_rng.rand32() & all_flags);
         uint32_t combined_flags{expect ? (flags & ~extra_flags) : (flags | extra_flags)};
         // Weed out some invalid flag combinations.
         if (combined_flags & SCRIPT_VERIFY_CLEANSTACK && ~combined_flags & (SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS)) continue;

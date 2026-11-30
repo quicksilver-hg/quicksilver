@@ -43,7 +43,8 @@ class CoinControlDialog : public QDialog
     Q_OBJECT
 
 public:
-    explicit CoinControlDialog(vault::CCoinControl& coin_control, VaultModel* model, const PlatformStyle *platformStyle, QWidget *parent = nullptr);
+    //! \a pay_amounts are the send page's recipient amounts, for the change estimate.
+    explicit CoinControlDialog(vault::CCoinControl& coin_control, VaultModel* model, const PlatformStyle *platformStyle, QWidget *parent = nullptr, QList<CAmount> pay_amounts = {});
     ~CoinControlDialog();
 
     //! Base-unit amount stored on an amount label, so copy does not parse the label text.
@@ -52,10 +53,9 @@ public:
     //! Points the amount-copy action at one row and runs it. Production uses the context menu.
     void copyContextAmountForTesting(QTreeWidgetItem* item);
 
-    // static because also called from sendcoinsdialog
-    static void updateLabels(vault::CCoinControl& m_coin_control, VaultModel*, QDialog*);
-
-    static QList<CAmount> payAmounts;
+    // static because also called from sendcoinsdialog. The pay amounts belong to
+    // the calling send page; a static list was shared by every vault (S0243-A-07).
+    static void updateLabels(vault::CCoinControl& m_coin_control, VaultModel*, QDialog*, const QList<CAmount>& pay_amounts);
 
 protected:
     void changeEvent(QEvent* e) override;
@@ -64,6 +64,7 @@ private:
     Ui::CoinControlDialog *ui;
     vault::CCoinControl& m_coin_control;
     VaultModel *model;
+    const QList<CAmount> m_pay_amounts;
     int sortColumn;
     Qt::SortOrder sortOrder;
 

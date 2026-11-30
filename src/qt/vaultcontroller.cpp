@@ -33,6 +33,7 @@
 #include <QMetaObject>
 #include <QMutexLocker>
 #include <QPointer>
+#include <QProgressDialog>
 #include <QPushButton>
 #include <QThread>
 #include <QTimer>
@@ -51,12 +52,6 @@ bool ModalIsParentedUnderVault(QWidget* modal, const VaultModel* vault_model)
     return false;
 }
 } // namespace
-
-VaultController::VaultController(ClientModel& client_model, const PlatformStyle* platform_style, QObject* parent)
-    : VaultController(client_model.node(), client_model.getOptionsModel(), platform_style, parent)
-{
-    setClientModel(&client_model);
-}
 
 VaultController::VaultController(interfaces::Node& node, OptionsModel* options_model, const PlatformStyle* platform_style, QObject* parent)
     : QObject(parent)
@@ -88,12 +83,10 @@ void VaultController::setClientModel(ClientModel* client_model)
 {
     QMutexLocker locker(&m_mutex);
     m_client_model = client_model;
-    if (m_thin_header_timer) {
-        if (m_client_model) {
-            m_thin_header_timer->stop();
-        } else {
-            m_thin_header_timer->start();
-        }
+    if (m_client_model) {
+        m_thin_header_timer->stop();
+    } else {
+        m_thin_header_timer->start();
     }
     for (VaultModel* vault_model : m_vaults) {
         vault_model->setClientModel(client_model);
@@ -109,11 +102,10 @@ void VaultController::refreshThinHeaderSource()
         return;
     }
     if (error != m_last_thin_header_error) {
-        qWarning() << "Thin vault header refresh failed:" << QString::fromStdString(error);
+        LogWarning(HgLog::QT, "Thin vault header refresh failed: %s\n", error);
         m_last_thin_header_error = std::move(error);
         // S0245-C-01: a refused store was only a log line. Tell the user once per change.
-        setThinHeaderNotice(tr("Vault balances are not being updated from the header store. %1")
-                                .arg(QString::fromStdString(m_last_thin_header_error)));
+        setThinHeaderNotice(tr("Vault balances are not being updated from the header store. The details are in debug.log."));
     }
 }
 
@@ -492,9 +484,6 @@ VaultModel* VaultController::getOrCreateVault(std::unique_ptr<interfaces::Vault>
         else finish();
     }, Qt::QueuedConnection);
 
-    // Re-emit coinsSent signal from vault model.
-    connect(vault_model, &VaultModel::coinsSent, this, &VaultController::coinsSent);
-
     Q_EMIT vaultAdded(vault_model);
 
     return vault_model;
@@ -505,7 +494,7 @@ void VaultController::removeAndDeleteVault(VaultModel* vault_model)
     // Unregister vault model.
     {
         QMutexLocker locker(&m_mutex);
-        m_vaults.erase(std::remove(m_vaults.begin(), m_vaults.end(), vault_model));
+        std::erase(m_vaults, vault_model);
     }
     Q_EMIT vaultRemoved(vault_model);
     // Currently this can trigger the unload since the model can hold the last

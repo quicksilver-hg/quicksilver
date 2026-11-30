@@ -363,7 +363,7 @@ the MA window, is the fast-moving term in tx cost.
 rate relative to the block-solver rate, S_tail = 1 COIN = 10^8 cinnabar, and
 C = `nTxPowMint` = 57143 cinnabar minted per transaction.
 
-> **Correction (2026-08-02, Stage 1 finding).** This ceiling previously placed `r`
+> **Correction (2026-08-02, Stage 1 finding; [stage legend](../../tools/calibration/README.md)).** This ceiling previously placed `r`
 > in the *numerator*, which inverts it. Spend one second on each path: the
 > transaction path completes `K / (t_tx · W)` transactions, each minting `C`; the
 > mining path completes `1 / (t_block · W)` blocks, each minting `S_tail`. The

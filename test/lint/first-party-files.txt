@@ -276,3 +276,5 @@ tools/calibration/run-m2.sh
 tools/calibration/test_model.py
 test/functional/mining_waits_for_peer_headers.py
 src/test/fuzz/util/txpow.h
+src/test/kernel_coverage_tests.cpp
+src/test/util_coverage_tests.cpp

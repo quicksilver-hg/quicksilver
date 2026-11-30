@@ -102,9 +102,17 @@ public:
      * Start the consensus opt-in saved by an earlier session. If the node would
      * start a bundled Tor and none can be found, start nothing: open the desktop
      * vault-only and say why, instead of letting node startup fail and exit
-     * (F-441). Otherwise this is requestInitialize().
+     * (F-441). Otherwise this is requestInitialize(). Returns false only when
+     * the vault-only start could not open debug.log.
      */
-    void startPersistedConsensus();
+    bool startPersistedConsensus();
+
+    /**
+     * Open debug.log for a desktop that runs without the node (F-716). Only
+     * AppInitMain starts the logger otherwise, so a vault-only start kept every
+     * log line in memory. Does nothing once logging has started.
+     */
+    static bool startVaultOnlyLogging();
 
     /// Get window identifier of QMainWindow (QuicksilverGUI)
     WId getMainWinId() const;

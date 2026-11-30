@@ -14,7 +14,9 @@
 #include <test/util/setup_common.h>
 #include <validation.h>
 
+#include <algorithm>
 #include <array>
+#include <vector>
 
 #include <boost/test/unit_test.hpp>
 
@@ -86,7 +88,7 @@ static std::map<TxValidationResult, Behaviors> expected_behaviors{
 };
 
 static bool CheckOrphanBehavior(node::TxDownloadManagerImpl& txdownload_impl, const CTransactionRef& tx, const node::RejectedTxTodo& ret, std::string& err_msg,
-                                bool expect_orphan, bool expect_keep, unsigned int expected_parents)
+                                bool expect_orphan, bool expect_keep, std::vector<Txid> expected_parents)
 {
     // Missing inputs can never result in a PackageToValidate.
     if (ret.m_package_to_validate.has_value()) {
@@ -102,8 +104,16 @@ static bool CheckOrphanBehavior(node::TxDownloadManagerImpl& txdownload_impl, co
         err_msg = strprintf("unexpectedly returned %s add to vExtraTxnForCompact", expect_keep ? "should not" : "should");
         return false;
     }
-    if (expected_parents != ret.m_unique_parents.size()) {
-        err_msg = strprintf("expected %u unique_parents, got %u", expected_parents, ret.m_unique_parents.size());
+    if (expected_parents.size() != ret.m_unique_parents.size()) {
+        err_msg = strprintf("expected %u unique_parents, got %u", expected_parents.size(), ret.m_unique_parents.size());
+        return false;
+    }
+    // The identities matter, not just the count: the caller hands them to AddKnownTx.
+    std::vector<Txid> got{ret.m_unique_parents};
+    std::sort(expected_parents.begin(), expected_parents.end());
+    std::sort(got.begin(), got.end());
+    if (expected_parents != got) {
+        err_msg = "unique_parents holds the expected count but not the expected txids";
         return false;
     }
     return true;
@@ -133,7 +143,7 @@ BOOST_FIXTURE_TEST_CASE(tx_rejection_types, TxDownloadTestSetup)
     // A new TxDownloadManagerImpl is created for each tx so we can just reuse the same one.
     TxValidationState state;
     NodeId nodeid{0};
-    std::chrono::microseconds now{GetTime()};
+    std::chrono::microseconds now{GetTime<std::chrono::seconds>().count()};
     node::TxDownloadConnectionInfo connection_info{/*m_preferred=*/false, /*m_relay_permissions=*/false, /*m_wtxid_relay=*/true};
 
     for (const auto segwit_parent : {true, false}) {
@@ -244,10 +254,11 @@ BOOST_FIXTURE_TEST_CASE(handle_missing_inputs, TxDownloadTestSetup)
         // it's in RecentRejectsFilter. Specifically, the parent is allowed to be in
         // RecentRejectsReconsiderableFilter, but it cannot be in RecentRejectsFilter.
         const bool expect_keep_orphan = !parent_recent_rej;
-        const unsigned int expected_parents = parent_recent_rej || parent_recent_conf || parent_in_relaypool ? 0 : 1;
-        // If we don't expect to keep the orphan then expected_parents is 0.
-        // !expect_keep_orphan => (expected_parents == 0)
-        BOOST_CHECK(expect_keep_orphan || expected_parents == 0);
+        std::vector<Txid> expected_parents;
+        if (!(parent_recent_rej || parent_recent_conf || parent_in_relaypool)) expected_parents.push_back(single_parent->GetHash());
+        // If we don't expect to keep the orphan then expected_parents is empty.
+        // !expect_keep_orphan => expected_parents.empty()
+        BOOST_CHECK(expect_keep_orphan || expected_parents.empty());
         const auto ret_1p1c = txdownload_impl.RelayPoolRejectedTx(orphan, state_orphan, nodeid, /*first_time_failure=*/true);
         std::string err_msg;
         const bool ok = CheckOrphanBehavior(txdownload_impl, orphan, ret_1p1c, err_msg,
@@ -259,6 +270,7 @@ BOOST_FIXTURE_TEST_CASE(handle_missing_inputs, TxDownloadTestSetup)
     {
         std::vector<CTransactionRef> parents;
         std::vector<COutPoint> outpoints;
+        std::vector<Txid> all_parent_txids;
         int32_t num_parents{24};
         CAmount total_parent_value{0};
         for (int32_t i = 0; i < num_parents; ++i) {
@@ -269,6 +281,7 @@ BOOST_FIXTURE_TEST_CASE(handle_missing_inputs, TxDownloadTestSetup)
             ProveTxPowAtTip(mtx_parent);
             auto ptx_parent = MakeTransactionRef(mtx_parent);
             parents.emplace_back(ptx_parent);
+            all_parent_txids.push_back(ptx_parent->GetHash());
             outpoints.emplace_back(ptx_parent->GetHash(), 0);
             total_parent_value += ptx_parent->vout[0].nValue;
         }
@@ -287,7 +300,7 @@ BOOST_FIXTURE_TEST_CASE(handle_missing_inputs, TxDownloadTestSetup)
             const auto ret_1p1c_parent_reconsiderable = txdownload_impl.RelayPoolRejectedTx(orphan, state_orphan, nodeid, /*first_time_failure=*/true);
             std::string err_msg;
             const bool ok = CheckOrphanBehavior(txdownload_impl, orphan, ret_1p1c_parent_reconsiderable, err_msg,
-                                                /*expect_orphan=*/true, /*expect_keep=*/true, /*expected_parents=*/num_parents);
+                                                /*expect_orphan=*/true, /*expect_keep=*/true, /*expected_parents=*/all_parent_txids);
             BOOST_CHECK_MESSAGE(ok, err_msg);
         }
 
@@ -300,7 +313,7 @@ BOOST_FIXTURE_TEST_CASE(handle_missing_inputs, TxDownloadTestSetup)
             for (int32_t i = 1; i < num_parents; ++i) {
                 txdownload_impl.RecentConfirmedTransactionsFilter().insert(parents[i]->GetHash().ToUint256());
             }
-            const unsigned int expected_parents = 1;
+            const std::vector<Txid> expected_parents{parents[0]->GetHash()};
 
             const auto ret_1recon_conf = txdownload_impl.RelayPoolRejectedTx(orphan, state_orphan, nodeid, /*first_time_failure=*/true);
             std::string err_msg;
@@ -327,7 +340,7 @@ BOOST_FIXTURE_TEST_CASE(handle_missing_inputs, TxDownloadTestSetup)
             const auto ret_2_problems = txdownload_impl.RelayPoolRejectedTx(orphan, state_orphan, nodeid, /*first_time_failure=*/true);
             std::string err_msg;
             const bool ok = CheckOrphanBehavior(txdownload_impl, orphan, ret_2_problems, err_msg,
-                                                /*expect_orphan=*/false, /*expect_keep=*/true, /*expected_parents=*/0);
+                                                /*expect_orphan=*/false, /*expect_keep=*/true, /*expected_parents=*/{});
             BOOST_CHECK_MESSAGE(ok, err_msg);
         }
     }
@@ -357,7 +370,7 @@ BOOST_FIXTURE_TEST_CASE(handle_missing_inputs, TxDownloadTestSetup)
             const auto ret_1p1c_2reconsiderable = txdownload_impl.RelayPoolRejectedTx(orphan, state_orphan, nodeid, /*first_time_failure=*/true);
             std::string err_msg;
             const bool ok = CheckOrphanBehavior(txdownload_impl, orphan, ret_1p1c_2reconsiderable, err_msg,
-                                                /*expect_orphan=*/true, /*expect_keep=*/true, /*expected_parents=*/1);
+                                                /*expect_orphan=*/true, /*expect_keep=*/true, /*expected_parents=*/{parent_2outputs->GetHash()});
             BOOST_CHECK_MESSAGE(ok, err_msg);
         }
     }

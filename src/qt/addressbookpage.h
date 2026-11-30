@@ -55,8 +55,8 @@ private:
     Mode mode;
     Tabs tab;
     QString returnValue;
-    AddressBookSortFilterProxyModel *proxyModel;
-    QMenu *contextMenu;
+    AddressBookSortFilterProxyModel* proxyModel{nullptr};
+    QMenu* contextMenu{nullptr};
     QString newAddressToSelect;
     bool m_key_hash_only{false};
     void updateWindowsTitleWithVaultName();
@@ -81,9 +81,6 @@ private Q_SLOTS:
     void contextualMenu(const QPoint &point);
     /** New entry/entries were added to address table */
     void selectNewAddress(const QModelIndex &parent, int begin, int /*end*/);
-
-Q_SIGNALS:
-    void sendCoins(QString addr);
 };
 
 #endif // QUICKSILVER_QT_ADDRESSBOOKPAGE_H

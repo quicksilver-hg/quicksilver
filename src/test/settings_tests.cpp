@@ -173,6 +173,41 @@ BOOST_AUTO_TEST_CASE(NegationOverridesDefaultSection)
     BOOST_CHECK(negated_default.GetUnsuitableSectionOnlyArgs().empty());
 }
 
+// The warning predicate, asked directly: a default-section value counts until any
+// higher-priority source sets the name, and a negation from that source is an
+// explicit override too (S0056-02).
+BOOST_AUTO_TEST_CASE(OnlyHasDefaultSectionSettingPerSource)
+{
+    common::Settings base;
+    base.ro_config[""]["foo"].emplace_back("1");
+    BOOST_CHECK(common::OnlyHasDefaultSectionSetting(base, "test", "foo"));
+
+    for (const bool negate : {true, false}) {
+        const common::SettingsValue value = negate ? common::SettingsValue{false} : common::SettingsValue{"2"};
+
+        common::Settings forced{base};
+        forced.forced_settings["foo"] = value;
+        BOOST_CHECK_MESSAGE(!common::OnlyHasDefaultSectionSetting(forced, "test", "foo"), "forced, negate=" << negate);
+
+        common::Settings command_line{base};
+        command_line.command_line_options["foo"].push_back(value);
+        BOOST_CHECK_MESSAGE(!common::OnlyHasDefaultSectionSetting(command_line, "test", "foo"), "command line, negate=" << negate);
+
+        common::Settings read_write{base};
+        read_write.rw_settings["foo"] = value;
+        BOOST_CHECK_MESSAGE(!common::OnlyHasDefaultSectionSetting(read_write, "test", "foo"), "read-write, negate=" << negate);
+
+        common::Settings network_section{base};
+        network_section.ro_config["test"]["foo"].push_back(value);
+        BOOST_CHECK_MESSAGE(!common::OnlyHasDefaultSectionSetting(network_section, "test", "foo"), "network section, negate=" << negate);
+
+        // Another network's section is not an override for this one.
+        common::Settings other_network{base};
+        other_network.ro_config["main"]["foo"].push_back(value);
+        BOOST_CHECK_MESSAGE(common::OnlyHasDefaultSectionSetting(other_network, "test", "foo"), "other network, negate=" << negate);
+    }
+}
+
 //! Check settings struct contents against expected json strings.
 static void CheckValues(const common::Settings& settings, const std::string& single_val, const std::string& list_val)
 {

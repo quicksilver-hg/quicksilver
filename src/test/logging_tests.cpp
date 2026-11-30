@@ -19,6 +19,7 @@
 #include <future>
 #include <ios>
 #include <iostream>
+#include <regex>
 #include <source_location>
 #include <string>
 #include <unordered_map>
@@ -114,6 +115,49 @@ BOOST_AUTO_TEST_CASE(logging_timer)
     auto micro_timer = HgLog::Timer<std::chrono::microseconds>("tests", "end_msg", HgLog::BENCH);
     const std::string_view result_prefix{"tests: msg ("};
     BOOST_CHECK_EQUAL(micro_timer.LogMsg("msg").substr(0, result_prefix.size()), result_prefix);
+}
+
+// Every duration format the timer has, the pre-start ("started") line, the
+// destructor's line with and without the title, and the Info-vs-Debug routing.
+// Durations vary run to run, so each line is matched whole against a pattern
+// that fixes everything but the digits.
+BOOST_FIXTURE_TEST_CASE(logging_timer_formats_and_routing, LogSetup)
+{
+    const auto check_matches = [](const std::string& text, const std::string& pattern) {
+        BOOST_CHECK_MESSAGE(std::regex_match(text, std::regex{pattern}), "\"" << text << "\" does not match " << pattern);
+    };
+    {
+        // Debug level with the category disabled: nothing is written.
+        HgLog::Timer<std::chrono::milliseconds> timer{"tests", "quiet", HgLog::BENCH};
+        check_matches(timer.LogMsg("msg"), R"(tests: msg \([0-9]+\.[0-9]{2}ms\))");
+    }
+    {
+        // Info is written whatever the category mask says.
+        HgLog::Timer<std::chrono::seconds> timer{"tests", "secs", HgLog::BENCH, HgLog::Level::Info};
+        check_matches(timer.LogMsg("msg"), R"(tests: msg \([0-9]+\.[0-9]{2}s\))");
+    }
+    LogInstance().EnableCategory(HgLog::BENCH);
+    {
+        HgLog::Timer<std::chrono::microseconds> timer{"tests", "micros", HgLog::BENCH};
+        check_matches(timer.LogMsg("msg"), R"(tests: msg \([0-9]+μs\))");
+    }
+    {
+        HgLog::Timer<std::chrono::milliseconds> timer{"tests", "once", HgLog::BENCH, HgLog::Level::Info, /*msg_on_completion=*/false};
+    }
+
+    const std::vector<std::string> log_lines{ReadDebugLogLines()};
+    const std::vector<std::string> expected{
+        R"(\[bench:info\] tests: secs started)",
+        R"(\[bench:info\] tests: secs completed \([0-9]+\.[0-9]{2}s\))",
+        R"(\[bench:debug\] tests: micros started)",
+        R"(\[bench:debug\] tests: micros completed \([0-9]+μs\))",
+        R"(\[bench:info\] tests: once started)",
+        R"(\[bench:info\] tests: completed \([0-9]+\.[0-9]{2}ms\))",
+    };
+    BOOST_REQUIRE_EQUAL(log_lines.size(), expected.size());
+    for (size_t i{0}; i < expected.size(); ++i) {
+        check_matches(log_lines[i], expected[i]);
+    }
 }
 
 BOOST_FIXTURE_TEST_CASE(logging_LogPrintStr, LogSetup)
@@ -549,6 +593,17 @@ BOOST_FIXTURE_TEST_CASE(logging_categorized_unconditional, LogSetup)
         "[vault:error] cat3: c",
     };
     BOOST_CHECK_EQUAL_COLLECTIONS(log_lines.begin(), log_lines.end(), expected.begin(), expected.end());
+}
+
+BOOST_AUTO_TEST_CASE(init_start_logging_does_nothing_once_started)
+{
+    // F-716: a desktop that starts without the node opens the log itself, and
+    // AppInitMain calls init::StartLogging again when consensus is turned on.
+    BOOST_REQUIRE(!LogInstance().Buffering());
+    const auto lines_before{ReadDebugLogLines()};
+    BOOST_CHECK(init::StartLogging(m_args));
+    BOOST_CHECK(!LogInstance().Buffering());
+    BOOST_CHECK_EQUAL(ReadDebugLogLines().size(), lines_before.size());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

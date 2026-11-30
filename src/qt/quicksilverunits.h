@@ -53,9 +53,9 @@ public:
     static QString displaySuffix(Unit unit);
     //! Longer description
     static QString description(Unit unit);
-    //! Number of cinnabar (1e-8) per unit
+    //! Number of cinnabar in one unit (1e8 for Hg, 1 for HgS)
     static qint64 factor(Unit unit);
-    //! Number of decimals left
+    //! Number of decimal places the unit shows
     static int decimals(Unit unit);
     //! Format as string
     static QString format(Unit unit, const CAmount& amount, bool plussign = false, SeparatorStyle separators = SeparatorStyle::ALWAYS, bool justify = false);
@@ -73,7 +73,7 @@ public:
     static QString formatInlineValueWithPrivacy(Unit unit, const CAmount& amount, SeparatorStyle separators, bool privacy);
     //! Parse string to coin amount
     static bool parse(Unit unit, const QString& value, CAmount* val_out);
-    //! Gets title for amount column including current display unit if optionsModel reference available */
+    //! Title for an amount column, naming the given display unit
     static QString getAmountColumnTitle(Unit unit);
     ///@}
 

@@ -154,6 +154,29 @@ void AddButtonShortcut(QAbstractButton* button, const QKeySequence& shortcut)
     QObject::connect(new QShortcut(shortcut, button), &QShortcut::activated, [button]() { button->animateClick(); });
 }
 
+//! A URI's label and message are shown and stored as typed text. Drop C0
+//! controls (newlines, NUL and the rest), DEL and the C1 controls, the line
+//! and paragraph separators U+2028 and U+2029, the Unicode bidi embedding,
+//! override and isolate characters, and the direction marks LRM, RLM and ALM
+//! (U+200E, U+200F, U+061C), which can make a label read as something else on
+//! screen (ruling 2 A, 2026-11-27).
+static QString StripUnsafeUriText(const QString& text)
+{
+    QString out;
+    out.reserve(text.size());
+    for (const QChar c : text) {
+        const char16_t u = c.unicode();
+        if (u < 0x20) continue;
+        if (u >= 0x7F && u <= 0x9F) continue;
+        if (u == 0x061C || u == 0x200E || u == 0x200F) continue;
+        if (u == 0x2028 || u == 0x2029) continue;
+        if (u >= 0x202A && u <= 0x202E) continue;
+        if (u >= 0x2066 && u <= 0x2069) continue;
+        out.append(c);
+    }
+    return out;
+}
+
 bool parseQuicksilverURI(const QUrl &uri, SendCoinsRecipient *out)
 {
     // return if URI is not valid or is no quicksilver: URI
@@ -169,7 +192,9 @@ bool parseQuicksilverURI(const QUrl &uri, SendCoinsRecipient *out)
     rv.amount = 0;
 
     QUrlQuery uriQuery(uri);
-    QList<QPair<QString, QString> > items = uriQuery.queryItems();
+    // Fully decoded: formatQuicksilverURI percent-encodes the label and message,
+    // so our own QR codes and copied URIs came back still encoded (S0297-B-01).
+    QList<QPair<QString, QString> > items = uriQuery.queryItems(QUrl::FullyDecoded);
     for (QList<QPair<QString, QString> >::iterator i = items.begin(); i != items.end(); i++)
     {
         bool fShouldReturnFalse = false;
@@ -181,12 +206,12 @@ bool parseQuicksilverURI(const QUrl &uri, SendCoinsRecipient *out)
 
         if (i->first == "label")
         {
-            rv.label = i->second;
+            rv.label = StripUnsafeUriText(i->second);
             fShouldReturnFalse = false;
         }
         if (i->first == "message")
         {
-            rv.message = i->second;
+            rv.message = StripUnsafeUriText(i->second);
             fShouldReturnFalse = false;
         }
         else if (i->first == "amount")

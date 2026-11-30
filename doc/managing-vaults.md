@@ -32,6 +32,8 @@ Vault encryption may also not protect against more sophisticated attacks. An att
 
 After encrypting the vault or changing the passphrase, a new backup needs to be created immediately. The reason is that the keypool is flushed and a new HD seed is generated after encryption. Any coins received by the new seed cannot be recovered from the previous backups.
 
+Encrypting a vault that already exists does not guarantee that its unencrypted keys are gone from the disk. The vault overwrites the records it replaces, but the operating system, the drive itself (especially an SSD), file-system snapshots and any backup made before encryption can still hold an unencrypted copy. If the vault held funds before it was encrypted and you are concerned about someone recovering data from this device or its backups, create a new vault with a passphrase from the start and send your funds to it.
+
 The vault's private key may be encrypted with `Settings` -> `Encrypt Vault…` in the GUI, or with the following command:
 
 ```

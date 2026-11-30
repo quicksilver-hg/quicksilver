@@ -750,10 +750,13 @@ BOOST_AUTO_TEST_CASE(quicksilver_main_trust_anchor_is_pinned)
     const auto main = CreateChainParams(*m_node.args, ChainType::MAIN);
     const auto& anchors = main->TrustAnchors();
     // Exact values, re-pinned every release.
-    BOOST_REQUIRE_EQUAL(anchors.size(), 1U);
+    BOOST_REQUIRE_EQUAL(anchors.size(), 2U);
     BOOST_CHECK_EQUAL(anchors[0].height, 17000);
     BOOST_CHECK_EQUAL(anchors[0].hash.ToString(), "ff79c0ed2df2c3156141aeb0fe507a0d616218fe5eef55d694fd172ac38c439e");
     BOOST_CHECK_EQUAL(anchors[0].chain_work.ToString(), "0000000000000000000000000000000000000000000000000000000000020553");
+    BOOST_CHECK_EQUAL(anchors[1].height, 21000);
+    BOOST_CHECK_EQUAL(anchors[1].hash.ToString(), "323fa4c1cce8d1259c46fc1624fb2fb0b813fd41e2124eedf361f62d9dd77d72");
+    BOOST_CHECK_EQUAL(anchors[1].chain_work.ToString(), "000000000000000000000000000000000000000000000000000000000002a15c");
     BOOST_CHECK_EQUAL(main->GetConsensus().defaultAssumeValid, anchors.back().hash);
     BOOST_CHECK_EQUAL(main->GetConsensus().nMinimumChainWork, anchors.back().chain_work);
 }

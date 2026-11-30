@@ -13,6 +13,7 @@
 #include <test/util/setup_common.h>
 #include <util/fs_helpers.h>
 #include <util/readwritefile.h>
+#include <util/string.h>
 #include <util/time.h>
 
 #include <boost/test/unit_test.hpp>
@@ -26,8 +27,11 @@
 #include <system_error>
 #include <thread>
 
-#ifndef WIN32
+#ifdef WIN32
+#include <windows.h>  // GetCurrentProcessId
+#else
 #include <stdlib.h>   // setenv
+#include <unistd.h>   // getpid
 #endif
 
 BOOST_FIXTURE_TEST_SUITE(bundled_tor_tests, BasicTestingSetup)
@@ -195,6 +199,16 @@ fs::path arrange_stub(const fs::path& dir, const std::string& directives)
     return fs::PathFromString(TOR_STUB_PATH);
 }
 
+//! This process's pid, as the supervisor's SelfPid() reports it.
+int64_t self_pid()
+{
+#ifdef WIN32
+    return static_cast<int64_t>(GetCurrentProcessId());
+#else
+    return static_cast<int64_t>(getpid());
+#endif
+}
+
 uintmax_t file_size_or_zero(const fs::path& p)
 {
     std::error_code ec;
@@ -220,6 +234,24 @@ BOOST_AUTO_TEST_CASE(a_reported_control_port_is_returned_and_the_child_is_superv
     BOOST_CHECK(!tor::BundledTorStopped());
     tor::StopBundledTor();
     BOOST_CHECK(!tor::BundledTorStopped());
+}
+
+BOOST_AUTO_TEST_CASE(the_started_tor_is_owned_by_this_process)
+{
+    // __OwningControllerProcess is what ends a Tor whose node died without
+    // stopping it, so the torrc a real start writes must name this process. The
+    // stub refuses a torrc without a live positive owner, and the owner directive
+    // reports the pid it read.
+    const fs::path owner_file = m_args.GetDataDirNet() / "tor-owner.pid";
+    const fs::path stub = arrange_stub(
+        m_args.GetDataDirNet(),
+        "owner " + fs::PathToString(owner_file) + "\nport PORT=127.0.0.1:41234\\n\nsleep 60000\n");
+    const auto result = tor::StartBundledTor(m_args.GetDataDirNet(), stub);
+    BOOST_REQUIRE_MESSAGE(result, util::ErrorString(result).original);
+    const auto [ok, owner] = ReadBinaryFile(owner_file);
+    BOOST_REQUIRE(ok);
+    BOOST_CHECK_EQUAL(owner, util::ToString(self_pid()));
+    tor::StopBundledTor();
 }
 
 BOOST_AUTO_TEST_CASE(startup_reserves_the_bundled_tor_slot)

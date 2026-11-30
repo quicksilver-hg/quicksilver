@@ -6,11 +6,9 @@
 # than touching the generated PNG/ICO/BMP/XPM files by hand.
 #
 # Other sources in src/qt/res/src/:
-#   hud_*.svg               written by contrib/devtools/gen-qt-hud-icons.py (run below)
-#   connect-*.svg, network_disabled.svg, mine.svg, proxy.svg, clock_*.svg,
-#   transaction0.svg
-#                           upstream sources with no export recipe; their PNGs are
-#                           committed as they were drawn, not regenerated here.
+#   hud_*.svg, spin_*.svg   written by contrib/devtools/gen-qt-hud-icons.py (run below)
+#   proxy.svg               upstream source with no export recipe; its PNG is
+#                           committed as it was drawn, not regenerated here.
 #
 # Requires: rsvg-convert (librsvg), ImageMagick `convert`, and python3 (for
 # contrib/devtools/gen-qt-hud-icons.py).

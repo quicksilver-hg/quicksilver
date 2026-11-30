@@ -9,8 +9,10 @@
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
 
+#include <limits>
 #include <stdint.h>
 #include <string>
+#include <vector>
 
 #include <boost/test/unit_test.hpp>
 
@@ -242,6 +244,66 @@ BOOST_AUTO_TEST_CASE(noncanonical)
     // 0x01ffffff encoded with nine bytes:
     ss << Span{"\xff\xff\xff\xff\x01\x00\x00\x00\x00"}.first(9);
     BOOST_CHECK_EXCEPTION(ReadCompactSize(ss), std::ios_base::failure, isCanonicalException);
+}
+
+// S0366-C-01: the range check and truncated encodings of ReadCompactSize.
+BOOST_AUTO_TEST_CASE(compactsize_range_and_truncation)
+{
+    {
+        DataStream ss{};
+        WriteCompactSize(ss, MAX_SIZE);
+        BOOST_CHECK_EQUAL(ReadCompactSize(ss), MAX_SIZE);
+        BOOST_CHECK(ss.empty());
+    }
+    {
+        DataStream ss{};
+        WriteCompactSize(ss, MAX_SIZE + 1);
+        BOOST_CHECK_EXCEPTION(ReadCompactSize(ss), std::ios_base::failure, HasReason{"ReadCompactSize(): size too large"});
+    }
+    {
+        // Without the range check the same encoding is a valid number.
+        DataStream ss{};
+        WriteCompactSize(ss, MAX_SIZE + 1);
+        BOOST_CHECK_EQUAL(ReadCompactSize(ss, /*range_check=*/false), MAX_SIZE + 1);
+    }
+    // Each multi-byte prefix with one byte too few, and an empty stream.
+    for (const std::string& truncated : {std::string{}, std::string{"\xfd\xfd", 2},
+                                         std::string{"\xfe\x00\x00\x01", 4},
+                                         std::string{"\xff\x00\x00\x00\x00\x01\x00\x00", 8}}) {
+        DataStream ss{};
+        ss << Span{truncated};
+        BOOST_CHECK_EXCEPTION(ReadCompactSize(ss), std::ios_base::failure, HasReason{"end of data"});
+    }
+}
+
+// S0366-C-02: both overflow branches of ReadVarInt.
+BOOST_AUTO_TEST_CASE(varint_overflow)
+{
+    {
+        // Continuation bytes that grow the value past the type's width.
+        DataStream ss{};
+        ss << Span{std::string(10, '\x80')};
+        BOOST_CHECK_EXCEPTION((ReadVarInt<DataStream, VarIntMode::DEFAULT, uint32_t>(ss)), std::ios_base::failure,
+                              HasReason{"ReadVarInt(): size too large"});
+    }
+    {
+        // A continuation byte that leaves the value at the type's maximum, so the increment would wrap.
+        DataStream ss{};
+        WriteVarInt<DataStream, VarIntMode::DEFAULT, uint32_t>(ss, (std::numeric_limits<uint32_t>::max() >> 7) - 1);
+        std::vector<std::byte> bytes{ss.begin(), ss.end()};
+        bytes.back() |= std::byte{0x80};
+        bytes.push_back(std::byte{0xff});
+        DataStream crafted{bytes};
+        BOOST_CHECK_EXCEPTION((ReadVarInt<DataStream, VarIntMode::DEFAULT, uint32_t>(crafted)), std::ios_base::failure,
+                              HasReason{"ReadVarInt(): size too large"});
+    }
+    {
+        // The largest value still round-trips.
+        DataStream ss{};
+        WriteVarInt<DataStream, VarIntMode::DEFAULT, uint32_t>(ss, std::numeric_limits<uint32_t>::max());
+        BOOST_CHECK_EQUAL((ReadVarInt<DataStream, VarIntMode::DEFAULT, uint32_t>(ss)), std::numeric_limits<uint32_t>::max());
+        BOOST_CHECK(ss.empty());
+    }
 }
 
 BOOST_AUTO_TEST_CASE(class_methods)
@@ -498,6 +560,17 @@ BOOST_AUTO_TEST_CASE(with_params_derived)
 
     BOOST_CHECK_EQUAL(stream.str(), "\x0F\x02xy"
                                     "0f\x02XY");
+
+    // S0366-C-03: the read branch restores each written form.
+    Derived raw_lower;
+    stream >> RAW_LOWER(raw_lower);
+    BOOST_CHECK_EQUAL(raw_lower.m_base_data, 0x0F);
+    BOOST_CHECK_EQUAL(raw_lower.m_derived_data, "xy");
+    Derived hex_upper;
+    stream >> HEX_UPPER(hex_upper);
+    BOOST_CHECK_EQUAL(hex_upper.m_base_data, 0x0F);
+    BOOST_CHECK_EQUAL(hex_upper.m_derived_data, "XY");
+    BOOST_CHECK(stream.empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

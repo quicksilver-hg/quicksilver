@@ -53,7 +53,7 @@ VaultModel::VaultModel(std::unique_ptr<interfaces::Vault> vault, ClientModel& cl
     setClientModel(&client_model);
 }
 
-VaultModel::VaultModel(std::unique_ptr<interfaces::Vault> vault, interfaces::Node& node, OptionsModel* options_model, const PlatformStyle* platformStyle, QObject* parent) : QObject(parent),
+VaultModel::VaultModel(std::unique_ptr<interfaces::Vault> vault, interfaces::Node& node, OptionsModel* options_model, const PlatformStyle*, QObject* parent) : QObject(parent),
                                                                                                                                                                              m_vault(std::move(vault)),
                                                                                                                                                                              m_client_model(nullptr),
                                                                                                                                                                              m_node(node),
@@ -61,10 +61,11 @@ VaultModel::VaultModel(std::unique_ptr<interfaces::Vault> vault, interfaces::Nod
                                                                                                                                                                              timer(new QTimer(this))
 {
     addressTableModel = new AddressTableModel(this);
-    transactionTableModel = new TransactionTableModel(platformStyle, this);
+    transactionTableModel = new TransactionTableModel(this);
     recentRequestsTableModel = new RecentRequestsTableModel(this);
 
     subscribeToCoreSignals();
+    cachedEncryptionStatus = getEncryptionStatus();
     // The startup resubmission runs before this model exists. Queued, so whoever
     // shows this model's messages has connected by then.
     QMetaObject::invokeMethod(this, "announceExpiredTransfers", Qt::QueuedConnection);
@@ -73,6 +74,8 @@ VaultModel::VaultModel(std::unique_ptr<interfaces::Vault> vault, interfaces::Nod
 VaultModel::~VaultModel()
 {
     unsubscribeFromCoreSignals();
+    delete transactionTableModel;
+    transactionTableModel = nullptr;
 }
 
 void VaultModel::startPollBalance()
@@ -188,7 +191,7 @@ VaultModel::SendCoinsReturn VaultModel::prepareTransaction(VaultModelTransaction
     std::vector<CRecipient> vecSend;
 
     if (recipients.empty()) {
-        return OK;
+        return InvalidAmount;
     }
 
     QSet<QString> setAddress; // Used to detect duplicates
@@ -200,7 +203,7 @@ VaultModel::SendCoinsReturn VaultModel::prepareTransaction(VaultModelTransaction
             if (!validateAddress(rcp.address)) {
                 return InvalidAddress;
             }
-            if (rcp.amount <= 0) {
+            if (rcp.amount <= 0 || !MoneyRange(rcp.amount) || total > MAX_MONEY - rcp.amount) {
                 return InvalidAmount;
             }
             setAddress.insert(rcp.address);
@@ -248,7 +251,7 @@ VaultModel::SendCoinsReturn VaultModel::prepareTransaction(VaultModelTransaction
                                    IsSolverConfigurationError(error));
         }
 
-    } catch (const std::runtime_error& err) {
+    } catch (const std::exception& err) {
         // Something unexpected happened, instruct user to report this bug.
         return SendCoinsReturn(TransactionCreationFailed, QString::fromStdString(err.what()));
     }
@@ -258,6 +261,12 @@ VaultModel::SendCoinsReturn VaultModel::prepareTransaction(VaultModelTransaction
 
 VaultModel::SendCoinsReturn VaultModel::sendCoins(VaultModelTransaction& transaction)
 {
+    if (!transaction.getWtx()) return TransactionCommitFailed;
+
+    auto transfer_note = transaction.getTransferNote().toStdString();
+    if (transfer_note.size() > MAX_TRANSFER_NOTE_BYTES) {
+        return SendCoinsReturn(TransactionCommitFailed, tr("The transfer note exceeds the %1-byte limit.").arg(MAX_TRANSFER_NOTE_BYTES));
+    }
     QByteArray transaction_array; /* store serialized transaction */
     std::optional<std::string> not_accepted_reason;
 
@@ -270,8 +279,8 @@ VaultModel::SendCoinsReturn VaultModel::sendCoins(VaultModelTransaction& transac
 
         auto& newTx = transaction.getWtx();
         interfaces::VaultValueMap value_map;
-        if (!transaction.getTransferNote().isEmpty()) {
-            value_map.emplace("quicksilver_transfer_note", transaction.getTransferNote().toStdString());
+        if (!transfer_note.empty()) {
+            value_map.emplace("quicksilver_transfer_note", std::move(transfer_note));
         }
         const auto committed{vault().commitTransaction(newTx, std::move(value_map), std::move(vOrderForm))};
         if (!committed) {
@@ -313,12 +322,6 @@ VaultModel::SendCoinsReturn VaultModel::sendCoins(VaultModelTransaction& transac
 OptionsModel* VaultModel::getOptionsModel() const
 {
     return optionsModel;
-}
-
-ClientModel& VaultModel::clientModel() const
-{
-    assert(m_client_model);
-    return *m_client_model;
 }
 
 AddressTableModel* VaultModel::getAddressTableModel() const
@@ -373,7 +376,7 @@ bool VaultModel::changePassphrase(const SecureString& oldPass, const SecureStrin
     // Check the old passphrase before locking: a mistyped one must leave an unlocked
     // vault unlocked (S0217-A-07). unlock() with a wrong passphrase changes nothing.
     if (!m_vault->unlock(oldPass)) return false;
-    m_vault->lock(); // Make sure vault is locked before attempting pass change
+    if (!m_vault->lock()) return false;
     // The lock status is Locked before and after, so updateStatus() would not notice. The vault itself
     // reports the master-key write (F-613), so Home hears of it as it does of an RPC change.
     return m_vault->changeVaultPassphrase(oldPass, newPass);
@@ -666,13 +669,13 @@ bool VaultModel::isMultivault() const
 
 uint256 VaultModel::getLastBlockProcessed() const
 {
-    return m_client_model ? m_client_model->getBestBlockHash() : uint256{};
+    return m_cached_last_update_tip;
 }
 
-CAmount VaultModel::getAvailableBalance(const CCoinControl* control)
+std::optional<CAmount> VaultModel::tryGetAvailableBalance(const CCoinControl* control)
 {
     if (!canCreateTransactionsNow()) {
-        return 0;
+        return std::nullopt;
     }
 
     // No selected coins, return the cached balance
@@ -682,4 +685,9 @@ CAmount VaultModel::getAvailableBalance(const CCoinControl* control)
     }
     // Fetch balance from the vault, taking into account the selected coins
     return vault().getAvailableBalance(*control);
+}
+
+CAmount VaultModel::getAvailableBalance(const CCoinControl* control)
+{
+    return tryGetAvailableBalance(control).value_or(0);
 }

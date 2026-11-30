@@ -42,6 +42,8 @@ BOOST_AUTO_TEST_CASE(vaultinit_verify_vaultdir_does_not_exist)
         bool result = m_vault_loader->verify();
         BOOST_CHECK(result == false);
     }
+    // A refused -vaultdir is left as given, never rewritten (S0206-C-02).
+    BOOST_CHECK_EQUAL(m_args.GetPathArg("-vaultdir"), m_vaultdir_path_cases["nonexistent"]);
 }
 
 BOOST_AUTO_TEST_CASE(vaultinit_verify_vaultdir_is_not_directory)
@@ -52,6 +54,8 @@ BOOST_AUTO_TEST_CASE(vaultinit_verify_vaultdir_is_not_directory)
         bool result = m_vault_loader->verify();
         BOOST_CHECK(result == false);
     }
+    // A refused -vaultdir is left as given, never rewritten (S0206-C-02).
+    BOOST_CHECK_EQUAL(m_args.GetPathArg("-vaultdir"), m_vaultdir_path_cases["file"]);
 }
 
 BOOST_AUTO_TEST_CASE(vaultinit_verify_vaultdir_is_not_relative)
@@ -62,6 +66,8 @@ BOOST_AUTO_TEST_CASE(vaultinit_verify_vaultdir_is_not_relative)
         bool result = m_vault_loader->verify();
         BOOST_CHECK(result == false);
     }
+    // A refused -vaultdir is left as given, never rewritten (S0206-C-02).
+    BOOST_CHECK_EQUAL(m_args.GetPathArg("-vaultdir"), m_vaultdir_path_cases["relative"]);
 }
 
 BOOST_AUTO_TEST_CASE(vaultinit_verify_vaultdir_no_trailing)
@@ -83,6 +89,32 @@ BOOST_AUTO_TEST_CASE(vaultinit_verify_vaultdir_no_trailing2)
     fs::path expected_path = fs::canonical(m_vaultdir_path_cases["default"]);
     BOOST_CHECK_EQUAL(vaultdir, expected_path);
 }
+
+BOOST_AUTO_TEST_CASE(vaultinit_verify_vaultdir_unset)
+{
+    // S0206-C-02: without -vaultdir the default vault directory is used and verify succeeds,
+    // leaving the option unset.
+    BOOST_REQUIRE(!m_args.IsArgSet("-vaultdir"));
+    BOOST_CHECK(m_vault_loader->verify());
+    BOOST_CHECK(!m_args.IsArgSet("-vaultdir"));
+}
+
+#ifndef WIN32
+BOOST_AUTO_TEST_CASE(vaultinit_verify_vaultdir_symlink_is_canonicalised)
+{
+    // S0206-C-01: verify rewrites -vaultdir to its canonical path. The other success cases pass
+    // a path that is already canonical, and GetPathArg normalises "." and ".." lexically, so
+    // only a symlink shows the rewrite. Windows needs a privilege to create one (see
+    // test/lint/lint-platform-guarded-tests.py).
+    const fs::path link{m_datadir / "vaults_link"};
+    fs::create_directory_symlink(m_vaultdir_path_cases["default"], link);
+    SetVaultDir(link);
+    BOOST_CHECK(m_vault_loader->verify());
+    const fs::path vaultdir{m_args.GetPathArg("-vaultdir")};
+    BOOST_CHECK(vaultdir != link);
+    BOOST_CHECK_EQUAL(vaultdir, fs::canonical(m_vaultdir_path_cases["default"]));
+}
+#endif
 
 BOOST_AUTO_TEST_SUITE_END()
 } // namespace vault

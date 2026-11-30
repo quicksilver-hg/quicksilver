@@ -11,12 +11,9 @@
 
 #include <QDialog>
 #include <QPersistentModelIndex>
-#include <QHeaderView>
 #include <QItemSelection>
-#include <QKeyEvent>
 #include <QMenu>
 #include <QPoint>
-#include <QVariant>
 
 class PlatformStyle;
 class VaultModel;
@@ -38,6 +35,7 @@ public:
     explicit ReceiveCoinsDialog(const PlatformStyle *platformStyle, QWidget *parent = nullptr);
     ~ReceiveCoinsDialog();
 
+    //! Call once: the connections it makes are not undone by a later call (S0240-A-06).
     void setModel(VaultModel *model);
 
 public Q_SLOTS:
@@ -52,13 +50,14 @@ private:
     QAction* copyLabelAction;
     QAction* copyMessageAction;
     QAction* copyAmountAction;
-    const PlatformStyle *platformStyle;
 
     //! The row the context menu was opened on.
     QPersistentModelIndex m_menu_row;
     QModelIndex menuRow() const;
     void copyColumnToClipboard(int column);
     void finishReceiveRequest(const QString& address, const QString& label, OutputType address_type);
+    //! Rebuilds the offered address types and the request button from the vault.
+    void updateAddressTypes();
 
 private Q_SLOTS:
     void on_receiveButton_clicked();

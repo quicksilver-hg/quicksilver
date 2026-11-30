@@ -125,6 +125,15 @@ FUZZ_TARGET(crypto_fschacha20poly1305)
     FSChaCha20Poly1305 enc_aead(key, rekey_interval);
     FSChaCha20Poly1305 dec_aead(key, rekey_interval);
 
+    // A damaged copy of the key. Its instance is kept in step with dec_aead, so
+    // each packet is also tried under the wrong key at the same position, at
+    // the cost of one decrypt per packet instead of a replay of every earlier one.
+    unsigned key_position = provider.ConsumeIntegralInRange<unsigned>(0, 31);
+    std::byte key_damage_val{(uint8_t)(1U << (key_position & 7))};
+    std::vector<std::byte> bad_key = key;
+    bad_key[key_position] ^= key_damage_val;
+    FSChaCha20Poly1305 bad_fs_aead(bad_key, rekey_interval);
+
     // Initialize RNG deterministically, to generate contents and AAD. We assume that there are no
     // (potentially buggy) edge cases triggered by specific values of contents/AAD, so we can avoid
     // reading the actual data for those from the fuzzer input (which would need large amounts of
@@ -139,7 +148,6 @@ FUZZ_TARGET(crypto_fschacha20poly1305)
     std::vector<std::byte> model_key = key;
     uint32_t model_packet{0};
     uint64_t model_rekey{0};
-    uint64_t total_ops{0};
     const auto model_next = [&] {
         if (++model_packet == rekey_interval) {
             std::byte block[64];
@@ -173,7 +181,6 @@ FUZZ_TARGET(crypto_fschacha20poly1305)
         const uint64_t skip{provider.ConsumeIntegralInRange<uint64_t>(0, 2 * uint64_t{rekey_interval})};
         crypt_till_rekey(enc_aead, skip, true);
         for (uint64_t i = 0; i < skip; ++i) model_next();
-        total_ops += skip;
         if (use_splits && length > 0) {
             size_t split_index = provider.ConsumeIntegralInRange<size_t>(1, length);
             enc_aead.Encrypt(Span{plain}.first(split_index), Span{plain}.subspan(split_index), aad, cipher);
@@ -190,15 +197,8 @@ FUZZ_TARGET(crypto_fschacha20poly1305)
         std::vector<std::byte> decrypted_contents(length);
         bool ok{false};
 
-        // damage the key
-        unsigned key_position = provider.ConsumeIntegralInRange<unsigned>(0, 31);
-        std::byte damage_val{(uint8_t)(1U << (key_position & 7))};
-        std::vector<std::byte> bad_key = key;
-        bad_key[key_position] ^= damage_val;
-
-        FSChaCha20Poly1305 bad_fs_aead(bad_key, rekey_interval);
         // Same position as dec_aead is about to decrypt at: only the key differs.
-        crypt_till_rekey(bad_fs_aead, total_ops, false);
+        crypt_till_rekey(bad_fs_aead, skip, false);
         ok = bad_fs_aead.Decrypt(cipher, aad, decrypted_contents);
         assert(!ok);
 
@@ -216,7 +216,6 @@ FUZZ_TARGET(crypto_fschacha20poly1305)
         }
 
         crypt_till_rekey(dec_aead, skip, false);
-        ++total_ops;
         if (use_splits && length > 0) {
             size_t split_index = provider.ConsumeIntegralInRange<size_t>(1, length);
             ok = dec_aead.Decrypt(cipher, aad, Span{decrypted_contents}.first(split_index), Span{decrypted_contents}.subspan(split_index));

@@ -10,7 +10,6 @@
 #include <qt/optionsmodel.h>
 #include <qt/vaultmodel.h>
 
-#include <clientversion.h>
 #include <interfaces/vault.h>
 #include <key_io.h>
 #include <streams.h>
@@ -108,11 +107,6 @@ QVariant RecentRequestsTableModel::data(const QModelIndex &index, int role) cons
             return (int)(Qt::AlignRight|Qt::AlignVCenter);
     }
     return QVariant();
-}
-
-bool RecentRequestsTableModel::setData(const QModelIndex &index, const QVariant &value, int role)
-{
-    return true;
 }
 
 QVariant RecentRequestsTableModel::headerData(int section, Qt::Orientation orientation, int role) const

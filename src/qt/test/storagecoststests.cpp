@@ -8,7 +8,6 @@
 #include <qt/consensusreviewpage.h>
 #include <qt/desktoplaunchpage.h>
 #include <qt/intro.h>
-#include <qt/platformstyle.h>
 
 #include <QCheckBox>
 #include <QLabel>
@@ -61,8 +60,7 @@ const QString DISTINCT_SPLIT{QStringLiteral("estimated at up to about 11 GB a ye
 
 void StorageCostsTests::launchPageUsesUnmeasuredNetworkCopy()
 {
-    const std::unique_ptr<const PlatformStyle> style{PlatformStyle::instantiate(QStringLiteral("other"))};
-    DesktopLaunchPage page(style.get(), 0, 0, nullptr);
+    DesktopLaunchPage page(0, 0, nullptr);
     auto* cost = page.findChild<QLabel*>(QStringLiteral("desktopLaunchCostCopy"));
     QVERIFY(cost);
     QCOMPARE(cost->text(), UNMEASURED_COPY);
@@ -83,13 +81,12 @@ void StorageCostsTests::consensusReviewUsesUnmeasuredNetworkCopy()
 //! product quotes is the sum chainparams publishes. See doc/design/chain-storage.md.
 void StorageCostsTests::launchPageQuotesTheDerivedArchivalTotal()
 {
-    const std::unique_ptr<const PlatformStyle> style{PlatformStyle::instantiate(QStringLiteral("other"))};
     // The injected figures are the ones main and publictest publish.
     for (const auto& params : {CChainParams::Main(), CChainParams::PublicTest()}) {
         QCOMPARE(params->AssumedBlockchainSize(), BLOCKCHAIN_SIZE_GB);
         QCOMPARE(params->AssumedChainStateSize(), CHAIN_STATE_SIZE_GB);
     }
-    DesktopLaunchPage page(style.get(), BLOCKCHAIN_SIZE_GB, CHAIN_STATE_SIZE_GB, nullptr);
+    DesktopLaunchPage page(BLOCKCHAIN_SIZE_GB, CHAIN_STATE_SIZE_GB, nullptr);
 
     QLabel* cost = page.findChild<QLabel*>(QStringLiteral("desktopLaunchCostCopy"));
     QVERIFY(cost);
@@ -98,7 +95,7 @@ void StorageCostsTests::launchPageQuotesTheDerivedArchivalTotal()
     QCOMPARE(text, LAUNCH_MEASURED_COPY);
     QVERIFY(!text.contains(QStringLiteral("152")));
 
-    DesktopLaunchPage distinct(style.get(), DISTINCT_BLOCKCHAIN_GB, DISTINCT_CHAIN_STATE_GB, nullptr);
+    DesktopLaunchPage distinct(DISTINCT_BLOCKCHAIN_GB, DISTINCT_CHAIN_STATE_GB, nullptr);
     QVERIFY(distinct.findChild<QLabel*>(QStringLiteral("desktopLaunchCostCopy"))->text().contains(DISTINCT_SPLIT));
 }
 
@@ -123,10 +120,9 @@ void StorageCostsTests::consensusReviewQuotesTheDerivedArchivalTotal()
 //! a third about the same quantity. This is the assertion that would have caught it.
 void StorageCostsTests::bothScreensAgreeWithIntroOnTheArchivalTotal()
 {
-    const std::unique_ptr<const PlatformStyle> style{PlatformStyle::instantiate(QStringLiteral("other"))};
     // Distinct injected figures: at the real 1 / 1 the total is 2 GB, the same number as
     // the old 2 GB default prune limit, so a match could come from the wrong figure.
-    DesktopLaunchPage launch(style.get(), DISTINCT_BLOCKCHAIN_GB, DISTINCT_CHAIN_STATE_GB, nullptr);
+    DesktopLaunchPage launch(DISTINCT_BLOCKCHAIN_GB, DISTINCT_CHAIN_STATE_GB, nullptr);
     ConsensusReviewPage review(DISTINCT_BLOCKCHAIN_GB, DISTINCT_CHAIN_STATE_GB, nullptr);
     Intro intro(nullptr, DISTINCT_BLOCKCHAIN_GB, DISTINCT_CHAIN_STATE_GB);
 
@@ -151,9 +147,8 @@ void StorageCostsTests::bothScreensAgreeWithIntroOnTheArchivalTotal()
 //! exact sentences are pinned above; this states the rule they must keep if reworded.
 void StorageCostsTests::storageCopyNamesTheFullChainAsTheDefault()
 {
-    const std::unique_ptr<const PlatformStyle> style{PlatformStyle::instantiate(QStringLiteral("other"))};
     for (const auto& [blockchain_gb, chain_state_gb] : {std::pair<uint64_t, uint64_t>{0, 0}, {BLOCKCHAIN_SIZE_GB, CHAIN_STATE_SIZE_GB}}) {
-        DesktopLaunchPage launch(style.get(), blockchain_gb, chain_state_gb, nullptr);
+        DesktopLaunchPage launch(blockchain_gb, chain_state_gb, nullptr);
         ConsensusReviewPage review(blockchain_gb, chain_state_gb, nullptr);
         auto* launch_cost = launch.findChild<QLabel*>(QStringLiteral("desktopLaunchCostCopy"));
         auto* review_cost = review.findChild<QLabel*>(QStringLiteral("consensusStorageCostValue"));

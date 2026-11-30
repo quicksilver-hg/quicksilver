@@ -185,8 +185,6 @@ if(ENABLE_VAULT)
       transactiondescdialog.h
       transactionfilterproxy.cpp
       transactionfilterproxy.h
-      transactionoverviewwidget.cpp
-      transactionoverviewwidget.h
       transactionrecord.cpp
       transactionrecord.h
       transactiontablemodel.cpp

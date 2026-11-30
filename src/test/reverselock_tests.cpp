@@ -9,6 +9,8 @@
 #include <boost/test/unit_test.hpp>
 
 #include <stdexcept>
+#include <system_error>
+#include <thread>
 
 BOOST_AUTO_TEST_SUITE(reverselock_tests)
 
@@ -66,11 +68,15 @@ BOOST_AUTO_TEST_CASE(reverselock_errors)
 
     BOOST_CHECK(!lock.owns_lock());
 
+    // S0362-B-01: the failure must be the one the unlocked lock causes, not any exception. Both builds
+    // throw the same std::system_error: lock.unlock() above is std::unique_lock's own, so it never leaves
+    // the critical section, and with DEBUG_LOCKORDER the reverse lock's CheckLastCritical still finds
+    // `mutex` on top and passes. The throw comes from unlocking a std::unique_lock that owns nothing.
     bool failed = false;
     try {
         REVERSE_LOCK(lock);
-    } catch(...) {
-        failed = true;
+    } catch (const std::system_error& e) {
+        failed = e.code() == std::errc::operation_not_permitted;
     }
 
     BOOST_CHECK(failed);
@@ -85,9 +91,16 @@ BOOST_AUTO_TEST_CASE(reverselock_errors)
     {
         REVERSE_LOCK(lock);
         BOOST_CHECK(!lock.owns_lock());
+        // S0362-B-01: the reverse lock really released the mutex, so another thread can take it.
+        bool taken_elsewhere{false};
+        std::thread{[&] {
+            if (mutex.try_lock()) {
+                taken_elsewhere = true;
+                mutex.unlock();
+            }
+        }}.join();
+        BOOST_CHECK(taken_elsewhere);
     }
-
-    BOOST_CHECK(failed);
     BOOST_CHECK(lock.owns_lock());
 }
 

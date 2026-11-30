@@ -110,6 +110,7 @@ class RawTransactionsTest(QuicksilverTestFramework):
         self.test_preset_inputs_selection()
         self.test_weight_calculation()
         self.test_weight_limits()
+        self.test_max_tx_weight_cap()
         self.test_change_position()
         self.test_simple()
         self.test_simple_two_coins()
@@ -1121,6 +1122,38 @@ class RawTransactionsTest(QuicksilverTestFramework):
                                 vault.fundrawtransaction, hexstring=rawtx, input_weights=inputs)
 
         self.nodes[2].unloadvault("test_weight_limits")
+
+    def test_max_tx_weight_cap(self):
+        self.log.info("Test that max_tx_weight caps the signed transaction, PoW tail included (F-714)")
+        outputs = [{self.nodes[0].getnewaddress(): 1.0}]
+        rawtx = self.nodes[2].createrawtransaction([], outputs)
+        funded = self.nodes[2].fundrawtransaction(rawtx)
+        signed = self.nodes[2].signrawtransactionwithvault(funded["hex"])
+        assert signed["complete"]
+        decoded = self.nodes[2].decoderawtransaction(signed["hex"])
+        weight = decoded["weight"]
+        # Selection budgets each input at its largest signature: 71 bytes with the sighash
+        # byte, R ground low. A shorter signature leaves the signed transaction that many
+        # bytes (4 weight each, in a scriptSig) under selection's bound. With no input
+        # spending a witness program, the bound is otherwise exact (F-714 ruling A).
+        bound = weight
+        for txin in decoded["vin"]:
+            assert "txinwitness" not in txin
+            sig_len = int(txin["input_script"]["hex"][:2], 16)
+            assert sig_len <= 71
+            bound += (71 - sig_len) * 4
+        self.log.info(f"signed weight {weight}, selection bound {bound}")
+
+        # Selection used to budget 704 weight too little, so a cap under the signed weight
+        # came back as a transaction over it. A cap one under the bound is refused now.
+        assert_raises_rpc_error(-4, "The inputs size exceeds the maximum weight",
+                                self.nodes[2].fundrawtransaction, rawtx, {"max_tx_weight": bound - 1})
+
+        # A cap exactly at the bound succeeds, and the signed result meets it.
+        funded = self.nodes[2].fundrawtransaction(rawtx, {"max_tx_weight": bound})
+        signed = self.nodes[2].signrawtransactionwithvault(funded["hex"])
+        assert signed["complete"]
+        assert_greater_than_or_equal(bound, self.nodes[2].decoderawtransaction(signed["hex"])["weight"])
 
     def test_include_unsafe(self):
         self.log.info("Test fundrawtxn with unsafe inputs")

@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import math
 import subprocess
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -40,6 +41,11 @@ class HudIcon:
     mercury_center_y: float
     extras: tuple[str, ...]
     include_mercury: bool = True
+    # The canvas is SIZE grid units wide; a glyph whose PNG is not square
+    # (fontbigger/fontsmaller, 120x78) gets a shorter canvas on the same grid,
+    # so its stroke width matches the rest of the family.
+    canvas_height: float = SIZE
+    output_size: tuple[int, int] = (SIZE, SIZE)
 
 
 def strip_namespace(tag: str) -> str:
@@ -109,13 +115,70 @@ def source_svg(stroke_width: str, primitives: list[MercuryPrimitive], icon: HudI
   Distributed under the MIT software license, see the accompanying file COPYING
   or https://opensource.org/license/mit/.
 -->
-<svg xmlns="http://www.w3.org/2000/svg" width="{SIZE}" height="{SIZE}" viewBox="0 0 {SIZE} {SIZE}">
+<svg xmlns="http://www.w3.org/2000/svg" width="{SIZE}" height="{icon.canvas_height:g}" viewBox="0 0 {SIZE} {icon.canvas_height:g}">
   <g fill="none" stroke="#000000" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round">
 {extras}
   </g>
 {mercury}
 </svg>
 """
+
+
+# The network signal family: four bars rising left to right, every bar drawn
+# at its full height at every level. A lit bar is at full opacity; an unlit
+# bar is the same stroke at SIGNAL_UNLIT_OPACITY. Qt tints the PNG one colour
+# (PlatformStyle::SingleColorIcon replaces each pixel's RGB and keeps its
+# alpha), so an unlit bar reaches the screen as a dimmer bar of the same tint,
+# and 0 peers still shows the whole staircase, shaded. Bar centres and stroke
+# ends sit on 8k+4 grid units, pixel centres at the 16 px status bar.
+SIGNAL_BAR_X = (28, 52, 76, 100)
+SIGNAL_BAR_TOP = (84, 60, 36, 12)
+SIGNAL_BASELINE = 108
+SIGNAL_UNLIT_OPACITY = 0.3
+
+
+def signal_bars(lit: int) -> tuple[str, ...]:
+    bars = []
+    for index, (x, top) in enumerate(zip(SIGNAL_BAR_X, SIGNAL_BAR_TOP)):
+        shade = "" if index < lit else f' stroke-opacity="{SIGNAL_UNLIT_OPACITY:g}"'
+        bars.append(f'    <path d="M {x} {SIGNAL_BASELINE} V {top}"{shade}/>')
+    return tuple(bars)
+
+
+def signal_icon(level: int) -> HudIcon:
+    return HudIcon(
+        name=f"connect_{level}",
+        output_png=f"connect{level}.png",
+        mercury_scale=0,
+        mercury_center_x=0,
+        mercury_center_y=0,
+        extras=signal_bars(level),
+        include_mercury=False,
+        output_size=(92, 92),
+    )
+
+
+# The Mine / Mint glyph's Cuckatoo cycle: a regular hexagon, pointy top,
+# drawn as one closed path in the family stroke, with a filled node at each
+# vertex (fill #000000 like every source; Qt tints it).
+CYCLE_CENTER = (64, 64)
+CYCLE_RADIUS = 54
+CYCLE_NODE_RADIUS = 6
+
+
+def cycle_glyph() -> tuple[str, ...]:
+    cx, cy = CYCLE_CENTER
+    vertices = [
+        (cx + CYCLE_RADIUS * math.cos(math.radians(-90 + 60 * k)),
+         cy + CYCLE_RADIUS * math.sin(math.radians(-90 + 60 * k)))
+        for k in range(6)
+    ]
+    path = " L ".join(f"{x:.1f} {y:.1f}" for x, y in vertices)
+    nodes = tuple(
+        f'    <circle cx="{x:.1f}" cy="{y:.1f}" r="{CYCLE_NODE_RADIUS}" fill="#000000"/>'
+        for x, y in vertices
+    )
+    return (f'    <path d="M {path} Z"/>',) + nodes
 
 
 HUD_ICONS = (
@@ -314,21 +377,107 @@ HUD_ICONS = (
         ),
         include_mercury=False,
     ),
+
+    # Glyphs that replace the last credited icons (F-713): the network signal
+    # levels and its disabled state, the console font buttons and the Mine /
+    # Mint rail action. Each keeps its PNG name, pixel size and qrc alias.
+    *(signal_icon(level) for level in range(5)),
     HudIcon(
-        name="tx_inout",
-        output_png="tx_inout.png",
+        # No peers by choice: connect0's four shaded bars with a lit cross
+        # over them at full opacity. The cross is a shape of its own, so the
+        # cue survives single-colour tinting at 16 px (S0274-B-03), and its
+        # silhouette is not connect0's.
+        name="network_disabled",
+        output_png="network_disabled.png",
+        mercury_scale=0,
+        mercury_center_x=0,
+        mercury_center_y=0,
+        extras=signal_bars(0) + (
+            '    <path d="M 28 24 L 100 96"/>',
+            '    <path d="M 100 24 L 28 96"/>',
+        ),
+        include_mercury=False,
+        output_size=(92, 92),
+    ),
+    HudIcon(
+        name="fontbigger",
+        output_png="fontbigger.png",
         mercury_scale=0,
         mercury_center_x=0,
         mercury_center_y=0,
         extras=(
-            '    <path d="M 14 46 H 104"/>',
-            '    <path d="M 86 28 L 104 46 L 86 64"/>',
-            '    <path d="M 114 82 H 24"/>',
-            '    <path d="M 42 64 L 24 82 L 42 100"/>',
+            '    <path d="M 10 74 L 36 10 L 62 74"/>',
+            '    <path d="M 19 52 H 53"/>',
+            '    <path d="M 80 42 H 116"/>',
+            '    <path d="M 98 24 V 60"/>',
         ),
         include_mercury=False,
+        canvas_height=83.2,
+        output_size=(120, 78),
+    ),
+    HudIcon(
+        name="fontsmaller",
+        output_png="fontsmaller.png",
+        mercury_scale=0,
+        mercury_center_x=0,
+        mercury_center_y=0,
+        extras=(
+            '    <path d="M 10 74 L 36 10 L 62 74"/>',
+            '    <path d="M 19 52 H 53"/>',
+            '    <path d="M 80 42 H 116"/>',
+        ),
+        include_mercury=False,
+        canvas_height=83.2,
+        output_size=(120, 78),
+    ),
+    HudIcon(
+        # The proof-of-work cycle around the coin: a Cuckatoo cycle, drawn as a
+        # hexagon with a node at each vertex, around the brand mercury.
+        name="mine",
+        output_png="tx_mined.png",
+        mercury_scale=0.08,
+        mercury_center_x=64,
+        mercury_center_y=65,
+        extras=cycle_glyph(),
     ),
 )
+
+
+# The spin-box arrows drawn by the QAbstractSpinBox rules in
+# src/qt/quicksilverstyle.cpp. Unlike the HUD glyphs they are filled and carry
+# their colour: Qt does not recolour a stylesheet image: url, so the colours
+# are the dark sheet's (#aab3bb is Token::RailText, #5b646c the dimmed arrow
+# for a disabled or at-limit button). Each is written at 1x (9x5, the rule's
+# width and height) and as an @2x alias, which Qt picks for image: urls at
+# device pixel ratio 2 because the app sets AA_UseHighDpiPixmaps.
+SPIN_SIZE = (9, 5)
+SPIN_SHAPES = {
+    "up": "M 0 5 L 4.5 0 L 9 5 Z",
+    "down": "M 0 0 L 4.5 5 L 9 0 Z",
+}
+SPIN_ARROWS = (
+    ("spin_up", "up", "#aab3bb"),
+    ("spin_down", "down", "#aab3bb"),
+    ("spin_up_off", "up", "#5b646c"),
+    ("spin_down_off", "down", "#5b646c"),
+)
+
+
+def spin_svg(name: str, shape: str, color: str) -> str:
+    width, height = SPIN_SIZE
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Quicksilver spin-box arrow {name}.
+  Generated by contrib/devtools/gen-qt-hud-icons.py.
+
+  Copyright (c) 2026 The Quicksilver developers
+  Distributed under the MIT software license, see the accompanying file COPYING
+  or https://opensource.org/license/mit/.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">
+  <path d="{SPIN_SHAPES[shape]}" fill="{color}"/>
+</svg>
+"""
 
 
 def main() -> int:
@@ -337,10 +486,21 @@ def main() -> int:
         src_path = SRC_DIR / f"hud_{icon.name}.svg"
         png_path = ICON_DIR / icon.output_png
         src_path.write_text(source_svg(stroke_width, primitives, icon), encoding="utf8")
+        width, height = icon.output_size
         subprocess.run(
-            ["rsvg-convert", "-w", str(SIZE), "-h", str(SIZE), str(src_path), "-o", str(png_path)],
+            ["rsvg-convert", "-w", str(width), "-h", str(height), str(src_path), "-o", str(png_path)],
             check=True,
         )
+    for name, shape, color in SPIN_ARROWS:
+        src_path = SRC_DIR / f"{name}.svg"
+        src_path.write_text(spin_svg(name, shape, color), encoding="utf8")
+        width, height = SPIN_SIZE
+        for scale, suffix in ((1, ""), (2, "@2x")):
+            subprocess.run(
+                ["rsvg-convert", "-w", str(width * scale), "-h", str(height * scale), str(src_path),
+                 "-o", str(ICON_DIR / f"{name}{suffix}.png")],
+                check=True,
+            )
     print("qt hud icons regenerated")
     return 0
 

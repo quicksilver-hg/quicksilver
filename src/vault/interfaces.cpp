@@ -579,10 +579,9 @@ public:
     bool canGetAddresses() override { return m_vault->CanGetAddresses(); }
     bool privateKeysDisabled() override { return m_vault->IsVaultFlagSet(VAULT_FLAG_DISABLE_PRIVATE_KEYS); }
     bool avoidAddressReuse() override { return m_vault->IsVaultFlagSet(VAULT_FLAG_AVOID_REUSE); }
-    bool taprootEnabled() override
+    bool hasActiveReceiveDescriptor(OutputType type) override
     {
-        auto spk_man = m_vault->GetScriptPubKeyMan(OutputType::BECH32M, /*internal=*/false);
-        return spk_man != nullptr;
+        return m_vault->GetScriptPubKeyMan(type, /*internal=*/false) != nullptr;
     }
     OutputType getDefaultAddressType() override { return m_vault->m_default_address_type; }
     bool remove(std::optional<bool> load_on_start = false) override

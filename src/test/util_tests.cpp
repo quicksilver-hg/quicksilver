@@ -610,7 +610,6 @@ BOOST_AUTO_TEST_CASE(util_time_GetTime)
     // Check that mock time does not change after a sleep
     for (const auto& num_sleep : {0ms, 1ms}) {
         UninterruptibleSleep(num_sleep);
-        BOOST_CHECK_EQUAL(111, GetTime()); // Deprecated time getter
         BOOST_CHECK_EQUAL(111, Now<NodeSeconds>().time_since_epoch().count());
         BOOST_CHECK_EQUAL(111, TicksSinceEpoch<std::chrono::seconds>(NodeClock::now()));
         BOOST_CHECK_EQUAL(111, TicksSinceEpoch<SecondsDouble>(Now<NodeSeconds>()));
@@ -2180,6 +2179,28 @@ BOOST_AUTO_TEST_CASE(utf16_invalid_utf8_throws)
 BOOST_AUTO_TEST_CASE(utf16_unpaired_surrogate_throws)
 {
     BOOST_CHECK_THROW(util::Utf16ToUtf8(L"\xD83D"), std::range_error);
+}
+
+// S0099-A-03: the strict decoders refuse an overlong form and an encoded surrogate, refuse a lone low
+// surrogate, and carry an embedded NUL through (the length is explicit, not NUL-terminated).
+BOOST_AUTO_TEST_CASE(utf16_overlong_and_encoded_surrogate_throw)
+{
+    BOOST_CHECK_THROW(util::Utf8ToUtf16("\xC0\x80"), std::range_error);
+    BOOST_CHECK_THROW(util::Utf8ToUtf16("\xED\xA0\x80"), std::range_error);
+}
+
+BOOST_AUTO_TEST_CASE(utf16_lone_low_surrogate_throws)
+{
+    BOOST_CHECK_THROW(util::Utf16ToUtf8(L"\xDC00"), std::range_error);
+    BOOST_CHECK_THROW(util::Utf16ToUtf8(L"a\xDE00" L"b"), std::range_error);
+}
+
+BOOST_AUTO_TEST_CASE(utf16_embedded_nul_round_trip)
+{
+    const std::string utf8{"a\0b", 3};
+    const std::wstring utf16{L"a\0b", 3};
+    BOOST_CHECK(util::Utf8ToUtf16(utf8) == utf16);
+    BOOST_CHECK_EQUAL(util::Utf16ToUtf8(utf16), utf8);
 }
 
 BOOST_AUTO_TEST_CASE(acp_to_utf16_ascii)

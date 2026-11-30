@@ -148,6 +148,27 @@ int CalculateMaximumSignedInputSize(const CTxOut& txout, const SigningProvider* 
     return -1;
 }
 
+/** An input's size for coin selection (F-714). A coin that spends a witness program is sized
+ * as before. One that does not is sized without the empty stack count a witness would give it:
+ * SelectionWeight adds that, and the marker and flag, only when another input gives the
+ * transaction a witness. So a transaction with no witness is budgeted at its own size, and one
+ * with a witness is never budgeted under it. Returns -1 when the coin cannot be solved. */
+static int SelectionInputBytes(const CTxOut& txout, const SigningProvider* provider, bool can_grind_r, const CCoinControl* coin_control,
+                               bool& spends_witness)
+{
+    spends_witness = false;
+    if (!provider) return -1;
+
+    if (const auto desc = InferDescriptor(txout.scriptPubKey, *provider)) {
+        spends_witness = IsSegwit(*desc);
+        if (const auto size = MaxInputSize(*desc, {}, coin_control, /*tx_is_segwit=*/spends_witness, can_grind_r)) {
+            return static_cast<int>(GetVirtualTransactionSize(size->weight, 0, 0));
+        }
+    }
+
+    return -1;
+}
+
 int CalculateMaximumSignedInputSize(const CTxOut& txout, const CVault* vault, const CCoinControl* coin_control)
 {
     const std::unique_ptr<SigningProvider> provider = vault->GetSolvingProvider(txout.scriptPubKey);
@@ -188,6 +209,13 @@ static std::optional<InputSize> GetSignedTxinSize(const CVault* vault, const CCo
     return {};
 }
 
+//! Quicksilver's per-transaction PoW tail, serialized after nLockTime for every transaction
+//! (primitives/transaction.h SerializeTransaction): nAnchorHeight, nPowNonce and the 42 nCycle
+//! edges, 176 bytes, none of it witness data.
+static constexpr int TX_POW_TAIL_SIZE{sizeof(CMutableTransaction::nAnchorHeight) + sizeof(CMutableTransaction::nPowNonce) +
+                                      sizeof(CMutableTransaction::nCycle)};
+static_assert(TX_POW_TAIL_SIZE == 176);
+
 // txouts needs to be in the order of tx.vin
 TxSize CalculateMaximumSignedTxSize(const CTransaction &tx, const CVault *vault, const std::vector<CTxOut>& txouts, const CCoinControl* coin_control)
 {
@@ -197,7 +225,7 @@ TxSize CalculateMaximumSignedTxSize(const CTransaction &tx, const CVault *vault,
     // harmless only while size did not affect validity. After the byte-pricing flag day an
     // understated estimate is an under-grind, and an under-ground transaction is
     // invalid.
-    const int64_t header_bytes = 4 + 4 + 176 + GetSizeOfCompactSize(tx.vin.size()) + GetSizeOfCompactSize(tx.vout.size());
+    const int64_t header_bytes = 4 + 4 + TX_POW_TAIL_SIZE + GetSizeOfCompactSize(tx.vin.size()) + GetSizeOfCompactSize(tx.vout.size());
     int64_t weight = header_bytes * WITNESS_SCALE_FACTOR;
     // Tracked alongside weight, not derived from it: weight is 3*base + total and
     // cannot be divided back into bytes. The byte-pricing term prices bytes.
@@ -333,6 +361,8 @@ util::Result<PreSelectedInputs> FetchSelectedInputs(const CVault& vault, const C
     // Quicksilver feeless: raw selected value is used directly, with no MiniMiner pass.
     for (const COutPoint& outpoint : coin_control.ListSelected()) {
         int64_t input_bytes = coin_control.GetInputWeight(outpoint).value_or(-1);
+        // A supplied weight says nothing about a witness, so the transaction is assumed to carry one.
+        bool spends_witness{true};
         if (input_bytes != -1) {
             input_bytes = GetVirtualTransactionSize(input_bytes, 0, 0);
         }
@@ -344,7 +374,7 @@ util::Result<PreSelectedInputs> FetchSelectedInputs(const CVault& vault, const C
             }
             txout = ptr_wtx->tx->vout.at(outpoint.n);
             if (input_bytes == -1) {
-                input_bytes = CalculateMaximumSignedInputSize(txout, &vault, &coin_control);
+                input_bytes = SelectionInputBytes(txout, vault.GetSolvingProvider(txout.scriptPubKey).get(), can_grind_r, &coin_control, spends_witness);
             }
         } else {
             // The input is external. We did not find the tx in mapVault.
@@ -357,7 +387,7 @@ util::Result<PreSelectedInputs> FetchSelectedInputs(const CVault& vault, const C
         }
 
         if (input_bytes == -1) {
-            input_bytes = CalculateMaximumSignedInputSize(txout, &coin_control.m_external_provider, can_grind_r, &coin_control);
+            input_bytes = SelectionInputBytes(txout, &coin_control.m_external_provider, can_grind_r, &coin_control, spends_witness);
         }
 
         if (input_bytes == -1) {
@@ -365,7 +395,7 @@ util::Result<PreSelectedInputs> FetchSelectedInputs(const CVault& vault, const C
         }
 
         /* Set some defaults for depth, solvable, safe, time, and from_me as these don't matter for preset inputs since no selection is being done. */
-        COutput output(outpoint, txout, /*depth=*/ 0, input_bytes, /*solvable=*/ true, /*safe=*/ true, /*time=*/ 0, /*from_me=*/ false);
+        COutput output(outpoint, txout, /*depth=*/ 0, input_bytes, /*solvable=*/ true, /*safe=*/ true, /*time=*/ 0, /*from_me=*/ false, spends_witness);
         result.Insert(output);
     }
     return result;
@@ -444,8 +474,9 @@ CoinsResult AvailableCoins(const CVault& vault,
 
             std::unique_ptr<SigningProvider> provider = vault.GetSolvingProvider(output.scriptPubKey);
 
-            int input_bytes = CalculateMaximumSignedInputSize(output, provider.get(), can_grind_r, coinControl);
-            // Because CalculateMaximumSignedInputSize infers a solvable descriptor to get the satisfaction size,
+            bool spends_witness{false};
+            int input_bytes = SelectionInputBytes(output, provider.get(), can_grind_r, coinControl, spends_witness);
+            // Because SelectionInputBytes infers a solvable descriptor to get the satisfaction size,
             // it is safe to assume that this input is solvable if input_bytes is greater than -1.
             bool solvable = input_bytes > -1;
             // Obtain script type
@@ -464,7 +495,7 @@ CoinsResult AvailableCoins(const CVault& vault,
             }
 
             result.Add(GetOutputType(type, is_from_p2sh),
-                       COutput(outpoint, output, nDepth, input_bytes, solvable, safeTx, wtx.GetTxTime(), tx_from_me));
+                       COutput(outpoint, output, nDepth, input_bytes, solvable, safeTx, wtx.GetTxTime(), tx_from_me, spends_witness));
 
             // Checks the sum amount of all UTXO's.
             if (params.min_sum_amount != MAX_MONEY) {
@@ -1178,8 +1209,11 @@ static util::Result<BuiltTransaction> BuildTransactionForProof(
     if (coin_selection_params.m_max_tx_weight.value() < minimum_tx_weight || coin_selection_params.m_max_tx_weight.value() > MAX_STANDARD_TX_WEIGHT) {
         return util::Error{strprintf(_("Maximum transaction weight must be between %d and %d"), minimum_tx_weight, MAX_STANDARD_TX_WEIGHT)};
     }
-    // Static vsize overhead + outputs vsize. 4 nVersion, 4 nLocktime, 1 input count, 1 witness overhead (dummy, flag, stack size)
-    coin_selection_params.tx_noinputs_size = 10 + GetSizeOfCompactSize(vecSend.size()); // bytes for output count
+    // Static vsize overhead + outputs vsize. 4 nVersion, 4 nLocktime, 1 input count, and the PoW tail every transaction
+    // carries: left out, selection budgeted 704 weight too little and a spend could come back over the caller's
+    // max_tx_weight (F-714). The witness marker, flag and empty stack counts are not here: SelectionWeight adds them
+    // only when an input spends a witness program, so a cap at a transaction's own weight is met (F-714).
+    coin_selection_params.tx_noinputs_size = 9 + TX_POW_TAIL_SIZE + GetSizeOfCompactSize(vecSend.size()); // bytes for output count
 
     CAmount recipients_sum = 0;
     const OutputType change_type = vault.TransactionChangeType(coin_control.m_change_type ? *coin_control.m_change_type : vault.m_default_change_type, vecSend);
@@ -1390,8 +1424,11 @@ static util::Result<BuiltTransaction> BuildTransactionForProof(
     // Checking here does not undercount: the grind writes only nAnchorHeight,
     // nCycle and nPowNonce, and those are a fixed word, a fixed 42-word array and a
     // fixed word, so they occupy the same bytes ground or not.
-    if ((sign && GetTransactionWeight(CTransaction(txNew)) > MAX_STANDARD_TX_WEIGHT) ||
-        (!sign && tx_sizes.weight > MAX_STANDARD_TX_WEIGHT))
+    //
+    // The limit is the caller's max_tx_weight, MAX_STANDARD_TX_WEIGHT unless set (F-714).
+    const int max_tx_weight{coin_selection_params.m_max_tx_weight.value()};
+    if ((sign && GetTransactionWeight(CTransaction(txNew)) > max_tx_weight) ||
+        (!sign && tx_sizes.weight > max_tx_weight))
     {
         return util::Error{_("Transaction too large")};
     }

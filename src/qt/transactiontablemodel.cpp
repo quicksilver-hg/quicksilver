@@ -11,30 +11,29 @@
 #include <qt/guiconstants.h>
 #include <qt/guiutil.h>
 #include <qt/optionsmodel.h>
-#include <qt/platformstyle.h>
 #include <qt/transactiondesc.h>
 #include <qt/transactionrecord.h>
 #include <qt/vaultmodel.h>
 
 #include <core_io.h>
 #include <interfaces/handler.h>
+#include <sync.h>
 #include <tinyformat.h>
 #include <uint256.h>
+#include /* This is a source header, so hide it from AUTOUIC. */ <util/ui_change_type.h>
 
 #include <algorithm>
-#include <functional>
 
 #include <QColor>
 #include <QDateTime>
 #include <QDebug>
-#include <QIcon>
 #include <QLatin1Char>
 #include <QLatin1String>
 #include <QList>
 
 
 // Amount column is right-aligned it contains numbers
-static int column_alignments[] = {
+static constexpr std::array<int, TransactionTableModel::Amount + 1> column_alignments{
         Qt::AlignLeft|Qt::AlignVCenter, /*status=*/
         Qt::AlignLeft|Qt::AlignVCenter, /*date=*/
         Qt::AlignLeft|Qt::AlignVCenter, /*type=*/
@@ -45,10 +44,6 @@ static int column_alignments[] = {
 // Comparison operator for sort/binary search of model tx list
 struct TxLessThan
 {
-    bool operator()(const TransactionRecord &a, const TransactionRecord &b) const
-    {
-        return a.hash < b.hash;
-    }
     bool operator()(const TransactionRecord &a, const uint256 &b) const
     {
         return a.hash < b;
@@ -63,24 +58,19 @@ struct TxLessThan
 struct TransactionNotification
 {
 public:
-    TransactionNotification() = default;
-    TransactionNotification(uint256 _hash, ChangeType _status, bool _showTransaction):
-        hash(_hash), status(_status), showTransaction(_showTransaction) {}
+    TransactionNotification(const uint256& hash, ChangeType status) : hash(hash), status(status) {}
 
     void invoke(QObject *ttm)
     {
         QString strHash = QString::fromStdString(hash.GetHex());
-        qDebug() << "NotifyTransactionChanged: " + strHash + " status= " + QString::number(status);
         bool invoked = QMetaObject::invokeMethod(ttm, "updateTransaction", Qt::QueuedConnection,
                                   Q_ARG(QString, strHash),
-                                  Q_ARG(int, status),
-                                  Q_ARG(bool, showTransaction));
+                                  Q_ARG(int, status));
         assert(invoked);
     }
 private:
     uint256 hash;
     ChangeType status;
-    bool showTransaction;
 };
 
 // Private implementation
@@ -97,27 +87,39 @@ public:
     //! Local cache of vault sorted by transaction hash
     QList<TransactionRecord> cachedVault;
 
+    Mutex m_notification_mutex;
     /** True when model finishes loading all vault transactions on start */
-    bool m_loaded = false;
+    bool m_loaded GUARDED_BY(m_notification_mutex){false};
     /** True when transactions are being notified, for instance when scanning */
-    bool m_loading = false;
-    std::vector< TransactionNotification > vQueueNotifications;
+    bool m_loading GUARDED_BY(m_notification_mutex){false};
+    bool m_stopping GUARDED_BY(m_notification_mutex){false};
+    std::vector<TransactionNotification> vQueueNotifications GUARDED_BY(m_notification_mutex);
 
-    void NotifyTransactionChanged(const uint256 &hash, ChangeType status);
-    void DispatchNotifications();
+    void NotifyTransactionChanged(const uint256& hash, ChangeType status) EXCLUSIVE_LOCKS_REQUIRED(!m_notification_mutex);
+    void DispatchNotifications() EXCLUSIVE_LOCKS_REQUIRED(m_notification_mutex);
+    void SetProgress(int progress) EXCLUSIVE_LOCKS_REQUIRED(!m_notification_mutex)
+    {
+        LOCK(m_notification_mutex);
+        if (m_stopping) return;
+        m_loading = progress < 100;
+        DispatchNotifications();
+    }
+
+    void StopNotifications() EXCLUSIVE_LOCKS_REQUIRED(!m_notification_mutex)
+    {
+        LOCK(m_notification_mutex);
+        m_stopping = true;
+    }
 
     /* Query entire vault anew from core.
      */
-    void refreshVault(interfaces::Vault& vault)
+    void refreshVault(interfaces::Vault& vault) EXCLUSIVE_LOCKS_REQUIRED(!m_notification_mutex)
     {
-        assert(!m_loaded);
-        {
-            for (const auto& wtx : vault.getVaultTxs()) {
-                if (TransactionRecord::showTransaction()) {
-                    cachedVault.append(TransactionRecord::decomposeTransaction(wtx));
-                }
-            }
+        for (const auto& wtx : vault.getVaultTxs()) {
+            cachedVault.append(TransactionRecord::decomposeTransaction(wtx));
         }
+        LOCK(m_notification_mutex);
+        assert(!m_loaded);
         m_loaded = true;
         DispatchNotifications();
     }
@@ -127,7 +129,7 @@ public:
 
        Call with transaction that was added, removed or changed.
      */
-    void updateVault(interfaces::Vault& vault, const uint256 &hash, int status, bool showTransaction)
+    void updateVault(interfaces::Vault& vault, const uint256 &hash, int status)
     {
         qDebug() << "TransactionTablePriv::updateVault: " + QString::fromStdString(hash.ToString()) + " " + QString::number(status);
 
@@ -140,17 +142,11 @@ public:
         int upperIndex = (upper - cachedVault.begin());
         bool inModel = (lower != upper);
 
-        if(status == CT_UPDATED)
-        {
-            if(showTransaction && !inModel)
-                status = CT_NEW; /* Not in model, but want to show, treat as new */
-            if(!showTransaction && inModel)
-                status = CT_DELETED; /* In model, but want to hide, treat as deleted */
-        }
+        if (status == CT_UPDATED && !inModel) status = CT_NEW;
 
         qDebug() << "    inModel=" + QString::number(inModel) +
                     " Index=" + QString::number(lowerIndex) + "-" + QString::number(upperIndex) +
-                    " showTransaction=" + QString::number(showTransaction) + " derivedStatus=" + QString::number(status);
+                    " derivedStatus=" + QString::number(status);
 
         switch(status)
         {
@@ -160,7 +156,6 @@ public:
                 qWarning() << "TransactionTablePriv::updateVault: Warning: Got CT_NEW, but transaction is already in model";
                 break;
             }
-            if(showTransaction)
             {
                 // Find transaction in vault
                 interfaces::VaultTx wtx = vault.getVaultTx(hash);
@@ -196,14 +191,32 @@ public:
             cachedVault.erase(lower, upper);
             parent->endRemoveRows();
             break;
-        case CT_UPDATED:
-            // Miscellaneous updates -- nothing to do, status update will take care of this, and is only computed for
-            // visible transactions.
-            for (int i = lowerIndex; i < upperIndex; i++) {
-                TransactionRecord *rec = &cachedVault[i];
-                rec->status.needsUpdate = true;
+        case CT_UPDATED: {
+            if (!inModel) break;
+            const auto wtx = vault.getVaultTx(hash);
+            if (!wtx.tx) break; // A deletion may already be queued.
+            auto records = TransactionRecord::decomposeTransaction(wtx);
+            if (records.size() == upperIndex - lowerIndex) {
+                for (int i = lowerIndex; i < upperIndex; ++i) {
+                    auto& record = records[i - lowerIndex];
+                    record.status = cachedVault[i].status;
+                    record.status.needsUpdate = true;
+                    cachedVault[i] = std::move(record);
+                }
+                Q_EMIT parent->dataChanged(parent->index(lowerIndex, 0),
+                                           parent->index(upperIndex - 1, parent->columnCount({}) - 1));
+            } else {
+                parent->beginRemoveRows({}, lowerIndex, upperIndex - 1);
+                cachedVault.erase(lower, upper);
+                parent->endRemoveRows();
+                if (!records.isEmpty()) {
+                    parent->beginInsertRows({}, lowerIndex, lowerIndex + records.size() - 1);
+                    for (const auto& record : records) cachedVault.insert(lowerIndex++, record);
+                    parent->endInsertRows();
+                }
             }
             break;
+        }
         }
     }
 
@@ -223,8 +236,8 @@ public:
             interfaces::VaultTxStatus wtx;
             int numBlocks;
             int64_t block_time;
-            if (!cur_block_hash.IsNull() && rec->statusUpdateNeeded(cur_block_hash) && vault.tryGetTxStatus(rec->hash, wtx, numBlocks, block_time)) {
-                rec->updateStatus(wtx, cur_block_hash, numBlocks, block_time);
+            if (rec->statusUpdateNeeded(cur_block_hash) && vault.tryGetTxStatus(rec->hash, wtx, numBlocks, block_time)) {
+                rec->updateStatus(wtx, cur_block_hash);
             }
             return rec;
         }
@@ -247,15 +260,15 @@ public:
     }
 };
 
-TransactionTableModel::TransactionTableModel(const PlatformStyle *_platformStyle, VaultModel *parent):
+TransactionTableModel::TransactionTableModel(VaultModel* parent):
         QAbstractTableModel(parent),
         vaultModel(parent),
-        priv(new TransactionTablePriv(this)),
-        platformStyle(_platformStyle)
+        columns{QString{}, tr("Date"), tr("Type"), tr("Label"),
+                QuicksilverUnits::getAmountColumnTitle(vaultModel->getOptionsModel()->getDisplayUnit())},
+        priv(std::make_shared<TransactionTablePriv>(this))
 {
     subscribeToCoreSignals();
 
-    columns << QString() << tr("Date") << tr("Type") << tr("Label") << QuicksilverUnits::getAmountColumnTitle(vaultModel->getOptionsModel()->getDisplayUnit());
     priv->refreshVault(vaultModel->vault());
 
     connect(vaultModel->getOptionsModel(), &OptionsModel::displayUnitChanged, this, &TransactionTableModel::updateDisplayUnit);
@@ -263,8 +276,8 @@ TransactionTableModel::TransactionTableModel(const PlatformStyle *_platformStyle
 
 TransactionTableModel::~TransactionTableModel()
 {
+    priv->StopNotifications();
     unsubscribeFromCoreSignals();
-    delete priv;
 }
 
 /** Updates the column title to "Amount (DisplayUnit)" and emits headerDataChanged() signal for table headers to react. */
@@ -274,12 +287,11 @@ void TransactionTableModel::updateAmountColumnTitle()
     Q_EMIT headerDataChanged(Qt::Horizontal,Amount,Amount);
 }
 
-void TransactionTableModel::updateTransaction(const QString &hash, int status, bool showTransaction)
+void TransactionTableModel::updateTransaction(const QString &hash, int status)
 {
-    uint256 updated;
-    updated.SetHexDeprecated(hash.toStdString());
-
-    priv->updateVault(vaultModel->vault(), updated, status, showTransaction);
+    const auto updated = uint256::FromHex(hash.toStdString());
+    if (!updated) return;
+    priv->updateVault(vaultModel->vault(), *updated, status);
 }
 
 void TransactionTableModel::updateConfirmations()
@@ -288,8 +300,8 @@ void TransactionTableModel::updateConfirmations()
     // Invalidate status (number of confirmations) and (possibly) description
     //  for all rows. Qt is smart enough to only actually request the data for the
     //  visible rows.
-    Q_EMIT dataChanged(index(0, Status), index(priv->size()-1, Status));
-    Q_EMIT dataChanged(index(0, ToAddress), index(priv->size()-1, ToAddress));
+    if (priv->size() == 0) return;
+    Q_EMIT dataChanged(index(0, 0), index(priv->size() - 1, columnCount({}) - 1));
 }
 
 int TransactionTableModel::rowCount(const QModelIndex &parent) const
@@ -305,7 +317,7 @@ int TransactionTableModel::columnCount(const QModelIndex &parent) const
     if (parent.isValid()) {
         return 0;
     }
-    return columns.length();
+    return columns.size();
 }
 
 QString TransactionTableModel::formatTxStatus(const TransactionRecord *wtx) const
@@ -408,23 +420,6 @@ QString TransactionTableModel::formatTxType(const TransactionRecord *wtx) const
     return typeWord(wtx->type);
 }
 
-QVariant TransactionTableModel::txAddressDecoration(const TransactionRecord *wtx) const
-{
-    switch(wtx->type)
-    {
-    case TransactionRecord::Generated:
-        return QIcon(":/icons/tx_mined");
-    case TransactionRecord::RecvWithAddress:
-    case TransactionRecord::RecvFromOther:
-        return QIcon(":/icons/tx_input");
-    case TransactionRecord::SendToAddress:
-    case TransactionRecord::SendToOther:
-        return QIcon(":/icons/tx_output");
-    default:
-        return QIcon(":/icons/tx_inout");
-    }
-}
-
 QString TransactionTableModel::formatTxToAddress(const TransactionRecord *wtx, bool tooltip) const
 {
     switch(wtx->type)
@@ -467,50 +462,9 @@ QVariant TransactionTableModel::addressColor(const TransactionRecord *wtx) const
     return QVariant();
 }
 
-QString TransactionTableModel::formatTxAmount(const TransactionRecord *wtx, bool showUnconfirmed, QuicksilverUnits::SeparatorStyle separators) const
+QString TransactionTableModel::formatTxAmount(const TransactionRecord* wtx) const
 {
-    QString str = QuicksilverUnits::format(vaultModel->getOptionsModel()->getDisplayUnit(), wtx->credit + wtx->debit, false, separators);
-    if(showUnconfirmed)
-    {
-        if(!wtx->status.countsForBalance)
-        {
-            str = QString("[") + str + QString("]");
-        }
-    }
-    return QString(str);
-}
-
-QVariant TransactionTableModel::txStatusDecoration(const TransactionRecord *wtx) const
-{
-    switch(wtx->status.status)
-    {
-    case TransactionStatus::Unconfirmed:
-        return QIcon(":/icons/transaction_0");
-    case TransactionStatus::Abandoned:
-        return QIcon(":/icons/transaction_abandoned");
-    case TransactionStatus::Confirming:
-        switch(wtx->status.depth)
-        {
-        case 1: return QIcon(":/icons/transaction_1");
-        case 2: return QIcon(":/icons/transaction_2");
-        case 3: return QIcon(":/icons/transaction_3");
-        case 4: return QIcon(":/icons/transaction_4");
-        default: return QIcon(":/icons/transaction_5");
-        };
-    case TransactionStatus::Confirmed:
-        return QIcon(":/icons/transaction_confirmed");
-    case TransactionStatus::Conflicted:
-        return QIcon(":/icons/transaction_conflicted");
-    case TransactionStatus::Immature: {
-        int total = wtx->status.depth + wtx->status.matures_in;
-        int part = (wtx->status.depth * 4 / total) + 1;
-        return QIcon(QString(":/icons/transaction_%1").arg(part));
-        }
-    case TransactionStatus::NotAccepted:
-        return QIcon(":/icons/transaction_0");
-    default:
-        return COLOR_BLACK;
-    }
+    return QuicksilverUnits::format(vaultModel->getOptionsModel()->getDisplayUnit(), wtx->credit + wtx->debit, false, QuicksilverUnits::SeparatorStyle::NEVER);
 }
 
 QString TransactionTableModel::formatTooltip(const TransactionRecord *rec) const
@@ -532,28 +486,13 @@ QString TransactionTableModel::formatTooltip(const TransactionRecord *rec) const
 
 QVariant TransactionTableModel::data(const QModelIndex &index, int role) const
 {
-    if(!index.isValid())
+    if (!index.isValid() || index.model() != this || index.column() >= columnCount({}))
         return QVariant();
-    TransactionRecord *rec = static_cast<TransactionRecord*>(index.internalPointer());
+    TransactionRecord* rec = priv->index(vaultModel->vault(), vaultModel->getLastBlockProcessed(), index.row());
+    if (!rec) return {};
 
     const auto column = static_cast<ColumnIndex>(index.column());
     switch (role) {
-    case RawDecorationRole:
-        switch (column) {
-        case Status:
-            return txStatusDecoration(rec);
-        case Date: return {};
-        case Type: return {};
-        case ToAddress:
-            return txAddressDecoration(rec);
-        case Amount: return {};
-        } // no default case, so the compiler can warn about missing cases
-        assert(false);
-    case Qt::DecorationRole:
-    {
-        QIcon icon = qvariant_cast<QIcon>(index.data(RawDecorationRole));
-        return platformStyle->TextColorIcon(icon);
-    }
     case Qt::DisplayRole:
         switch (column) {
         case Status:
@@ -648,14 +587,14 @@ QVariant TransactionTableModel::data(const QModelIndex &index, int role) const
                 details.append(QString::fromStdString(rec->address));
                 details.append(" ");
             }
-            details.append(formatTxAmount(rec, false, QuicksilverUnits::SeparatorStyle::NEVER));
+            details.append(formatTxAmount(rec));
             return details;
         }
     case ConfirmedRole:
         return rec->status.status == TransactionStatus::Status::Confirming || rec->status.status == TransactionStatus::Status::Confirmed;
     case FormattedAmountRole:
         // Used for copy/export, so don't include separators
-        return formatTxAmount(rec, false, QuicksilverUnits::SeparatorStyle::NEVER);
+        return formatTxAmount(rec);
     case StatusRole:
         return rec->status.status;
     case MaturesInRole:
@@ -666,7 +605,7 @@ QVariant TransactionTableModel::data(const QModelIndex &index, int role) const
 
 QVariant TransactionTableModel::headerData(int section, Qt::Orientation orientation, int role) const
 {
-    if(orientation == Qt::Horizontal)
+    if (orientation == Qt::Horizontal && section >= 0 && section < columnCount({}))
     {
         if(role == Qt::DisplayRole)
         {
@@ -697,30 +636,24 @@ QVariant TransactionTableModel::headerData(int section, Qt::Orientation orientat
 
 QModelIndex TransactionTableModel::index(int row, int column, const QModelIndex &parent) const
 {
-    Q_UNUSED(parent);
-    TransactionRecord* data = priv->index(vaultModel->vault(), vaultModel->getLastBlockProcessed(), row);
-    if(data)
-    {
-        return createIndex(row, column, data);
-    }
-    return QModelIndex();
+    if (!hasIndex(row, column, parent)) return {};
+    return createIndex(row, column);
 }
 
 void TransactionTableModel::updateDisplayUnit()
 {
     // emit dataChanged to update Amount column with the current unit
     updateAmountColumnTitle();
+    if (priv->size() == 0) return;
     Q_EMIT dataChanged(index(0, Amount), index(priv->size()-1, Amount));
 }
 
 void TransactionTablePriv::NotifyTransactionChanged(const uint256 &hash, ChangeType status)
 {
-    // Find transaction in vault
-    // Determine whether to show transaction or not (determine this here so that no relocking is needed in GUI thread)
-    bool showTransaction = TransactionRecord::showTransaction();
+    TransactionNotification notification(hash, status);
 
-    TransactionNotification notification(hash, status, showTransaction);
-
+    LOCK(m_notification_mutex);
+    if (m_stopping) return;
     if (!m_loaded || m_loading)
     {
         vQueueNotifications.push_back(notification);
@@ -733,13 +666,15 @@ void TransactionTablePriv::DispatchNotifications()
 {
     if (!m_loaded || m_loading) return;
 
+    // Serialize event posting with the immediate path so newer notifications
+    // cannot overtake this batch. Delivery occurs later on the model thread.
     if (vQueueNotifications.size() > 10) { // prevent balloon spam, show maximum 10 balloons
         bool invoked = QMetaObject::invokeMethod(parent, "setProcessingQueuedTransactions", Qt::QueuedConnection, Q_ARG(bool, true));
         assert(invoked);
     }
-    for (unsigned int i = 0; i < vQueueNotifications.size(); ++i)
+    for (size_t i = 0; i < vQueueNotifications.size(); ++i)
     {
-        if (vQueueNotifications.size() - i <= 10) {
+        if (vQueueNotifications.size() > 10 && vQueueNotifications.size() - i == 10) {
             bool invoked = QMetaObject::invokeMethod(parent, "setProcessingQueuedTransactions", Qt::QueuedConnection, Q_ARG(bool, false));
             assert(invoked);
         }
@@ -752,10 +687,11 @@ void TransactionTablePriv::DispatchNotifications()
 void TransactionTableModel::subscribeToCoreSignals()
 {
     // Connect signals to vault
-    m_handler_transaction_changed = vaultModel->vault().handleTransactionChanged(std::bind(&TransactionTablePriv::NotifyTransactionChanged, priv, std::placeholders::_1, std::placeholders::_2));
-    m_handler_show_progress = vaultModel->vault().handleShowProgress([this](const std::string&, int progress) {
-        priv->m_loading = progress < 100;
-        priv->DispatchNotifications();
+    m_handler_transaction_changed = vaultModel->vault().handleTransactionChanged([model = priv](const uint256& hash, ChangeType status) {
+        model->NotifyTransactionChanged(hash, status);
+    });
+    m_handler_show_progress = vaultModel->vault().handleShowProgress([model = priv](const std::string&, int progress) {
+        model->SetProgress(progress);
     });
 }
 

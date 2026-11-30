@@ -103,6 +103,9 @@ util::Result<void> SetLoggingCategories(const ArgsManager& args)
 
 bool StartLogging(const ArgsManager& args)
 {
+    // F-716: a desktop that starts without the node opens the log itself, and
+    // AppInitMain arrives here later if consensus is turned on.
+    if (!LogInstance().Buffering()) return true;
     if (LogInstance().m_print_to_file) {
         if (args.GetBoolArg("-shrinkdebugfile", LogInstance().DefaultShrinkDebugFile())) {
             // Do this first since it both loads a bunch of debug.log into memory,

@@ -118,6 +118,16 @@ void GUIUtilTests::timeOffsetBoundariesPickTheIntendedUnit()
     QCOMPARE(GUIUtil::formatNiceTimeOffset(31556952), QStringLiteral("1 year"));
 }
 
+//! S0292-B-02: a negative age is not clamped here. Its one caller, the Home Node
+//! card (DesktopLaunchPage), clamps a block time in the future to 0 before calling,
+//! so this output is never shown. Pinned so a change to it is a decision.
+void GUIUtilTests::timeOffsetOfANegativeAgeIsLeftToTheCaller()
+{
+    QCOMPARE(GUIUtil::formatNiceTimeOffset(-1), QStringLiteral("-1 seconds"));
+    QCOMPARE(GUIUtil::formatNiceTimeOffset(-5), QStringLiteral("-5 seconds"));
+    QCOMPARE(GUIUtil::formatNiceTimeOffset(-3600), QStringLiteral("-3600 seconds"));
+}
+
 //! A save dialog asks before replacing the file it will write. Typing "name" where "name.dat" exists must raise the
 //! dialog's own "replace it?" question, and the name handed back is "name.dat". The filter's suffix used to be
 //! appended after the dialog had accepted, so the dialog checked "name", found nothing, and the caller then wrote

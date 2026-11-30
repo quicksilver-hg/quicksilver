@@ -84,12 +84,29 @@ bool EditAddressDialog::saveCurrentRow()
                 model->GetDefaultAddressType());
         break;
     case EditReceivingAddress:
-    case EditSendingAddress:
-        if(mapper->submit())
-        {
-            address = ui->addressEdit->text();
-        }
+    case EditSendingAddress: {
+        // QDataWidgetMapper::submit() ignores what setData returns, so a refused
+        // edit closed the dialog with no message (S0222-A-01). Check the address
+        // before anything is written, then write each changed field.
+        const int row = mapper->currentIndex();
+        const QModelIndex label_index = model->index(row, AddressTableModel::Label, QModelIndex());
+        const QModelIndex address_index = model->index(row, AddressTableModel::Address, QModelIndex());
+        if (!label_index.isValid() || !address_index.isValid()) return false;
+        // Taken before any write: the mapper reloads the fields from the model
+        // when a write changes it.
+        const QString new_label = ui->labelEdit->text();
+        const QString new_address = ui->addressEdit->text();
+        const QString old_address = address_index.data(Qt::EditRole).toString();
+        const bool address_changed = mode == EditSendingAddress && new_address != old_address;
+        const bool label_changed = new_label != label_index.data(Qt::EditRole).toString();
+        if (address_changed && !model->checkAddressEdit(address_index, new_address)) return false;
+        // The label goes first: the address change carries the vault's label over.
+        if (label_changed && !model->setData(label_index, new_label, Qt::EditRole)) return false;
+        if (address_changed && !model->setData(address_index, new_address, Qt::EditRole)) return false;
+        // Nothing changed is not an error: the dialog closes and writes nothing.
+        address = address_changed ? new_address : old_address;
         break;
+    }
     }
     return !address.isEmpty();
 }
@@ -125,23 +142,11 @@ void EditAddressDialog::accept()
             GUIUtil::ShowModalDialogAsynchronously(box);
             break;
         }
-        case AddressTableModel::VAULT_UNLOCK_FAILURE: {
-            auto* box = new QMessageBox(QMessageBox::Critical, windowTitle(),
-                tr("Could not unlock vault."),
-                QMessageBox::Ok, this);
-            box->setObjectName(QStringLiteral("editAddressUnlockFailed"));
-            GUIUtil::ShowModalDialogAsynchronously(box);
+        case AddressTableModel::VAULT_UNLOCK_FAILURE:
+        case AddressTableModel::KEY_GENERATION_FAILURE:
+            // Only adding a receiving row sets these, and this dialog adds only
+            // sending rows (S0222-A-02).
             break;
-        }
-        case AddressTableModel::KEY_GENERATION_FAILURE: {
-            auto* box = new QMessageBox(QMessageBox::Critical, windowTitle(),
-                tr("New key generation failed."),
-                QMessageBox::Ok, this);
-            box->setObjectName(QStringLiteral("editAddressKeyGenerationFailed"));
-            GUIUtil::ShowModalDialogAsynchronously(box);
-            break;
-        }
-
         }
         return;
     }

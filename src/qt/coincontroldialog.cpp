@@ -49,7 +49,6 @@ void StoreRawAmount(QLabel* label, CAmount amount)
 }
 } // namespace
 
-QList<CAmount> CoinControlDialog::payAmounts;
 
 bool CCoinControlWidgetItem::operator<(const QTreeWidgetItem &other) const {
     int column = treeWidget()->sortColumn();
@@ -58,11 +57,12 @@ bool CCoinControlWidgetItem::operator<(const QTreeWidgetItem &other) const {
     return QTreeWidgetItem::operator<(other);
 }
 
-CoinControlDialog::CoinControlDialog(CCoinControl& coin_control, VaultModel* _model, const PlatformStyle *_platformStyle, QWidget *parent) :
+CoinControlDialog::CoinControlDialog(CCoinControl& coin_control, VaultModel* _model, const PlatformStyle *_platformStyle, QWidget *parent, QList<CAmount> pay_amounts) :
     QDialog(parent, GUIUtil::dialog_flags),
     ui(new Ui::CoinControlDialog),
     m_coin_control(coin_control),
     model(_model),
+    m_pay_amounts(std::move(pay_amounts)),
     platformStyle(_platformStyle)
 {
     ui->setupUi(this);
@@ -131,7 +131,7 @@ CoinControlDialog::CoinControlDialog(CCoinControl& coin_control, VaultModel* _mo
     {
         updateView();
         updateLabelLocked();
-        CoinControlDialog::updateLabels(m_coin_control, _model, this);
+        CoinControlDialog::updateLabels(m_coin_control, _model, this, m_pay_amounts);
     }
 }
 
@@ -171,7 +171,7 @@ void CoinControlDialog::buttonSelectAllClicked()
     ui->treeWidget->setEnabled(true);
     if (state == Qt::Unchecked)
         m_coin_control.UnSelectAll(); // just to be sure
-    CoinControlDialog::updateLabels(m_coin_control, model, this);
+    CoinControlDialog::updateLabels(m_coin_control, model, this, m_pay_amounts);
 }
 
 // context menu
@@ -349,7 +349,7 @@ void CoinControlDialog::viewItemChanged(QTreeWidgetItem* item, int column)
 
         // selection changed -> update labels
         if (ui->treeWidget->isEnabled()) // do not update on every click for select all
-            CoinControlDialog::updateLabels(m_coin_control, model, this);
+            CoinControlDialog::updateLabels(m_coin_control, model, this, m_pay_amounts);
     }
 }
 
@@ -366,14 +366,14 @@ void CoinControlDialog::updateLabelLocked()
     else ui->labelLocked->setVisible(false);
 }
 
-void CoinControlDialog::updateLabels(CCoinControl& m_coin_control, VaultModel *model, QDialog* dialog)
+void CoinControlDialog::updateLabels(CCoinControl& m_coin_control, VaultModel *model, QDialog* dialog, const QList<CAmount>& pay_amounts)
 {
     if (!model)
         return;
 
     // nPayAmount
     CAmount nPayAmount = 0;
-    for (const CAmount &amount : CoinControlDialog::payAmounts) {
+    for (const CAmount &amount : pay_amounts) {
         nPayAmount += amount;
     }
 
@@ -383,15 +383,18 @@ void CoinControlDialog::updateLabels(CCoinControl& m_coin_control, VaultModel *m
 
     auto vCoinControl{m_coin_control.ListSelected()};
 
-    size_t i = 0;
     std::vector<interfaces::VaultTxOut> selected_coins;
-    if (model->tryGetCoins(vCoinControl, selected_coins)) {
-        for (const auto& out : selected_coins) {
+    if (model->tryGetCoins(vCoinControl, selected_coins) && selected_coins.size() == vCoinControl.size()) {
+        for (size_t i = 0; i < selected_coins.size(); ++i) {
+            const auto& out = selected_coins[i];
+            // Each coin pairs with the outpoint at its own index. The index used to
+            // advance only past coins in the chain, so a later spent coin unselected
+            // the wrong outpoint (S0219-A-01).
+            const COutPoint& outpt = vCoinControl[i];
             if (out.depth_in_main_chain < 0) continue;
 
             // unselect already spent, very unlikely scenario, this could happen
             // when selected are spent elsewhere, like rpc or another computer
-            const COutPoint& outpt = vCoinControl[i++];
             if (out.is_spent)
             {
                 m_coin_control.UnSelect(outpt);
@@ -463,7 +466,7 @@ void CoinControlDialog::updateView()
 
     interfaces::Vault::CoinsList coins_by_address;
     if (!model->tryListCoins(coins_by_address)) {
-        updateLabels(m_coin_control, model, this);
+        updateLabels(m_coin_control, model, this, m_pay_amounts);
         return;
     }
 

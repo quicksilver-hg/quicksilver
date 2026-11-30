@@ -9,7 +9,7 @@
 #include <QLineEdit>
 
 /** Line edit that can be marked as "invalid" to show input validation feedback. When marked as invalid,
-   it will get a red background until it is focused.
+   it will get a red border until it is focused.
  */
 class QValidatedLineEdit : public QLineEdit
 {
@@ -19,11 +19,13 @@ public:
     explicit QValidatedLineEdit(QWidget *parent);
     void clear();
     void setCheckValidator(const QValidator *v);
-    bool isValid();
+    //! False for text the validators reject; otherwise the field's mark.
+    bool isValid() const;
 
 protected:
     void focusInEvent(QFocusEvent *evt) override;
     void focusOutEvent(QFocusEvent *evt) override;
+    void changeEvent(QEvent* event) override;
 
 private:
     bool valid{true};
@@ -40,6 +42,10 @@ Q_SIGNALS:
 private Q_SLOTS:
     void markValid();
     void checkValidity();
+    void textChangedCheck();
+
+private:
+    bool textAccepted() const;
 };
 
 #endif // QUICKSILVER_QT_QVALIDATEDLINEEDIT_H

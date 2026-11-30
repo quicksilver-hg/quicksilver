@@ -13,7 +13,6 @@
 #include <QWidget>
 #include <QKeyEvent>
 
-class PlatformStyle;
 class TransactionDescDialog;
 class LedgerRows;
 class TransactionFilterProxy;
@@ -37,7 +36,7 @@ class TransactionView : public QWidget
     Q_OBJECT
 
 public:
-    explicit TransactionView(const PlatformStyle *platformStyle, QWidget *parent = nullptr);
+    explicit TransactionView(QWidget* parent = nullptr);
     ~TransactionView();
 
     void setModel(VaultModel *model);
@@ -63,7 +62,6 @@ public:
     };
 
 protected:
-    void changeEvent(QEvent* e) override;
     void showEvent(QShowEvent* event) override;
 
 private:
@@ -86,12 +84,12 @@ private:
     QDateTimeEdit *dateTo;
     QAction *copyAddressAction{nullptr};
     QAction *copyLabelAction{nullptr};
+    QAction* editLabelAction{nullptr};
 
     QWidget *createDateRangeWidget();
 
     bool eventFilter(QObject *obj, QEvent *event) override;
 
-    const PlatformStyle* m_platform_style;
 
     QList<TransactionDescDialog*> m_opened_dialogs;
     bool m_third_party_actions{false};
@@ -126,7 +124,6 @@ public Q_SLOTS:
     void changedSearch();
     void exportClicked();
     void closeOpenedDialogs();
-    void focusTransaction(const QModelIndex&);
     void focusTransaction(const uint256& txid);
 };
 

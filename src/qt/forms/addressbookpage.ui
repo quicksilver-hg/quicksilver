@@ -113,7 +113,7 @@
      <item>
       <widget class="QPushButton" name="exportButton">
        <property name="toolTip">
-        <string>Export the data in the current tab to a file</string>
+        <string>Export the addresses shown in the list to a file</string>
        </property>
        <property name="text">
         <string>&amp;Export</string>

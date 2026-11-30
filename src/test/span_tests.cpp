@@ -8,6 +8,8 @@
 #include <boost/test/unit_test.hpp>
 #include <array>
 #include <set>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -69,6 +71,25 @@ BOOST_AUTO_TEST_CASE(span_constructor_sfinae)
     BOOST_CHECK(Spannable("char array"));
     BOOST_CHECK(Spannable(SpannableYes{}));
     BOOST_CHECK(!Spannable(SpannableNo{}));
+}
+
+// S0369-A-01: Spannable() above names its argument, so Span{value} always sees an lvalue. Probe the
+// rvalue deduction guide directly: a temporary yields a read-only Span, an lvalue a mutable one, and a
+// temporary whose data() returns void* is still rejected.
+template <typename T>
+concept SpannableRvalue = requires { Span{std::declval<T&&>()}; };
+
+BOOST_AUTO_TEST_CASE(span_rvalue_deduction_guide)
+{
+    static_assert(std::is_same_v<decltype(Span{std::declval<std::vector<int>&&>()}), Span<const int>>);
+    static_assert(std::is_same_v<decltype(Span{std::declval<std::vector<int>&>()}), Span<int>>);
+    static_assert(std::is_same_v<decltype(Span{std::declval<const std::vector<int>&>()}), Span<const int>>);
+    static_assert(SpannableRvalue<std::vector<int>>);
+    static_assert(!SpannableRvalue<std::vector<bool>>);
+    static_assert(!SpannableRvalue<SpannableNo>);
+
+    const auto view{[](Span<const int> s) { return s.size(); }};
+    BOOST_CHECK_EQUAL(view(Span{std::vector<int>{1, 2, 3}}), 3U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

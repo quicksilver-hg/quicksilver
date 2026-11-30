@@ -18,6 +18,7 @@
 #include <qt/optionsmodel.h>
 #include <qt/platformstyle.h>
 #include <qt/sendcoinsentry.h>
+#include <qt/transactiontablemodel.h>
 
 #include <chainparams.h>
 #include <interfaces/node.h>
@@ -31,15 +32,21 @@
 #include <vault/vault.h>
 #include <crypto/cuckatoo/gpu_solver.h>
 
+#include <algorithm>
 #include <chrono>
-#include <fstream>
 #include <memory>
 #include <optional>
 
+#include <QAbstractButton>
+#include <QApplication>
+#include <QKeySequence>
 #include <QDebug>
 #include <QCheckBox>
+#include <QCoreApplication>
+#include <QEvent>
 #include <QFontDatabase>
 #include <QFrame>
+#include <QSaveFile>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QIcon>
@@ -51,11 +58,13 @@
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSet>
+#include <QShortcut>
 #include <QSharedPointer>
 #include <QShowEvent>
 #include <QStringList>
 #include <QTextDocument>
 #include <QThread>
+#include <QValidator>
 
 using vault::CCoinControl;
 
@@ -72,6 +81,101 @@ bool TxProofWantsGraphicsCard()
 }
 
 bool g_startup_acceleration_warning_shown{false};
+
+// Ruling 4 A (2026-11-27): the note box holds at most the bytes of UTF-8 the
+// vault model accepts.
+constexpr int TRANSFER_NOTE_MAX_BYTES{static_cast<int>(VaultModel::MAX_TRANSFER_NOTE_BYTES)};
+
+//! UTF-8 width of the code point at text[i]; units is set to the UTF-16 units
+//! it spans (2 for a surrogate pair). A lone surrogate counts as 3 bytes.
+int Utf8WidthAt(const QString& text, int i, int& units)
+{
+    const char16_t unit = text.at(i).unicode();
+    units = 1;
+    if (QChar::isHighSurrogate(unit) && i + 1 < text.size() && QChar::isLowSurrogate(text.at(i + 1).unicode())) {
+        units = 2;
+        return 4;
+    }
+    if (unit >= 0x800) return 3;
+    if (unit >= 0x80) return 2;
+    return 1;
+}
+
+int Utf8Bytes(const QString& text)
+{
+    int bytes{0};
+    int units{1};
+    for (int i = 0; i < text.size(); i += units) bytes += Utf8WidthAt(text, i, units);
+    return bytes;
+}
+
+//! The longest prefix of text that fits in max_bytes of UTF-8, cut only on a
+//! code point boundary. QLineEdit::maxLength counts UTF-16 units, not bytes.
+QString TrimToUtf8Bytes(const QString& text, int max_bytes)
+{
+    int bytes{0};
+    int i{0};
+    while (i < text.size()) {
+        int units{1};
+        const int width = Utf8WidthAt(text, i, units);
+        if (bytes + width > max_bytes) break;
+        bytes += width;
+        i += units;
+    }
+    return i == text.size() ? text : text.left(i);
+}
+
+//! Holds the Transfer note box to TRANSFER_NOTE_MAX_BYTES of UTF-8 without
+//! ever changing the text already in it. An edit that would pass the limit is
+//! refused, which QLineEdit undoes and drops from its undo history, so the box
+//! is exactly as it was. The part of the inserted text that fits is then
+//! inserted as an ordinary edit, so one undo returns to the text before the
+//! paste. A validator that rewrote the text instead would make QLineEdit
+//! replace it wholesale and clear the undo history.
+class TransferNoteValidator : public QValidator
+{
+public:
+    explicit TransferNoteValidator(QLineEdit* edit) : QValidator(edit), m_edit(edit), m_last(edit->text())
+    {
+        connect(edit, &QLineEdit::textChanged, this, [this](const QString& text) { m_last = text; });
+    }
+
+    State validate(QString& input, int& pos) const override
+    {
+        if (Utf8Bytes(input) <= TRANSFER_NOTE_MAX_BYTES) return Acceptable;
+        // The edit replaced prev[head, prev.size() - tail) with
+        // input[head, pos): the cursor ends after the inserted text.
+        const QString& prev = m_last;
+        const int tail = int(input.size()) - pos;
+        if (pos < 0 || tail < 0 || tail > prev.size() || !prev.endsWith(QStringView{input}.mid(pos))) return Invalid;
+        int head{0};
+        const int max_head = std::min(pos, int(prev.size()) - tail);
+        while (head < max_head && input.at(head) == prev.at(head)) ++head;
+        // Never start the inserted text on the low half of a surrogate pair.
+        if (head > 0 && head < pos && QChar::isHighSurrogate(input.at(head - 1).unicode())) --head;
+        const int removed = int(prev.size()) - tail - head;
+        const QString kept = prev.left(head) + prev.right(tail);
+        const QString fit = TrimToUtf8Bytes(input.mid(head, pos - head), TRANSFER_NOTE_MAX_BYTES - Utf8Bytes(kept));
+        if (!fit.isEmpty()) {
+            QLineEdit* edit = m_edit;
+            QMetaObject::invokeMethod(edit, [edit, prev, head, removed, fit] {
+                // Only onto the text the refused edit left behind.
+                if (edit->text() != prev) return;
+                if (removed > 0) {
+                    edit->setSelection(head, removed);
+                } else {
+                    edit->setCursorPosition(head);
+                }
+                edit->insert(fit);
+            }, Qt::QueuedConnection);
+        }
+        return Invalid;
+    }
+
+private:
+    QLineEdit* const m_edit;
+    QString m_last;
+};
 } // namespace
 
 SendCoinsDialog::SendCoinsDialog(const PlatformStyle *_platformStyle, QWidget *parent) :
@@ -103,6 +207,16 @@ SendCoinsDialog::SendCoinsDialog(const PlatformStyle *_platformStyle, QWidget *p
     connect(ui->addButton, &QPushButton::clicked, this, &SendCoinsDialog::addEntry);
     connect(ui->clearButton, &QPushButton::clicked, this, &SendCoinsDialog::clear);
 
+    // Alt+A and Alt+P press the address-book and paste buttons of one row.
+    // The page owns one shortcut per key: a shortcut per row made the key
+    // ambiguous with two rows, and a row-scoped one did nothing while the
+    // focus was outside the only row (c05b-10, S0261-B-02).
+    m_focus_changed_connection = connect(qApp, &QApplication::focusChanged, this, [this](QWidget*, QWidget* now) {
+        if (SendCoinsEntry* row = recipientRowOf(now)) m_last_focused_row = row;
+    });
+    addRecipientShortcut(QKeySequence(QStringLiteral("Alt+A")), &SendCoinsEntry::addressBookButton);
+    addRecipientShortcut(QKeySequence(QStringLiteral("Alt+P")), &SendCoinsEntry::pasteButton);
+
     // Coin Control
     connect(ui->pushButtonCoinControl, &QPushButton::clicked, this, &SendCoinsDialog::coinControlButtonClicked);
     connect(ui->checkBoxCoinControlChange, &QCheckBox::stateChanged, this, &SendCoinsDialog::coinControlChangeChecked);
@@ -128,10 +242,6 @@ SendCoinsDialog::SendCoinsDialog(const PlatformStyle *_platformStyle, QWidget *p
 void SendCoinsDialog::setClientModel(ClientModel *_clientModel)
 {
     this->clientModel = _clientModel;
-
-    if (_clientModel) {
-        connect(_clientModel, &ClientModel::numBlocksChanged, this, &SendCoinsDialog::updateNumberOfBlocks);
-    }
 }
 
 void SendCoinsDialog::setModel(VaultModel *_model)
@@ -180,6 +290,10 @@ void SendCoinsDialog::showEvent(QShowEvent* event)
 
 SendCoinsDialog::~SendCoinsDialog()
 {
+    // ~QDialog hides the page, which emits focusChanged after this body and
+    // `delete ui` have run; QObject drops the connection only after that, so
+    // the handler would run on a part-destroyed dialog. Drop it first.
+    disconnect(m_focus_changed_connection);
     if (auto attempt = m_current_attempt.lock()) attempt->cancel();
     delete ui;
 }
@@ -265,13 +379,15 @@ bool SendCoinsDialog::PrepareSendText(QString& question_string, QString& informa
 {
     assert(m_current_transaction);
 
+    // Plain text: the details box shows it as typed, and the one-recipient
+    // question escapes it where it goes into HTML (S0243-A-04).
     QStringList formatted;
     for (const SendCoinsRecipient &rcp : m_current_transaction->getRecipients())
     {
         // generate amount string with vault name in case of multivault
         QString amount = QuicksilverUnits::formatWithUnit(model->getOptionsModel()->getDisplayUnit(), rcp.amount);
         if (model->isMultivault()) {
-            amount = tr("%1 from vault '%2'").arg(amount, GUIUtil::HtmlEscape(model->getVaultName()));
+            amount = tr("%1 from vault '%2'").arg(amount, model->getVaultName());
         }
 
         // generate address string
@@ -282,7 +398,7 @@ bool SendCoinsDialog::PrepareSendText(QString& question_string, QString& informa
         {
             if(rcp.label.length() > 0) // label with address
             {
-                recipientElement.append(tr("%1 to '%2'").arg(amount, GUIUtil::HtmlEscape(rcp.label)));
+                recipientElement.append(tr("%1 to '%2'").arg(amount, rcp.label));
                 recipientElement.append(QString(" (%1)").arg(address));
             }
             else // just address
@@ -342,7 +458,7 @@ bool SendCoinsDialog::PrepareSendText(QString& question_string, QString& informa
         informative_text = tr("To review recipient list click \"Show Details…\"");
         detailed_text = formatted.join("\n\n");
     } else {
-        question_string = question_string.arg("<br /><br />" + formatted.at(0));
+        question_string = question_string.arg("<br /><br />" + GUIUtil::HtmlEscape(formatted.at(0)));
     }
 
     return true;
@@ -385,11 +501,14 @@ void SendCoinsDialog::presentPSQT(PartiallySignedQuicksilverTransaction& psqtx)
                 tr("Partially Signed Transaction (Binary)") + QLatin1String(" (*.psqt)"),
                 [self, serialized](const QString& filename) {
                     if (self && !filename.isEmpty()) {
-                        std::ofstream out{GUIUtil::QStringToPath(filename), std::ofstream::out | std::ofstream::binary};
-                        out << serialized;
-                        out.close();
-                        //: Popup message when a PSQT has been saved to a file
-                        Q_EMIT self->message(self->tr("PSQT saved"), self->tr("PSQT saved to disk"), CClientUIInterface::MSG_INFORMATION);
+                        if (writePSQTFile(filename, serialized)) {
+                            //: Popup message when a PSQT has been saved to a file
+                            Q_EMIT self->message(self->tr("PSQT saved"), self->tr("PSQT saved to disk"), CClientUIInterface::MSG_INFORMATION);
+                        } else {
+                            // The write was never checked, so a failed save still said it was saved (S0243-A-03).
+                            //: Popup message when a PSQT could not be written. %1 is the file name.
+                            Q_EMIT self->message(self->tr("PSQT not saved"), self->tr("PSQT could not be saved to %1. It is still on the clipboard.").arg(filename), CClientUIInterface::MSG_ERROR);
+                        }
                     }
                     if (self) self->finishSendFlow(false);
                 });
@@ -399,6 +518,22 @@ void SendCoinsDialog::presentPSQT(PartiallySignedQuicksilverTransaction& psqtx)
     });
 }
 
+bool SendCoinsDialog::writePSQTFile(const QString& filename, const std::string& serialized)
+{
+    // Written to a temporary file and renamed over the target only once every
+    // byte is down, so a failed write leaves an earlier file intact.
+    QSaveFile out(filename);
+    if (!out.open(QIODevice::WriteOnly)) return false;
+    const qint64 size = static_cast<qint64>(serialized.size());
+    // Qt 5.15 reports a write that stops partway (EFBIG, ENOSPC) as complete
+    // and would then commit the short file, so the size on disk is checked too.
+    if (out.write(serialized.data(), size) != size || !out.flush() || out.size() != size) {
+        out.cancelWriting();
+        return false;
+    }
+    return out.commit();
+}
+
 void SendCoinsDialog::finishSendFlow(bool send_failure)
 {
     if (!send_failure) {
@@ -406,6 +541,10 @@ void SendCoinsDialog::finishSendFlow(bool send_failure)
         m_transfer_note->clear();
         m_coin_control->UnSelectAll();
         coinControlUpdateLabels();
+    } else {
+        // The proof was ready but the commit failed: "ready for review" no longer
+        // describes anything (S0243-A-02).
+        hideSendWorkProgress();
     }
     fNewRecipientAllowed = true;
     m_current_transaction.reset();
@@ -448,8 +587,13 @@ void SendCoinsDialog::handleSendConfirmationFinished(int retval)
         PartiallySignedQuicksilverTransaction psqtx(mtx);
         bool complete = false;
         const auto err{model->vault().fillPSQT(SIGHASH_ALL, /*sign=*/false, /*bip32derivs=*/true, /*n_signed=*/nullptr, psqtx, complete)};
-        assert(!complete);
-        assert(!err);
+        // An unsigned fill neither completes nor fails today; if it ever does, say
+        // so rather than abort the application (S0243-A-05).
+        if (complete || err) {
+            Q_EMIT message(tr("PSQT not saved"), tr("The unsigned transaction could not be prepared, so no PSQT was made."), CClientUIInterface::MSG_ERROR);
+            finishSendFlow(/*send_failure=*/true);
+            return;
+        }
         presentPSQT(psqtx);
         return;
     }
@@ -459,6 +603,13 @@ void SendCoinsDialog::handleSendConfirmationFinished(int retval)
     if (status.status == VaultModel::OK || status.status == VaultModel::OkNotAcceptedYet) {
         // The vault holds the transfer either way, so the page moves on to
         // History; a transfer the node did not take yet also says so.
+        // The vault tells History's model about the new transfer through a
+        // queued call. Deliver it first, so a receiver of coinsSent (History's
+        // focusTransaction) finds the row instead of clearing the selection
+        // (c05b-10, S0249-A-06).
+        if (QObject* history = model->getTransactionTableModel()) {
+            QCoreApplication::sendPostedEvents(history, QEvent::MetaCall);
+        }
         Q_EMIT coinsSent(m_current_transaction->getWtx()->GetHash());
         processSendCoinsReturn(status);
     } else {
@@ -632,7 +783,7 @@ bool SendCoinsDialog::cpuFallbackWarningRequired(bool slow_network, bool card_wi
 
 void SendCoinsDialog::showStartupAccelerationWarningIfNeeded()
 {
-    if (g_startup_acceleration_warning_shown || Params().GetConsensus().nTxEdgeBits != 28) return;
+    if (g_startup_acceleration_warning_shown || !TxProofWantsGraphicsCard()) return;
     if (!m_gpu_discovery) {
         m_startup_notice_pending = true;
         return;
@@ -668,7 +819,7 @@ void SendCoinsDialog::confirmCpuFallbackIfNeededAndPrepare(std::unique_ptr<Vault
     const bool warning_enabled{model && model->getOptionsModel()
         ? model->getOptionsModel()->getOption(OptionsModel::ShowCpuFallbackWarning).toBool()
         : true};
-    if (!cpuFallbackWarningRequired(Params().GetConsensus().nTxEdgeBits == 28, gpusituation::CardWillWork(m_gpu_discovery), warning_enabled)) {
+    if (!cpuFallbackWarningRequired(TxProofWantsGraphicsCard(), gpusituation::CardWillWork(m_gpu_discovery), warning_enabled)) {
         startAsyncSendPrepare(std::move(transaction), coin_control, std::move(unlock));
         return;
     }
@@ -849,7 +1000,7 @@ SendCoinsEntry *SendCoinsDialog::addEntry()
 
     // Focus the field, so that entry can start immediately
     entry->clear();
-    entry->setFocus();
+    entry->focusAddress();
     ui->scrollAreaWidgetContents->resize(ui->scrollAreaWidgetContents->sizeHint());
 
     // Scroll to the newly added entry on a QueuedConnection because Qt doesn't
@@ -891,6 +1042,37 @@ void SendCoinsDialog::removeEntry(SendCoinsEntry* entry)
     updateTabsAndLabels();
 }
 
+SendCoinsEntry* SendCoinsDialog::recipientRowOf(QWidget* widget) const
+{
+    for (QWidget* w = widget; w && w != this; w = w->parentWidget()) {
+        auto* row = qobject_cast<SendCoinsEntry*>(w);
+        if (!row) continue;
+        // A removed row is hidden and out of the list until it is deleted.
+        return ui->entries->indexOf(row) >= 0 && !row->isHidden() ? row : nullptr;
+    }
+    return nullptr;
+}
+
+SendCoinsEntry* SendCoinsDialog::shortcutTargetRow() const
+{
+    if (SendCoinsEntry* row = recipientRowOf(QApplication::focusWidget())) return row;
+    if (m_last_focused_row && recipientRowOf(m_last_focused_row.data())) return m_last_focused_row.data();
+    for (int i = 0; i < ui->entries->count(); ++i) {
+        auto* row = qobject_cast<SendCoinsEntry*>(ui->entries->itemAt(i)->widget());
+        if (row && !row->isHidden()) return row;
+    }
+    return nullptr;
+}
+
+void SendCoinsDialog::addRecipientShortcut(const QKeySequence& key, QAbstractButton* (SendCoinsEntry::*button)() const)
+{
+    auto* shortcut = new QShortcut(key, this);
+    shortcut->setContext(Qt::WindowShortcut);
+    connect(shortcut, &QShortcut::activated, this, [this, button] {
+        if (SendCoinsEntry* row = shortcutTargetRow()) (row->*button)()->animateClick();
+    });
+}
+
 QWidget *SendCoinsDialog::setupTabChain(QWidget *prev)
 {
     for(int i = 0; i < ui->entries->count(); ++i)
@@ -930,8 +1112,15 @@ void SendCoinsDialog::setAddress(const QString &address)
 
 void SendCoinsDialog::pasteEntry(const SendCoinsRecipient &rv)
 {
-    if(!fNewRecipientAllowed)
+    if (!fNewRecipientAllowed) {
+        // A transfer is being prepared or confirmed. Its recipients are fixed,
+        // so say why nothing was added rather than leave the page as it was
+        // with no word (c05b-11).
+        Q_EMIT message(tr("Transfer Quicksilver"),
+                       tr("A transfer is already being prepared, so this recipient was not added. Finish or cancel that transfer, then try again."),
+                       CClientUIInterface::MSG_WARNING);
         return;
+    }
 
     SendCoinsEntry *entry = nullptr;
     // Replace the first entry if it is still unused
@@ -974,14 +1163,14 @@ void SendCoinsDialog::refreshBalance()
     setBalance(model->getCachedBalance());
 }
 
-void SendCoinsDialog::processSendCoinsReturn(const VaultModel::SendCoinsReturn &sendCoinsReturn, const QString &msgArg)
+void SendCoinsDialog::processSendCoinsReturn(const VaultModel::SendCoinsReturn &sendCoinsReturn)
 {
     QPair<QString, CClientUIInterface::MessageBoxFlags> msgParams;
     // Default to a warning message, override if error message is needed
     msgParams.second = CClientUIInterface::MSG_WARNING;
 
-    // This comment is specific to SendCoinsDialog usage of VaultModel::SendCoinsReturn.
-    // All status values are used only in VaultModel::prepareTransaction()
+    // TransactionCommitFailed and OkNotAcceptedYet come from VaultModel::sendCoins();
+    // the other status values come from preparing the transfer.
     switch(sendCoinsReturn.status)
     {
     case VaultModel::InvalidAddress:
@@ -1049,8 +1238,17 @@ void SendCoinsDialog::useAvailableBalance(SendCoinsEntry* entry)
     CCoinControl coin_control = *m_coin_control;
     coin_control.m_allow_other_inputs = !coin_control.HasSelected();
 
-    // Calculate available amount to send.
-    CAmount amount = model->getAvailableBalance(&coin_control);
+    // Calculate available amount to send. A vault that cannot answer right now
+    // (busy, or waiting for its headers) leaves the amount as it was and says
+    // so; a silent 0 reads as an empty vault (c05b-25).
+    const std::optional<CAmount> available{model->tryGetAvailableBalance(&coin_control)};
+    if (!available) {
+        Q_EMIT message(tr("Transfer Quicksilver"),
+                       tr("The available balance cannot be read right now, so the amount was not changed. Try again in a moment."),
+                       CClientUIInterface::MSG_WARNING);
+        return;
+    }
+    CAmount amount = *available;
     for (int i = 0; i < ui->entries->count(); ++i) {
         SendCoinsEntry* e = qobject_cast<SendCoinsEntry*>(ui->entries->itemAt(i)->widget());
         if (e && !e->isHidden() && e != entry) {
@@ -1063,12 +1261,6 @@ void SendCoinsDialog::useAvailableBalance(SendCoinsEntry* entry)
     } else {
       entry->setAmount(0);
     }
-}
-
-void SendCoinsDialog::updateNumberOfBlocks(int count, const QDateTime& blockDate, double nVerificationProgress, SyncType synctype, SynchronizationState sync_state) {
-    // During shutdown, clientModel will be nullptr. Attempting to update views at this point may cause a crash
-    // due to accessing backend models that might no longer exist.
-    if (!clientModel) return;
 }
 
 // Coin Control: copy label "Quantity" to clipboard
@@ -1100,6 +1292,11 @@ void SendCoinsDialog::coinControlFeatureChanged(bool checked)
 
     if (!checked && model) { // input selection disabled
         m_coin_control = std::make_unique<CCoinControl>();
+        // The new state has no custom change address, so the box and the address
+        // that claimed one go too (S0243-A-06).
+        ui->checkBoxCoinControlChange->setChecked(false);
+        ui->lineEditCoinControlChange->clear();
+        ui->labelCoinControlChangeLabel->clear();
     }
 
     coinControlUpdateLabels();
@@ -1108,7 +1305,7 @@ void SendCoinsDialog::coinControlFeatureChanged(bool checked)
 // Coin Control: button inputs -> show actual coin control dialog
 void SendCoinsDialog::coinControlButtonClicked()
 {
-    auto dlg = new CoinControlDialog(*m_coin_control, model, platformStyle);
+    auto dlg = new CoinControlDialog(*m_coin_control, model, platformStyle, nullptr, payAmounts());
     connect(dlg, &QDialog::finished, this, &SendCoinsDialog::coinControlUpdateLabels);
     GUIUtil::ShowModalDialogAsynchronously(dlg);
 }
@@ -1196,28 +1393,25 @@ void SendCoinsDialog::coinControlChangeEdited(const QString& text)
 }
 
 // Coin Control: update labels
+QList<CAmount> SendCoinsDialog::payAmounts() const
+{
+    QList<CAmount> amounts;
+    for (int i = 0; i < ui->entries->count(); ++i) {
+        SendCoinsEntry* entry = qobject_cast<SendCoinsEntry*>(ui->entries->itemAt(i)->widget());
+        if (entry && !entry->isHidden()) amounts.append(entry->getValue().amount);
+    }
+    return amounts;
+}
+
 void SendCoinsDialog::coinControlUpdateLabels()
 {
     if (!model || !model->getOptionsModel())
         return;
 
-    // set pay amounts
-    CoinControlDialog::payAmounts.clear();
-
-    for(int i = 0; i < ui->entries->count(); ++i)
-    {
-        SendCoinsEntry *entry = qobject_cast<SendCoinsEntry*>(ui->entries->itemAt(i)->widget());
-        if(entry && !entry->isHidden())
-        {
-            SendCoinsRecipient rcp = entry->getValue();
-            CoinControlDialog::payAmounts.append(rcp.amount);
-        }
-    }
-
     if (m_coin_control->HasSelected())
     {
         // actual coin control calculation
-        CoinControlDialog::updateLabels(*m_coin_control, model, this);
+        CoinControlDialog::updateLabels(*m_coin_control, model, this, payAmounts());
 
         // show coin control stats
         ui->labelCoinControlAutomaticallySelected->hide();
@@ -1304,6 +1498,8 @@ void SendCoinsDialog::createTransferSummary()
     note_key->setProperty("class", QStringLiteral("benchKey"));
     m_transfer_note = new QLineEdit(recipients);
     m_transfer_note->setObjectName(QStringLiteral("transferNote"));
+    // Typing or pasting past the byte limit inserts only what fits (ruling 4 A).
+    m_transfer_note->setValidator(new TransferNoteValidator(m_transfer_note));
     note_key->setBuddy(m_transfer_note);
     auto* note_hint = new QLabel(tr("For your records only — it is not sent with the transfer."), recipients);
     note_hint->setObjectName(QStringLiteral("transferNoteHint"));

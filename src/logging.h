@@ -249,6 +249,14 @@ namespace HgLog {
             return m_buffering || m_print_to_console || m_print_to_file || !m_print_callbacks.empty();
         }
 
+        /** Returns whether messages are still held in memory because StartLogging() has not run */
+        bool Buffering() const EXCLUSIVE_LOCKS_REQUIRED(!m_cs)
+        {
+            CHECK_NONFATAL(!m_invoking_callback);
+            StdLockGuard scoped_lock(m_cs);
+            return m_buffering;
+        }
+
         /** Connect a synchronous print callback and return its connection.
          * Callbacks run under the logger lock and must not call logging or change registration.
          */

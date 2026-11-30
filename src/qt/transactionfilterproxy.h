@@ -26,7 +26,7 @@ public:
 
     static quint32 TYPE(int type) { return 1<<type; }
 
-    /** Filter transactions between date range. Use std::nullopt for open range. */
+    /** Filter from the inclusive start to the exclusive end. Use std::nullopt for an open bound. */
     void setDateRange(const std::optional<QDateTime>& from, const std::optional<QDateTime>& to);
     void setSearchString(const QString &);
     /**
@@ -34,9 +34,6 @@ public:
      */
     void setTypeFilter(quint32 modes);
     void setMinAmount(const CAmount& minimum);
-
-    /** Set whether to show conflicted transactions. */
-    void setShowInactive(bool showInactive);
 
 protected:
     bool filterAcceptsRow(int source_row, const QModelIndex & source_parent) const override;
@@ -47,7 +44,6 @@ private:
     QString m_search_string;
     quint32 typeFilter;
     CAmount minAmount{0};
-    bool showInactive{true};
 };
 
 #endif // QUICKSILVER_QT_TRANSACTIONFILTERPROXY_H

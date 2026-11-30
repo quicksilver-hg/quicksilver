@@ -14,10 +14,9 @@
 
 #include <clientversion.h>
 #include <common/args.h>
-#include <init.h>
 #include <util/strencodings.h>
 
-#include <cstdio>
+#include <iostream>
 
 #include <QCloseEvent>
 #include <QLabel>
@@ -28,6 +27,18 @@
 #include <QTextCursor>
 #include <QTextTable>
 #include <QVBoxLayout>
+
+QString LicenseTextToHtml(const QString& license)
+{
+    // Escape first, so the text reads as written whatever it holds, then make
+    // each <https://...> a link (S0249-B-02). Only a web address in angle
+    // brackets becomes one.
+    QString html = license.toHtmlEscaped();
+    static const QRegularExpression uri(QStringLiteral("&lt;(https?://[^\\s]+?)&gt;"));
+    html.replace(uri, QStringLiteral("<a href=\"\\1\">\\1</a>"));
+    html.replace(QStringLiteral("\n"), QStringLiteral("<br>"));
+    return html;
+}
 
 /** "Help message" or "About" dialog box */
 HelpMessageDialog::HelpMessageDialog(QWidget *parent, bool about) :
@@ -42,14 +53,8 @@ HelpMessageDialog::HelpMessageDialog(QWidget *parent, bool about) :
     {
         setWindowTitle(tr("About %1").arg(CLIENT_NAME));
 
-        std::string licenseInfo = LicenseInfo();
-        /// HTML-format the license message from the core
-        QString licenseInfoHTML = QString::fromStdString(LicenseInfo());
-        // Make URLs clickable
-        QRegularExpression uri(QStringLiteral("<(.*)>"), QRegularExpression::InvertedGreedinessOption);
-        licenseInfoHTML.replace(uri, QStringLiteral("<a href=\"\\1\">\\1</a>"));
-        // Replace newlines with HTML breaks
-        licenseInfoHTML.replace("\n", "<br>");
+        const std::string licenseInfo = LicenseInfo();
+        const QString licenseInfoHTML = LicenseTextToHtml(QString::fromStdString(licenseInfo));
 
         ui->aboutMessage->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
         text = version + "\n" + QString::fromStdString(FormatParagraph(licenseInfo));
@@ -141,11 +146,6 @@ void HelpMessageDialog::showOrPrint()
 #endif
 }
 
-void HelpMessageDialog::on_okButton_accepted()
-{
-    close();
-}
-
 
 /** "Shutdown" window */
 ShutdownWindow::ShutdownWindow(QWidget *parent, Qt::WindowFlags f):
@@ -156,8 +156,8 @@ ShutdownWindow::ShutdownWindow(QWidget *parent, Qt::WindowFlags f):
         tr("%1 is shutting down…").arg(CLIENT_NAME) + "<br /><br />" +
         tr("Do not shut down the computer until this window disappears.")));
     setLayout(layout);
-
-    GUIUtil::handleCloseWindowShortcut(this);
+    // No Ctrl+W: closeEvent() refuses every close, so the window goes only
+    // when shutdown deletes it (S0249-B-08).
 }
 
 QWidget* ShutdownWindow::showShutdownWindow(QMainWindow* window)
@@ -165,12 +165,18 @@ QWidget* ShutdownWindow::showShutdownWindow(QMainWindow* window)
     assert(window != nullptr);
 
     // Show a simple window indicating shutdown status
-    QWidget *shutdownWindow = new ShutdownWindow();
+    auto* shutdownWindow = new ShutdownWindow();
     shutdownWindow->setWindowTitle(window->windowTitle());
 
-    // Center shutdown window at where main window was
+    // Size it, centre it on where the main window was, then show it, so it
+    // never appears in one place and jumps to another (c05b-10). move() places
+    // the frame, so the frame's size is used; create() makes the platform
+    // window first, so the frame margins are known before it is shown.
+    shutdownWindow->adjustSize();
+    shutdownWindow->create();
     const QPoint global = window->mapToGlobal(window->rect().center());
-    shutdownWindow->move(global.x() - shutdownWindow->width() / 2, global.y() - shutdownWindow->height() / 2);
+    const QSize frame = shutdownWindow->frameGeometry().size();
+    shutdownWindow->move(global.x() - frame.width() / 2, global.y() - frame.height() / 2);
     shutdownWindow->show();
     return shutdownWindow;
 }

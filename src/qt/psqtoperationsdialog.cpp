@@ -83,21 +83,22 @@ void PSQTOperationsDialog::openWithPSQT(PartiallySignedQuicksilverTransaction ps
     CAmount total{0};
     for (const CTxOut& out : psqtx.tx->vout) {
         if (!MoneyRange(out.nValue) || out.nValue > MAX_MONEY - total) {
-            m_ui->signTransactionButton->setEnabled(false);
-            m_ui->broadcastTransactionButton->setEnabled(false);
-            m_ui->transactionDescription->clear();
-            showStatus(tr("Failed to load transaction: %1").arg(QStringLiteral("PSQT is not valid. Output amount invalid")), StatusLevel::ERR);
+            refuseTransaction(tr("Failed to load transaction: %1").arg(QStringLiteral("PSQT is not valid. Output amount invalid")));
             return;
         }
         total += out.nValue;
     }
     m_transaction_data = psqtx;
+    m_ui->copyToClipboardButton->setEnabled(true);
+    m_ui->saveButton->setEnabled(true);
 
     bool complete = FinalizePSQT(psqtx); // Make sure all existing signatures are fully combined before checking for completeness.
     if (m_vault_model) {
         size_t n_could_sign;
         const auto err{m_vault_model->vault().fillPSQT(SIGHASH_ALL, /*sign=*/false, /*bip32derivs=*/true, &n_could_sign, m_transaction_data, complete)};
         if (err) {
+            // Ruling 1 A (2026-11-27): this vault can't process the PSQT, but it
+            // is a valid one, so Copy and Save stay on, as before c05b-10.
             showStatus(tr("Failed to load transaction: %1")
                            .arg(QString::fromStdString(PSQTErrorString(*err).translated)),
                        StatusLevel::ERR);
@@ -111,6 +112,18 @@ void PSQTOperationsDialog::openWithPSQT(PartiallySignedQuicksilverTransaction ps
     m_ui->broadcastTransactionButton->setEnabled(complete && m_client_model);
 
     updateTransactionDisplay();
+}
+
+void PSQTOperationsDialog::refuseTransaction(const QString& status)
+{
+    // A PSQT refused for an output out of range is offered for nothing:
+    // Copy and Save stayed enabled and exported what was refused (c05b-10).
+    m_ui->signTransactionButton->setEnabled(false);
+    m_ui->broadcastTransactionButton->setEnabled(false);
+    m_ui->copyToClipboardButton->setEnabled(false);
+    m_ui->saveButton->setEnabled(false);
+    m_ui->transactionDescription->clear();
+    showStatus(status, StatusLevel::ERR);
 }
 
 void PSQTOperationsDialog::signTransaction()

@@ -6,9 +6,7 @@
 #include <qt/transactionfilterproxy.h>
 
 #include <qt/transactiontablemodel.h>
-#include <qt/transactionrecord.h>
 
-#include <algorithm>
 #include <cstdlib>
 #include <optional>
 
@@ -23,24 +21,20 @@ bool TransactionFilterProxy::filterAcceptsRow(int sourceRow, const QModelIndex &
 {
     QModelIndex index = sourceModel()->index(sourceRow, 0, sourceParent);
 
-    int status = index.data(TransactionTableModel::StatusRole).toInt();
-    if (!showInactive && status == TransactionStatus::Conflicted)
-        return false;
-
     int type = index.data(TransactionTableModel::TypeRole).toInt();
     if (!(TYPE(type) & typeFilter))
         return false;
 
     QDateTime datetime = index.data(TransactionTableModel::DateRole).toDateTime();
     if (dateFrom && datetime < *dateFrom) return false;
-    if (dateTo && datetime > *dateTo) return false;
+    if (dateTo && datetime >= *dateTo) return false;
 
-    QString address = index.data(TransactionTableModel::AddressRole).toString();
-    QString label = index.data(TransactionTableModel::LabelRole).toString();
-    QString txid = index.data(TransactionTableModel::TxHashRole).toString();
-    if (!address.contains(m_search_string, Qt::CaseInsensitive) &&
-        !  label.contains(m_search_string, Qt::CaseInsensitive) &&
-        !   txid.contains(m_search_string, Qt::CaseInsensitive)) {
+    // Resolving the label can acquire the vault lock. Only read it when
+    // the address and transaction ID did not already match the search.
+    if (!m_search_string.isEmpty() &&
+        !index.data(TransactionTableModel::AddressRole).toString().contains(m_search_string, Qt::CaseInsensitive) &&
+        !index.data(TransactionTableModel::TxHashRole).toString().contains(m_search_string, Qt::CaseInsensitive) &&
+        !index.data(TransactionTableModel::LabelRole).toString().contains(m_search_string, Qt::CaseInsensitive)) {
         return false;
     }
 
@@ -74,11 +68,5 @@ void TransactionFilterProxy::setTypeFilter(quint32 modes)
 void TransactionFilterProxy::setMinAmount(const CAmount& minimum)
 {
     this->minAmount = minimum;
-    invalidateFilter();
-}
-
-void TransactionFilterProxy::setShowInactive(bool _showInactive)
-{
-    this->showInactive = _showInactive;
     invalidateFilter();
 }

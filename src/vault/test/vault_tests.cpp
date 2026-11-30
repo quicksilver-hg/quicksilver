@@ -36,6 +36,7 @@
 #include <script/descriptor.h>
 #include <script/solver.h>
 #include <util/strencodings.h>
+#include <util/time.h>
 #include <streams.h>
 #include <hash.h>
 #include <vault/crypter.h>
@@ -1435,6 +1436,10 @@ BOOST_AUTO_TEST_CASE(tx_pow_cpu_fallback_covers_shipped_networks)
     BOOST_CHECK(AllowsTxPowCpuFallback(/*sandbox=*/19));
     BOOST_CHECK(AllowsTxPowCpuFallback(/*main/publictest=*/28));
     BOOST_CHECK(!AllowsTxPowCpuFallback(/*unsupported=*/29));
+    // Only those two sizes: not a range between them, nor around either (S0209-A-06).
+    for (const uint8_t edgebits : {0, 1, 18, 20, 24, 27, 31, 255}) {
+        BOOST_CHECK_MESSAGE(!AllowsTxPowCpuFallback(edgebits), "edgebits " << int{edgebits});
+    }
 }
 
 // Check that GetImmatureCredit() returns a newly calculated value instead of
@@ -3271,7 +3276,7 @@ BOOST_FIXTURE_TEST_CASE(agent_cosign_enforces_the_daily_limit, AgentCosignTestin
 {
     const std::string over_limit{"This spend would take the agent allotment over its daily limit. The limit resets at 00:00 UTC."};
     // 10:00 UTC on the day after the test chain's clock, so the next day is 14 hours away.
-    const int64_t day{GetTime() / 86400 + 1};
+    const int64_t day{GetTime<std::chrono::seconds>().count() / 86400 + 1};
     SetMockTime(day * 86400 + 10 * 3600);
     // Limit: one funding coin a day. Two coins are funded.
     const auto bundle{FundAgent(/*daily_limit=*/COIN / 4, /*outputs=*/2)};
@@ -3317,7 +3322,7 @@ BOOST_FIXTURE_TEST_CASE(agent_cosign_enforces_the_daily_limit, AgentCosignTestin
 // Change back to the allotment is not spent: only what leaves counts against the limit.
 BOOST_FIXTURE_TEST_CASE(agent_cosign_daily_limit_counts_only_what_leaves, AgentCosignTestingSetup)
 {
-    SetMockTime((GetTime() / 86400 + 1) * 86400 + 3600);
+    SetMockTime((GetTime<std::chrono::seconds>().count() / 86400 + 1) * 86400 + 3600);
     const auto bundle{FundAgent(/*daily_limit=*/COIN / 4, /*outputs=*/2)};
     // COIN / 8 leaves, COIN / 8 returns as change.
     auto first{vault->CosignAgentAllotmentSpend(Encode(AgentRequest(bundle, true, /*change=*/COIN / 8, /*input=*/0)))};
@@ -3330,7 +3335,7 @@ BOOST_FIXTURE_TEST_CASE(agent_cosign_daily_limit_counts_only_what_leaves, AgentC
 // A daily limit of 0 means no cap.
 BOOST_FIXTURE_TEST_CASE(agent_cosign_zero_daily_limit_is_no_cap, AgentCosignTestingSetup)
 {
-    SetMockTime((GetTime() / 86400 + 1) * 86400 + 3600);
+    SetMockTime((GetTime<std::chrono::seconds>().count() / 86400 + 1) * 86400 + 3600);
     const auto bundle{FundAgent(/*daily_limit=*/0, /*outputs=*/2)};
     for (size_t input : {0U, 1U}) {
         auto result{vault->CosignAgentAllotmentSpend(Encode(AgentRequest(bundle, true, 0, input)))};
@@ -3343,7 +3348,7 @@ BOOST_FIXTURE_TEST_CASE(agent_cosign_transaction_matches_the_rpc_result_docs, Ag
     // A co-signed transaction is tagged "agent_allotment" with the allotment it spent.
     // gettransaction, listtransactions and listsinceblock show that tag, so it must match
     // their result docs: with the doc check on, a field missing from the docs is an internal bug.
-    SetMockTime((GetTime() / 86400 + 1) * 86400 + 3600);
+    SetMockTime((GetTime<std::chrono::seconds>().count() / 86400 + 1) * 86400 + 3600);
     const auto bundle{FundAgent()};
     auto cosigned{vault->CosignAgentAllotmentSpend(Encode(AgentRequest(bundle)))};
     BOOST_REQUIRE_MESSAGE(cosigned, util::ErrorString(cosigned).original);
@@ -4310,6 +4315,18 @@ void ConnectRevivalTestBlock(CVault& vault, const CBlock& block, int height)
     vault.blockConnected(info);
 }
 
+//! Connects the block's transactions as confirmed in the node's genesis block, which stays in the
+//! active chain, so a vault reopened over the node keeps them confirmed.
+void ConnectAtGenesisRevivalTestBlock(CVault& vault, const CBlock& block, const uint256& genesis)
+{
+    interfaces::BlockInfo info{genesis};
+    info.prev_hash = &block.hashPrevBlock;
+    info.height = 0;
+    info.data = &block;
+    info.chain_time_max = std::numeric_limits<unsigned int>::max();
+    vault.blockConnected(info);
+}
+
 void DisconnectRevivalTestBlock(CVault& vault, const CBlock& block, int height)
 {
     const uint256 hash{block.GetHash()};
@@ -4364,15 +4381,18 @@ BOOST_AUTO_TEST_CASE(revived_conflicting_transactions_count_only_the_latest_set)
     spend_second.vout.emplace_back(5 * COIN, mine);
     const CTransactionRef t3{MakeTransactionRef(spend_second)};
 
+    // F is confirmed in the node's genesis block, so it stays confirmed when the vault is
+    // reopened over the node below: T1, T2 and T3 spend coins the vault has counted (F-712).
+    const uint256 genesis{WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain().Genesis()->GetBlockHash())};
     const CBlock b0{RevivalTestBlock(uint256::ONE, {f}, 0)};
-    const CBlock b1{RevivalTestBlock(b0.GetHash(), {t1}, 1)};
-    const CBlock b1_prime{RevivalTestBlock(b0.GetHash(), {t2, t3}, 2)};
+    const CBlock b1{RevivalTestBlock(genesis, {t1}, 1)};
+    const CBlock b1_prime{RevivalTestBlock(genesis, {t2, t3}, 2)};
 
-    ConnectRevivalTestBlock(*vault, b0, 1);
-    ConnectRevivalTestBlock(*vault, b1, 2);
-    DisconnectRevivalTestBlock(*vault, b1, 2);
-    ConnectRevivalTestBlock(*vault, b1_prime, 2);
-    DisconnectRevivalTestBlock(*vault, b1_prime, 2);
+    ConnectAtGenesisRevivalTestBlock(*vault, b0, genesis);
+    ConnectRevivalTestBlock(*vault, b1, 1);
+    DisconnectRevivalTestBlock(*vault, b1, 1);
+    ConnectRevivalTestBlock(*vault, b1_prime, 1);
+    DisconnectRevivalTestBlock(*vault, b1_prime, 1);
 
     const auto revived{[](CVault& w, const CTransactionRef& tx) {
         LOCK(w.cs_vault);
@@ -4386,6 +4406,8 @@ BOOST_AUTO_TEST_CASE(revived_conflicting_transactions_count_only_the_latest_set)
     auto reopened{std::make_unique<CVault>(m_node.chain.get(), "", DuplicateMockDatabase(vault->GetDatabase()))};
     vault.reset();
     BOOST_REQUIRE_EQUAL(reopened->LoadVault(), DBErrors::LOAD_OK);
+    // As attaching to the node would: the last block processed is the tip the vault left, genesis.
+    WITH_LOCK(reopened->cs_vault, reopened->SetLastBlockProcessed(0, genesis));
     for (const auto& tx : {t1, t2, t3}) BOOST_REQUIRE(revived(*reopened, tx));
     BOOST_CHECK_EQUAL(GetBalance(*reopened).m_mine_untrusted_pending, 8 * COIN);
     // No counter record: the next order continues from the highest stored one.
@@ -4398,11 +4420,7 @@ BOOST_AUTO_TEST_CASE(revived_conflicting_transactions_count_only_the_latest_set)
 
     // When B1' is mined again, T2 and T3 count as confirmed coins, as before, and their
     // order is erased.
-    {
-        LOCK(reopened->cs_vault);
-        reopened->SetLastBlockProcessed(1, b0.GetHash());
-    }
-    ConnectRevivalTestBlock(*reopened, b1_prime, 2);
+    ConnectRevivalTestBlock(*reopened, b1_prime, 1);
     const Balance mined{GetBalance(*reopened)};
     BOOST_CHECK_EQUAL(mined.m_mine_untrusted_pending, 0);
     BOOST_CHECK_EQUAL(mined.m_mine_trusted, 8 * COIN);
@@ -4412,6 +4430,188 @@ BOOST_AUTO_TEST_CASE(revived_conflicting_transactions_count_only_the_latest_set)
         BOOST_CHECK(wtx.isConfirmed());
         BOOST_CHECK(!wtx.GetRevivalSequence());
     }
+}
+
+BOOST_AUTO_TEST_CASE(kept_spend_of_an_unbacked_parent_is_not_pending)
+{
+    // F-712, the notification sequence of vault_notifications input in193 reduced to its shape.
+    // Block 1 (T1) pays vault A from a coin neither vault holds; block 2 (T2) spends A's coin
+    // and pays both vaults; block 3 (T3) spends B's coin. All three blocks are disconnected,
+    // then a competing block 1' (T1') spends the same outside coin. A holds T1, so it marks
+    // T1 and its descendants conflicted. B never held T1, so its copies of T2 and T3 stay
+    // revived. T3 is B's own spend, but its input comes from T2, which B never counted: T2 is
+    // not B's spend, not confirmed and not in the relay pool. Counting T3's change as pending
+    // showed coins that do not exist.
+    const auto make_vault{[&](const CKey& key) {
+        auto vault{std::make_unique<CVault>(m_node.chain.get(), "", CreateMockableVaultDatabase())};
+        LOCK(vault->cs_vault);
+        vault->SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
+        vault->SetupDescriptorScriptPubKeyMans();
+        FlatSigningProvider provider;
+        std::string error;
+        auto descs{Parse("combo(" + EncodeSecret(key) + ")", provider, error, /*require_checksum=*/false)};
+        BOOST_REQUIRE_EQUAL(descs.size(), 1U);
+        VaultDescriptor w_desc(std::move(descs.at(0)), 0, 0, 1, 1);
+        BOOST_REQUIRE(vault->AddVaultDescriptor(w_desc, provider, "", false));
+        return vault;
+    }};
+    const CKey key_a{GenerateRandomKey()};
+    const CKey key_b{GenerateRandomKey()};
+    const CScript script_a{GetScriptForDestination(PKHash(key_a.GetPubKey()))};
+    const CScript script_b{GetScriptForDestination(PKHash(key_b.GetPubKey()))};
+    auto a{make_vault(key_a)};
+    auto b{make_vault(key_b)};
+    const COutPoint outside{Txid::FromUint256(uint256::ONE), 1};
+    constexpr CAmount total{10 * COIN};
+
+    CMutableTransaction pay_a;
+    pay_a.vin.emplace_back(outside);
+    pay_a.vout.emplace_back(total, script_a);
+    const CTransactionRef t1{MakeTransactionRef(pay_a)};
+    CMutableTransaction split;
+    split.vin.emplace_back(COutPoint{t1->GetHash(), 0});
+    split.vout.emplace_back(4 * COIN, script_a);
+    split.vout.emplace_back(6 * COIN, script_b);
+    const CTransactionRef t2{MakeTransactionRef(split)};
+    CMutableTransaction b_spends;
+    b_spends.vin.emplace_back(COutPoint{t2->GetHash(), 1});
+    b_spends.vout.emplace_back(6 * COIN, script_b);
+    const CTransactionRef t3{MakeTransactionRef(b_spends)};
+    CMutableTransaction respend;
+    respend.vin.emplace_back(outside);
+    respend.vout.emplace_back(5 * COIN, script_a);
+    respend.vout.emplace_back(5 * COIN, script_b);
+    const CTransactionRef t1_prime{MakeTransactionRef(respend)};
+
+    const CBlock b1{RevivalTestBlock(uint256::ONE, {t1}, 1)};
+    const CBlock b2{RevivalTestBlock(b1.GetHash(), {t2}, 2)};
+    const CBlock b3{RevivalTestBlock(b2.GetHash(), {t3}, 3)};
+    const CBlock b1_prime{RevivalTestBlock(uint256::ONE, {t1_prime}, 4)};
+
+    const auto shown{[&] {
+        const Balance ba{GetBalance(*a)};
+        const Balance bb{GetBalance(*b)};
+        return ba.m_mine_trusted + bb.m_mine_trusted + ba.m_mine_untrusted_pending + bb.m_mine_untrusted_pending;
+    }};
+    for (auto* vault : {a.get(), b.get()}) {
+        ConnectRevivalTestBlock(*vault, b1, 1);
+        ConnectRevivalTestBlock(*vault, b2, 2);
+        ConnectRevivalTestBlock(*vault, b3, 3);
+    }
+    BOOST_CHECK_EQUAL(shown(), total);
+    BOOST_REQUIRE(WITH_LOCK(b->cs_vault, return !b->GetVaultTx(t1->GetHash())));
+
+    for (auto* vault : {a.get(), b.get()}) {
+        DisconnectRevivalTestBlock(*vault, b3, 3);
+        DisconnectRevivalTestBlock(*vault, b2, 2);
+        DisconnectRevivalTestBlock(*vault, b1, 1);
+    }
+    // No relay pool here: nothing the vaults hold is backed by a confirmed or pooled parent.
+    BOOST_CHECK_LE(shown(), total);
+    BOOST_CHECK_EQUAL(GetBalance(*b).m_mine_untrusted_pending, 0);
+
+    for (auto* vault : {a.get(), b.get()}) ConnectRevivalTestBlock(*vault, b1_prime, 1);
+    {
+        LOCK(b->cs_vault);
+        BOOST_CHECK(b->mapVault.at(t3->GetHash()).isInactive());
+    }
+    const Balance ba{GetBalance(*a)};
+    const Balance bb{GetBalance(*b)};
+    BOOST_CHECK_EQUAL(ba.m_mine_trusted, 5 * COIN);
+    BOOST_CHECK_EQUAL(bb.m_mine_trusted, 5 * COIN);
+    BOOST_CHECK_EQUAL(ba.m_mine_untrusted_pending, 0);
+    BOOST_CHECK_EQUAL(bb.m_mine_untrusted_pending, 0);
+    BOOST_CHECK_LE(shown(), total);
+}
+
+BOOST_AUTO_TEST_CASE(kept_spend_of_a_kept_parent_stays_pending)
+{
+    // F-712 keeps F-579: a kept spend of this vault's own kept change, the change of a
+    // transaction whose input is confirmed, still counts its change as pending.
+    const CKey key{GenerateRandomKey()};
+    const CScript mine{GetScriptForDestination(PKHash(key.GetPubKey()))};
+    auto vault{std::make_unique<CVault>(m_node.chain.get(), "", CreateMockableVaultDatabase())};
+    {
+        LOCK(vault->cs_vault);
+        vault->SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
+        vault->SetupDescriptorScriptPubKeyMans();
+        FlatSigningProvider provider;
+        std::string error;
+        auto descs{Parse("combo(" + EncodeSecret(key) + ")", provider, error, /*require_checksum=*/false)};
+        BOOST_REQUIRE_EQUAL(descs.size(), 1U);
+        VaultDescriptor w_desc(std::move(descs.at(0)), 0, 0, 1, 1);
+        BOOST_REQUIRE(vault->AddVaultDescriptor(w_desc, provider, "", false));
+    }
+    CMutableTransaction funding;
+    funding.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+    funding.vout.emplace_back(8 * COIN, mine);
+    const CTransactionRef f{MakeTransactionRef(funding)};
+    const CScript other{GetScriptForDestination(PKHash(GenerateRandomKey().GetPubKey()))};
+    CMutableTransaction first;
+    first.vin.emplace_back(COutPoint{f->GetHash(), 0});
+    first.vout.emplace_back(1 * COIN, other);
+    first.vout.emplace_back(7 * COIN, mine);
+    const CTransactionRef s1{MakeTransactionRef(first)};
+    CMutableTransaction second;
+    second.vin.emplace_back(COutPoint{s1->GetHash(), 1});
+    second.vout.emplace_back(2 * COIN, other);
+    second.vout.emplace_back(5 * COIN, mine);
+    const CTransactionRef s2{MakeTransactionRef(second)};
+
+    const CBlock b0{RevivalTestBlock(uint256::ONE, {f}, 0)};
+    const CBlock b1{RevivalTestBlock(b0.GetHash(), {s1, s2}, 1)};
+    ConnectRevivalTestBlock(*vault, b0, 1);
+    ConnectRevivalTestBlock(*vault, b1, 2);
+    DisconnectRevivalTestBlock(*vault, b1, 2);
+    const Balance balance{GetBalance(*vault)};
+    BOOST_CHECK_EQUAL(balance.m_mine_trusted, 0);
+    BOOST_CHECK_EQUAL(balance.m_mine_untrusted_pending, 5 * COIN);
+}
+
+BOOST_AUTO_TEST_CASE(kept_spend_of_a_long_kept_chain_stays_pending)
+{
+    // F-712: whether a kept spend counts walks back through its kept parents, and F-698's
+    // check walks back through its revived parents. A chain of 50,000 kept spends, each of
+    // the previous one's change, must be walked without overflowing the stack (a recursive
+    // walk overflowed an 8 MiB stack here), and its last change still counts as pending (F-579).
+    constexpr int links{50'000};
+    const CKey key{GenerateRandomKey()};
+    const CScript mine{GetScriptForDestination(PKHash(key.GetPubKey()))};
+    auto vault{std::make_unique<CVault>(m_node.chain.get(), "", CreateMockableVaultDatabase())};
+    {
+        LOCK(vault->cs_vault);
+        vault->SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
+        vault->SetupDescriptorScriptPubKeyMans();
+        FlatSigningProvider provider;
+        std::string error;
+        auto descs{Parse("combo(" + EncodeSecret(key) + ")", provider, error, /*require_checksum=*/false)};
+        BOOST_REQUIRE_EQUAL(descs.size(), 1U);
+        VaultDescriptor w_desc(std::move(descs.at(0)), 0, 0, 1, 1);
+        BOOST_REQUIRE(vault->AddVaultDescriptor(w_desc, provider, "", false));
+    }
+    CMutableTransaction funding;
+    funding.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+    funding.vout.emplace_back(8 * COIN, mine);
+    const CTransactionRef f{MakeTransactionRef(funding)};
+    std::vector<CTransactionRef> chain;
+    chain.reserve(links);
+    Txid prev{f->GetHash()};
+    for (int i{0}; i < links; ++i) {
+        CMutableTransaction link;
+        link.vin.emplace_back(COutPoint{prev, 0});
+        link.vout.emplace_back(8 * COIN, mine);
+        chain.push_back(MakeTransactionRef(link));
+        prev = chain.back()->GetHash();
+    }
+
+    const CBlock b0{RevivalTestBlock(uint256::ONE, {f}, 0)};
+    const CBlock b1{RevivalTestBlock(b0.GetHash(), chain, 1)};
+    ConnectRevivalTestBlock(*vault, b0, 1);
+    ConnectRevivalTestBlock(*vault, b1, 2);
+    DisconnectRevivalTestBlock(*vault, b1, 2);
+    const Balance balance{GetBalance(*vault)};
+    BOOST_CHECK_EQUAL(balance.m_mine_trusted, 0);
+    BOOST_CHECK_EQUAL(balance.m_mine_untrusted_pending, 8 * COIN);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -114,6 +114,10 @@ namespace {
 //! Generous because a cold first run on a slow disk has to build its own data
 //! directory first.
 constexpr auto kControlPortTimeout{std::chrono::seconds{60}};
+//! The timeout message in StartBundledTor() spells this value out ("within 60
+//! seconds") in its translated text. A change to the constant must change that
+//! message too, so the value is pinned here (S0177-A-04).
+static_assert(kControlPortTimeout == std::chrono::seconds{60});
 constexpr auto kControlPortPollInterval{std::chrono::milliseconds{100}};
 
 Mutex g_bundled_tor_start_mutex;

@@ -14,6 +14,7 @@
 #include <core_io.h>
 #include <interfaces/chain.h>
 #include <interfaces/handler.h>
+#include <init/common.h>
 #include <interfaces/node.h>
 #include <key.h>
 #include <logging.h>
@@ -46,6 +47,7 @@
 #include <qt/networkpage.h>
 #include <qt/networkstyle.h>
 #include <qt/notificator.h>
+#include <qt/quicksilver.h>
 #include <qt/quicksilvergui.h>
 #include <qt/optionsdialog.h>
 #include <qt/optionsmodel.h>
@@ -57,6 +59,7 @@
 #include <qt/quicksilverstyle.h>
 #include <qt/quicksilverunits.h>
 #include <qt/qvalidatedlineedit.h>
+#include <qt/qrimagewidget.h>
 #include <qt/receivecoinsdialog.h>
 #include <qt/peertablemodel.h>
 #include <qt/paymentserver.h>
@@ -68,6 +71,7 @@
 #include <qt/sendcoinsdialog.h>
 #include <qt/sendcoinsentry.h>
 #include <qt/transactionrecord.h>
+#include <qt/transactionfilterproxy.h>
 #include <qt/transactiondesc.h>
 #include <qt/transactiondescdialog.h>
 #include <qt/ledgerrows.h>
@@ -91,6 +95,7 @@
 #include <util/fs.h>
 #include <util/readwritefile.h>
 #include <univalue.h>
+#include /* This is a source header, so hide it from AUTOUIC. */ <util/ui_change_type.h>
 #include <validation.h>
 #include <vault/coincontrol.h>
 #include <vault/context.h>
@@ -151,6 +156,7 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSettings>
+#include <QShortcut>
 #include <QFontInfo>
 #include <QStyleOption>
 #include <QStyleOptionViewItem>
@@ -158,14 +164,21 @@
 #include <QSpinBox>
 #include <QSet>
 #include <QSignalSpy>
+#include <QStandardItemModel>
 #include <QStackedWidget>
 #include <QTabWidget>
 #include <QTableView>
 #include <QTemporaryDir>
+
+#ifndef Q_OS_WIN
+#include <csignal>
+#include <sys/resource.h>
+#endif
 #include <QTextEdit>
 #include <QThread>
 #include <QTimer>
 #include <QDir>
+#include <QMainWindow>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -363,12 +376,17 @@ public:
     int try_get_coin_calls{0};
     int create_calls{0};
     int commit_calls{0};
+    std::vector<TransactionChangedFn> transaction_changed_handlers;
+    std::vector<ShowProgressFn> progress_handlers;
+    std::map<uint256, interfaces::VaultTx> ledger_transactions;
     std::vector<interfaces::VaultValueMap> committed_value_maps;
     std::vector<interfaces::VaultOrderForm> committed_order_forms;
     std::optional<interfaces::VaultTx> details_tx;
     int set_address_calls{0};
     int new_mining_destination_calls{0};
     std::optional<bilingual_str> commit_error;
+    //! When set, fillPSQT fails with this error.
+    std::optional<common::PSQTError> fill_psqt_error;
     //! When set, createTransaction succeeds with this transaction.
     CTransactionRef create_result;
     //! When set, the commit keeps the transaction but the node refused it for this reason.
@@ -475,7 +493,11 @@ public:
         return interfaces::CommitOutcome{commit_not_accepted_reason};
     }
     CTransactionRef getTx(const uint256&) override { return {}; }
-    interfaces::VaultTx getVaultTx(const uint256&) override { return {}; }
+    interfaces::VaultTx getVaultTx(const uint256& hash) override
+    {
+        const auto it = ledger_transactions.find(hash);
+        return it == ledger_transactions.end() ? interfaces::VaultTx{} : it->second;
+    }
     std::set<interfaces::VaultTx> getVaultTxs() override { return {}; }
     bool tryGetTxStatus(const uint256&, interfaces::VaultTxStatus&, int&, int64_t&) override { return false; }
     bool spendsUnconfirmedChange(const CTransaction&) override { return false; }
@@ -492,7 +514,7 @@ public:
     std::optional<common::PSQTError> fillPSQT(int, bool, bool, size_t* could_sign, PartiallySignedQuicksilverTransaction&, bool&) override
     {
         if (could_sign) *could_sign = 0;
-        return {};
+        return fill_psqt_error;
     }
     interfaces::VaultBalances getBalances() override
     {
@@ -551,7 +573,7 @@ public:
     bool canGetAddresses() override { return true; }
     bool privateKeysDisabled() override { return false; }
     bool avoidAddressReuse() override { return avoid_reuse; }
-    bool taprootEnabled() override { return true; }
+    bool hasActiveReceiveDescriptor(OutputType) override { return true; }
     OutputType getDefaultAddressType() override { return OutputType::BECH32M; }
     bool remove(std::optional<bool> load_on_start = false) override { remove_load_on_start = load_on_start; return remove_result; }
 
@@ -559,8 +581,9 @@ public:
     {
         return interfaces::MakeCleanupHandler([] {});
     }
-    std::unique_ptr<interfaces::Handler> handleShowProgress(ShowProgressFn) override
+    std::unique_ptr<interfaces::Handler> handleShowProgress(ShowProgressFn fn) override
     {
+        progress_handlers.push_back(std::move(fn));
         return interfaces::MakeCleanupHandler([] {});
     }
     std::unique_ptr<interfaces::Handler> handleStatusChanged(StatusChangedFn) override
@@ -571,8 +594,9 @@ public:
     {
         return interfaces::MakeCleanupHandler([] {});
     }
-    std::unique_ptr<interfaces::Handler> handleTransactionChanged(TransactionChangedFn) override
+    std::unique_ptr<interfaces::Handler> handleTransactionChanged(TransactionChangedFn fn) override
     {
+        transaction_changed_handlers.push_back(std::move(fn));
         return interfaces::MakeCleanupHandler([] {});
     }
     std::unique_ptr<interfaces::Handler> handleCanGetAddressesChanged(CanGetAddressesChangedFn) override
@@ -825,7 +849,7 @@ public:
     std::unique_ptr<ClientModel> clientModel;
     std::unique_ptr<VaultModel> vaultModel;
 
-    MiniGUI(interfaces::Node& node, const PlatformStyle* platformStyle) : sendCoinsDialog(platformStyle), transactionView(platformStyle), optionsModel(node)
+    MiniGUI(interfaces::Node& node, const PlatformStyle* platformStyle) : sendCoinsDialog(platformStyle), optionsModel(node)
     {
         bilingual_str error;
         QVERIFY(optionsModel.Init(error));
@@ -1585,7 +1609,7 @@ void TestGUI(interfaces::Node& node, const std::shared_ptr<CVault>& vault)
     QCOMPARE(requests.size(), size_t{1});
     RecentRequestEntry entry;
     DataStream{MakeUCharSpan(requests[0])} >> entry;
-    QCOMPARE(entry.nVersion, int{1});
+    QCOMPARE(entry.nVersion, int{2}); // F-709: new requests are written as version 2.
     QCOMPARE(entry.id, int64_t{1});
     QVERIFY(entry.date.isValid());
     QCOMPARE(entry.recipient.address, address);
@@ -2124,6 +2148,152 @@ void VaultTests::receivePageSaysTheLedgerIsPublic()
     QCOMPARE(ledger->text(), QStringLiteral("Transfers are recorded on a public ledger. Anyone who knows an address can read what it sent and received."));
     // Long enough to widen the page if it is ever left unwrapped.
     QVERIFY(ledger->wordWrap());
+}
+
+namespace {
+//! The address types the receive page offers for this vault, in combo order.
+QList<int> OfferedReceiveTypes(interfaces::Node& node, OptionsModel& options_model, const PlatformStyle* platform_style, const std::shared_ptr<CVault>& vault)
+{
+    VaultContext& vault_context = *node.vaultLoader().context();
+    AddVault(vault_context, vault);
+    VaultModel model(interfaces::MakeVault(vault_context, vault), node, &options_model, platform_style);
+    RemoveVault(vault_context, vault, /*load_on_start=*/std::nullopt);
+    ReceiveCoinsDialog page(platform_style);
+    page.setModel(&model);
+    QList<int> types;
+    auto* combo = page.findChild<QComboBox*>(QStringLiteral("addressType"));
+    if (!combo) return {-1};
+    for (int i = 0; i < combo->count(); ++i) types.append(combo->itemData(i).toInt());
+    return types;
+}
+} // namespace
+
+void VaultTests::receiveOffersOnlyTypesWithAnActiveDescriptor()
+{
+    // F-708 (S0240-A-03): the receive page offered Bech32 and Base58 to every
+    // vault, and gated only Bech32m. A blank vault holding one imported Bech32
+    // descriptor would then offer Base58, which it cannot hand out. Each type is
+    // offered only when the vault has an active receiving descriptor for it;
+    // Base58 stays offered wherever that descriptor exists (owner 2026-11-26).
+    QSettings().setValue(QStringLiteral("Desktop/ConsensusEnabled"), false);
+    TestChain100Setup test;
+    auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
+    test.m_node.vault_loader = vault_loader.get();
+    ScopedNodeContext context(m_node, test.m_node);
+    std::unique_ptr<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
+    OptionsModel options_model(m_node);
+    bilingual_str error;
+    QVERIFY(options_model.Init(error));
+
+    // A vault set up with every receiving type offers each of them.
+    auto normal = std::make_shared<CVault>(m_node.context()->chain.get(), "", CreateMockableVaultDatabase());
+    QVERIFY(normal->LoadVault() == vault::DBErrors::LOAD_OK);
+    {
+        LOCK(normal->cs_vault);
+        normal->SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
+        normal->SetupDescriptorScriptPubKeyMans();
+    }
+    const QList<int> all{OfferedReceiveTypes(m_node, options_model, platform_style.get(), normal)};
+    QVERIFY(all.contains(int(OutputType::BECH32)));
+    QVERIFY(all.contains(int(OutputType::BECH32M)));
+    QVERIFY(all.contains(int(OutputType::BASE58)));
+    QCOMPARE(all.size(), 3);
+
+    // A blank vault with only a Bech32 receiving descriptor imported offers only Bech32.
+    auto blank = std::make_shared<CVault>(m_node.context()->chain.get(), "", CreateMockableVaultDatabase());
+    QVERIFY(blank->LoadVault() == vault::DBErrors::LOAD_OK);
+    {
+        LOCK(blank->cs_vault);
+        blank->SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
+        blank->SetVaultFlag(vault::VAULT_FLAG_BLANK_VAULT);
+        CExtKey master;
+        const std::vector<unsigned char> seed(32, 0x42);
+        master.SetSeed(MakeByteSpan(seed));
+        FlatSigningProvider provider;
+        std::string parse_error;
+        auto descs = Parse("wpkh(" + EncodeExtKey(master) + "/0/*)", provider, parse_error, /*require_checksum=*/false);
+        QCOMPARE(descs.size(), size_t{1});
+        VaultDescriptor w_desc(std::move(descs.at(0)), /*creation_time=*/1, /*range_start=*/0, /*range_end=*/1, /*next_index=*/0);
+        vault::ScriptPubKeyMan* spk_man = blank->AddVaultDescriptor(w_desc, provider, "", /*internal=*/false);
+        QVERIFY(spk_man);
+        blank->AddActiveScriptPubKeyMan(spk_man->GetID(), OutputType::BECH32, /*internal=*/false);
+    }
+    QCOMPARE(OfferedReceiveTypes(m_node, options_model, platform_style.get(), blank), QList<int>{int(OutputType::BECH32)});
+}
+
+void VaultTests::receiveRebuildsTypesWhenDescriptorsChange()
+{
+    // F-708 review: the combo was built once in setModel, and only the button
+    // followed canGetAddressesChanged. A page opened on a blank vault kept an
+    // empty combo after a descriptor was activated, and an empty combo read as
+    // OutputType 0 (Base58). The combo and the button now follow the signal.
+    QSettings().setValue(QStringLiteral("Desktop/ConsensusEnabled"), false);
+    TestChain100Setup test;
+    auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
+    test.m_node.vault_loader = vault_loader.get();
+    ScopedNodeContext context(m_node, test.m_node);
+    std::unique_ptr<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
+    OptionsModel options_model(m_node);
+    bilingual_str error;
+    QVERIFY(options_model.Init(error));
+
+    // A blank vault holding a Bech32 receiving descriptor that is not yet active.
+    auto blank = std::make_shared<CVault>(m_node.context()->chain.get(), "", CreateMockableVaultDatabase());
+    QVERIFY(blank->LoadVault() == vault::DBErrors::LOAD_OK);
+    uint256 spk_id;
+    {
+        LOCK(blank->cs_vault);
+        blank->SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
+        blank->SetVaultFlag(vault::VAULT_FLAG_BLANK_VAULT);
+        CExtKey master;
+        const std::vector<unsigned char> seed(32, 0x43);
+        master.SetSeed(MakeByteSpan(seed));
+        FlatSigningProvider provider;
+        std::string parse_error;
+        auto descs = Parse("wpkh(" + EncodeExtKey(master) + "/0/*)", provider, parse_error, /*require_checksum=*/false);
+        QCOMPARE(descs.size(), size_t{1});
+        VaultDescriptor w_desc(std::move(descs.at(0)), /*creation_time=*/1, /*range_start=*/0, /*range_end=*/1, /*next_index=*/0);
+        vault::ScriptPubKeyMan* spk_man = blank->AddVaultDescriptor(w_desc, provider, "", /*internal=*/false);
+        QVERIFY(spk_man);
+        spk_id = spk_man->GetID();
+    }
+
+    VaultContext& vault_context = *m_node.vaultLoader().context();
+    AddVault(vault_context, blank);
+    VaultModel model(interfaces::MakeVault(vault_context, blank), m_node, &options_model, platform_style.get());
+    RemoveVault(vault_context, blank, /*load_on_start=*/std::nullopt);
+    ReceiveCoinsDialog page(platform_style.get());
+    page.setModel(&model);
+    auto* combo = page.findChild<QComboBox*>(QStringLiteral("addressType"));
+    auto* button = page.findChild<QPushButton*>(QStringLiteral("receiveButton"));
+    QVERIFY(combo);
+    QVERIFY(button);
+    auto offered = [&] {
+        QList<int> types;
+        for (int i = 0; i < combo->count(); ++i) types.append(combo->itemData(i).toInt());
+        return types;
+    };
+
+    // Nothing is active: no type is offered and no request can be made.
+    QCOMPARE(offered(), QList<int>{});
+    QVERIFY(!button->isEnabled());
+
+    // Activating the descriptor fires canGetAddressesChanged; the combo now offers it.
+    {
+        LOCK(blank->cs_vault);
+        blank->AddActiveScriptPubKeyMan(spk_id, OutputType::BECH32, /*internal=*/false);
+    }
+    QCOMPARE(offered(), QList<int>{int(OutputType::BECH32)});
+    QCOMPARE(combo->currentData().toInt(), int(OutputType::BECH32));
+    QVERIFY(button->isEnabled());
+
+    // Deactivating it fires the signal again; the type disappears and the button follows.
+    {
+        LOCK(blank->cs_vault);
+        blank->DeactivateScriptPubKeyMan(spk_id, OutputType::BECH32, /*internal=*/false);
+    }
+    QCOMPARE(offered(), QList<int>{});
+    QVERIFY(!button->isEnabled());
 }
 
 void VaultTests::vaultTests()
@@ -2861,7 +3031,7 @@ void VaultTests::homeAndMineLinksFollowRail()
 void VaultTests::homeLedgerListsVaultTransactions()
 {
     std::unique_ptr<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
-    DesktopLaunchPage bare(platform_style.get(), /*blockchain_size_gb=*/128, /*chain_state_size_gb=*/26, nullptr);
+    DesktopLaunchPage bare(/*blockchain_size_gb=*/128, /*chain_state_size_gb=*/26, nullptr);
     QVERIFY(bare.findChild<QWidget*>(QStringLiteral("homeLedger")));
     QVERIFY(bare.findChild<QLabel*>(QStringLiteral("homeLedgerEmpty")));
     QVERIFY(bare.findChild<QLabel*>(QStringLiteral("homeNodeHeight")));
@@ -3073,7 +3243,7 @@ void VaultTests::homeLedgerListsVaultTransactions()
         history_header = history_table->horizontalHeader()->saveState();
     }
 
-    TransactionView restored(platform_style.get());
+    TransactionView restored;
     QTableView* restored_table = restored.findChild<QTableView*>(QStringLiteral("transactionView"));
     QVERIFY(restored_table);
     QCOMPARE(restored_table->horizontalHeader()->saveState(), history_header);
@@ -4782,7 +4952,7 @@ void VaultTests::devBuildBannerUsesTheWarningTone()
     const QString warnings = QStringLiteral("This build is not a released version. It contains changes made since the last release.");
     QScopedPointer<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
 
-    DesktopLaunchPage home(platform_style.data(), 0, 0, nullptr);
+    DesktopLaunchPage home(0, 0, nullptr);
     home.setAlerts(warnings);
     QLabel* home_alerts = home.findChild<QLabel*>(QStringLiteral("homeNodeAlerts"));
     QVERIFY(home_alerts);
@@ -4804,8 +4974,7 @@ void VaultTests::devBuildBannerUsesTheWarningTone()
 
 void VaultTests::genesisTipHasNoLastBlockAge()
 {
-    std::unique_ptr<const PlatformStyle> style(PlatformStyle::instantiate("other"));
-    DesktopLaunchPage page(style.get(), 0, 0, nullptr);
+    DesktopLaunchPage page(0, 0, nullptr);
     auto* height = page.findChild<QLabel*>(QStringLiteral("homeNodeHeight"));
     auto* last_block = page.findChild<QLabel*>(QStringLiteral("homeNodeLastBlock"));
     QVERIFY(height && last_block);
@@ -4825,8 +4994,7 @@ void VaultTests::genesisTipHasNoLastBlockAge()
 //! block time the tip brought: the tick reads only the clock.
 void VaultTests::homeLastBlockAgesBetweenTips()
 {
-    std::unique_ptr<const PlatformStyle> style(PlatformStyle::instantiate("other"));
-    DesktopLaunchPage page(style.get(), 0, 0, nullptr);
+    DesktopLaunchPage page(0, 0, nullptr);
     const QDateTime start{QDateTime::fromSecsSinceEpoch(1750000000)};
     QDateTime clock{start};
     page.setClockForTesting([&clock] { return clock; });
@@ -5129,8 +5297,7 @@ void VaultTests::nodeWindowSaysWhyEveryFieldReadsNotApplicable()
 //! "Enabled" over a node that had never reached a peer.
 void VaultTests::launchPageSaysWhenConsensusHasNoPeers()
 {
-    std::unique_ptr<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
-    DesktopLaunchPage page(platform_style.get(), /*blockchain_size_gb=*/128, /*chain_state_size_gb=*/26, nullptr);
+    DesktopLaunchPage page(/*blockchain_size_gb=*/128, /*chain_state_size_gb=*/26, nullptr);
 
     QLabel* state = page.findChild<QLabel*>(QStringLiteral("launchConsensusCardState"));
     QLabel* consensus_body = page.findChild<QLabel*>(QStringLiteral("launchConsensusCardBody"));
@@ -5172,8 +5339,7 @@ void VaultTests::launchPageSaysWhenConsensusHasNoPeers()
 //! F-610: the launch page's isolated-mining line, on a node that never mines alone.
 void VaultTests::launchPageOnMainSaysMiningWaitsForPeers()
 {
-    std::unique_ptr<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
-    DesktopLaunchPage page(platform_style.get(), /*blockchain_size_gb=*/128, /*chain_state_size_gb=*/26, nullptr);
+    DesktopLaunchPage page(/*blockchain_size_gb=*/128, /*chain_state_size_gb=*/26, nullptr);
     QLabel* mining_body = page.findChild<QLabel*>(QStringLiteral("launchMiningCardBody"));
     QVERIFY(mining_body);
 
@@ -5951,6 +6117,11 @@ void VaultTests::vaultModelReturnsCommitFailureWithoutEmittingSendSuccess()
     QCOMPARE(broadcast_bytes.size(), size_t{2});
     QVERIFY2(broadcast_bytes.at(0) == broadcast_bytes.at(1), "serialized transaction bytes changed when only the local transfer note changed");
 
+    const int commit_calls = vault_ptr->commit_calls;
+    with_note.setTransferNote(QString(2049, QChar(0x00e9)));
+    QCOMPARE(vault_model.sendCoins(with_note).status, VaultModel::TransactionCommitFailed);
+    QCOMPARE(vault_ptr->commit_calls, commit_calls);
+
     interfaces::VaultTx details{};
     details.tx = transaction.getWtx();
     details.credit = COIN;
@@ -6080,6 +6251,9 @@ void VaultTests::vaultModelPollsBalanceFromVaultTipWithoutClientModel()
     bilingual_str error;
     QVERIFY(options_model.Init(error));
     VaultModel vault_model(std::move(vault), m_node, &options_model, platformStyle.get());
+    QVERIFY(!vault_model.tryGetAvailableBalance(nullptr).has_value());
+    vault_ptr->transaction_creation_available = true;
+    QCOMPARE(vault_model.tryGetAvailableBalance(nullptr), std::optional<CAmount>{0});
     int balance_signals{0};
     QObject::connect(&vault_model, &VaultModel::balanceChanged, [&](const interfaces::VaultBalances&) {
         ++balance_signals;
@@ -6091,6 +6265,7 @@ void VaultTests::vaultModelPollsBalanceFromVaultTipWithoutClientModel()
     QCOMPARE(vault_ptr->marker_calls, 1);
     QCOMPARE(vault_ptr->balance_calls, 1);
     QCOMPARE(vault_model.getCachedBalance().balance, COIN);
+    QCOMPARE(vault_model.tryGetAvailableBalance(nullptr), std::optional<CAmount>{COIN});
     QCOMPARE(balance_signals, 1);
 
     vault_model.pollBalanceChanged();
@@ -6424,12 +6599,10 @@ void VaultTests::captureBenchPageScreenshots()
     if (dir.isEmpty()) return;
     QVERIFY(QDir().mkpath(dir));
 
-    // Render as the application does: its style, palette and sheet, and its
-    // bundled monospace face. A capture without them shows a different program.
+    // Render as the application does: its style, palette and sheet. A capture
+    // without them shows a different program.
     const RestoreApplicationStyle restore;
     QuicksilverStyle::Apply(*qApp);
-    QVERIFY2(QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/monospace")) != -1,
-             "the capture needs a platform that loads application fonts: QT_QPA_PLATFORM=offscreen");
 
     std::unique_ptr<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
     QScopedPointer<const NetworkStyle> network_style(NetworkStyle::instantiate(Params().GetChainType()));
@@ -6992,6 +7165,109 @@ void VaultTests::copyAmountActionsCopyTheBareNumber()
 //! Send-back 1 made each recipient one line, as in the concept; send-back 2
 //! (owner ruling, 2026-10-09) gives the address its own line, because a whole
 //! Bech32 address and the amount and label do not fit one line at 1200 px.
+void VaultTests::transferNoteBoxHoldsAtMost4096Utf8Bytes()
+{
+    // Ruling 4 A (2026-11-27): the Transfer note box holds at most 4096 UTF-8
+    // bytes. QLineEdit::maxLength counts UTF-16 units, so multibyte text needs
+    // its own cut, made only on a code point boundary.
+    CoinControlFormSetup setup(m_node);
+    if (!setup.ok) return;
+    setup.model = std::make_unique<VaultModel>(std::make_unique<PollMarkerVault>(), m_node, &setup.options, setup.style.get());
+    SendCoinsDialog dialog(setup.style.get());
+    dialog.setModel(setup.model.get());
+    auto* note = dialog.findChild<QLineEdit*>(QStringLiteral("transferNote"));
+    QVERIFY(note);
+
+    // Exactly 4096 bytes is kept whole: 1024 four-byte characters (U+1F600).
+    const QString grin = QString::fromUtf8("\xF0\x9F\x98\x80");
+    QCOMPARE(grin.toUtf8().size(), 4);
+    note->setText(grin.repeated(1024));
+    QCOMPARE(note->text().toUtf8().size(), 4096);
+    QCOMPARE(note->text(), grin.repeated(1024));
+    // One more character, as if typed at the end, does not fit.
+    note->setCursorPosition(note->text().size());
+    note->insert(QStringLiteral("a"));
+    QCOMPARE(note->text(), grin.repeated(1024));
+
+    // A paste of three-byte characters (U+20AC) is cut at 1365 of them,
+    // 4095 bytes; a 1366th would make 4098.
+    note->clear();
+    const QString euro = QString::fromUtf8("\xE2\x82\xAC");
+    note->insert(euro.repeated(2000));
+    // The part that fits goes in as its own edit, queued after the refusal.
+    QCoreApplication::processEvents();
+    QCOMPARE(note->text(), euro.repeated(1365));
+    QCOMPARE(note->text().toUtf8().size(), 4095);
+
+    // A surrogate pair is never split: 4095 ASCII bytes leave room for no
+    // four-byte character.
+    note->clear();
+    note->insert(QString(4095, QLatin1Char('x')) + grin);
+    QCoreApplication::processEvents();
+    QCOMPARE(note->text(), QString(4095, QLatin1Char('x')));
+    QVERIFY(!note->text().toUtf8().contains("\xEF\xBF\xBD"));
+
+    // Two-byte characters (U+00E9) within the limit pass unchanged.
+    note->clear();
+    const QString e_acute = QString::fromUtf8("\xC3\xA9");
+    note->insert(e_acute.repeated(2048));
+    QCOMPARE(note->text(), e_acute.repeated(2048));
+    note->insert(e_acute);
+    QCOMPARE(note->text().toUtf8().size(), 4096);
+}
+
+void VaultTests::transferNoteMidTextPasteKeepsTheOldText()
+{
+    // Round-2 review: a paste into the middle of a nearly full note trimmed the
+    // tail of the whole text, so the old ending was lost and undo could not
+    // bring it back. The cap may only cut what is being inserted.
+    CoinControlFormSetup setup(m_node);
+    if (!setup.ok) return;
+    setup.model = std::make_unique<VaultModel>(std::make_unique<PollMarkerVault>(), m_node, &setup.options, setup.style.get());
+    SendCoinsDialog dialog(setup.style.get());
+    dialog.setModel(setup.model.get());
+    auto* note = dialog.findChild<QLineEdit*>(QStringLiteral("transferNote"));
+    QVERIFY(note);
+
+    // 4094 bytes: two under the limit.
+    const QString head(2047, QLatin1Char('H'));
+    const QString tail(2047, QLatin1Char('T'));
+    note->insert(head + tail);
+    QCOMPARE(note->text(), head + tail);
+
+    // Paste "é€é" (2 + 3 + 2 bytes) between them: only "é" fits.
+    const QString e_acute = QString::fromUtf8("\xC3\xA9");
+    const QString euro = QString::fromUtf8("\xE2\x82\xAC");
+    QApplication::clipboard()->setText(e_acute + euro + e_acute);
+    QCOMPARE(QApplication::clipboard()->text(), e_acute + euro + e_acute);
+    note->setCursorPosition(head.size());
+    note->paste();
+    QCoreApplication::processEvents();
+    QVERIFY(note->text().startsWith(head));
+    QVERIFY(note->text().endsWith(tail));
+    QCOMPARE(note->text(), head + e_acute + tail);
+    QVERIFY(note->text().toUtf8().size() <= 4096);
+    QCOMPARE(note->text().toUtf8().size(), 4096);
+
+    // Undo restores the text from before the paste.
+    QVERIFY(note->isUndoAvailable());
+    note->undo();
+    QCOMPARE(note->text(), head + tail);
+    note->redo();
+    QCOMPARE(note->text(), head + e_acute + tail);
+
+    // At the limit, typing at the end is refused and the text is unchanged.
+    note->setCursorPosition(note->text().size());
+    QTest::keyClick(note, Qt::Key_A);
+    QCoreApplication::processEvents();
+    QCOMPARE(note->text(), head + e_acute + tail);
+    // So is typing in the middle.
+    note->setCursorPosition(10);
+    QTest::keyClick(note, Qt::Key_B);
+    QCoreApplication::processEvents();
+    QCOMPARE(note->text(), head + e_acute + tail);
+}
+
 void VaultTests::transferRecipientsAreCompactRows()
 {
     CoinControlFormSetup setup(m_node);
@@ -7342,7 +7618,7 @@ void VaultTests::remainingPagesUseTheBenchGrammar()
 {
     std::unique_ptr<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
     ReceiveCoinsDialog request(platform_style.get());
-    TransactionView ledger(platform_style.get());
+    TransactionView ledger;
     AgentAllotmentPage agents;
     MineMintPage mine;
     NetworkPage network;
@@ -7719,6 +7995,124 @@ void VaultTests::handoverReportsFailedRemove()
     QVERIFY(result.has_value());
     QVERIFY(!*result);
     QVERIFY(!observed->remove_load_on_start.has_value());
+}
+
+void VaultTests::psqtSaveReportsAFailedWrite()
+{
+    // S0243-A-03: the PSQT write was never checked, so a failed save still said
+    // "PSQT saved to disk". The writer reports whether the file was written.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const std::string bytes{"psqt\xff\x00 bytes", 12};
+    const QString good = dir.filePath(QStringLiteral("out.psqt"));
+    QVERIFY(SendCoinsDialog::writePSQTFile(good, bytes));
+    QFile file(good);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), QByteArray(bytes.data(), int(bytes.size())));
+    QVERIFY(!SendCoinsDialog::writePSQTFile(dir.filePath(QStringLiteral("missing/out.psqt")), bytes));
+}
+
+void VaultTests::psqtSaveKeepsTheEarlierFileOnAFailedWrite()
+{
+    // A PSQT write that failed midway had already truncated the file it was
+    // replacing: the earlier good PSQT was lost along with the new one. The
+    // write now goes to a temporary file and replaces the target only on success.
+#ifdef Q_OS_WIN
+    QSKIP("A write that fails midway is made with RLIMIT_FSIZE, which Windows does not have.");
+#else
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("earlier.psqt"));
+    const std::string earlier{"earlier good psqt"};
+    QVERIFY(SendCoinsDialog::writePSQTFile(path, earlier));
+
+    // Any file write past 1 KiB now fails (EFBIG, with SIGXFSZ ignored).
+    const std::string larger(8192, 'p');
+    rlimit saved{};
+    QCOMPARE(getrlimit(RLIMIT_FSIZE, &saved), 0);
+    rlimit small = saved;
+    small.rlim_cur = 1024;
+    const auto saved_handler = std::signal(SIGXFSZ, SIG_IGN);
+    QCOMPARE(setrlimit(RLIMIT_FSIZE, &small), 0);
+    const bool written = SendCoinsDialog::writePSQTFile(path, larger);
+    const int restored = setrlimit(RLIMIT_FSIZE, &saved);
+    std::signal(SIGXFSZ, saved_handler);
+    QCOMPARE(restored, 0);
+
+    QVERIFY(!written);
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), QByteArray::fromStdString(earlier));
+    // No temporary file is left beside it.
+    QCOMPARE(QDir(dir.path()).entryList(QDir::Files | QDir::Hidden), QStringList{QStringLiteral("earlier.psqt")});
+#endif
+}
+
+void VaultTests::coinControlUnselectsTheSpentCoinItNames()
+{
+    // S0219-A-01: updateLabels advanced the outpoint index only past coins in the
+    // chain, so a spent coin after one with depth < 0 unselected the wrong
+    // outpoint. S0243-A-07: the pay amounts come from the caller, not a static
+    // list shared by every vault's send page.
+    std::unique_ptr<const PlatformStyle> style(PlatformStyle::instantiate("other"));
+    OptionsModel options(m_node);
+    bilingual_str error;
+    QVERIFY(options.Init(error));
+    auto vault = std::make_unique<PollMarkerVault>();
+    PollMarkerVault* vault_ptr = vault.get();
+    vault_ptr->coin_listing_available = true;
+    const COutPoint conflicted{Txid::FromUint256(uint256::ONE), 0};
+    const COutPoint spent{Txid::FromUint256(uint256::ONE), 1};
+    const COutPoint live{Txid::FromUint256(uint256::ONE), 2};
+    interfaces::VaultTxOut conflicted_coin;
+    conflicted_coin.txout.nValue = 7 * COIN;
+    conflicted_coin.depth_in_main_chain = -1;
+    interfaces::VaultTxOut spent_coin;
+    spent_coin.txout.nValue = 3 * COIN;
+    spent_coin.depth_in_main_chain = 2;
+    spent_coin.is_spent = true;
+    interfaces::VaultTxOut live_coin;
+    live_coin.txout.nValue = 5 * COIN;
+    live_coin.depth_in_main_chain = 2;
+    VaultModel model(std::move(vault), m_node, &options, style.get());
+
+    vault::CCoinControl coin_control;
+    coin_control.Select(conflicted);
+    coin_control.Select(spent);
+    coin_control.Select(live);
+    // tryGetCoins answers in the order of ListSelected().
+    std::vector<interfaces::VaultTxOut> by_outpoint;
+    for (const COutPoint& outpoint : coin_control.ListSelected()) {
+        by_outpoint.push_back(outpoint == conflicted ? conflicted_coin : outpoint == spent ? spent_coin : live_coin);
+    }
+    vault_ptr->selected_coins = by_outpoint;
+
+    QDialog labels;
+    for (const char* name : {"labelCoinControlQuantity", "labelCoinControlAmount", "labelCoinControlChange", "labelCoinControlChangeText", "labelCoinControlInsuffFunds"}) {
+        (new QLabel(&labels))->setObjectName(QString::fromLatin1(name));
+    }
+    CoinControlDialog::updateLabels(coin_control, &model, &labels, {2 * COIN});
+    QVERIFY(coin_control.IsSelected(conflicted));
+    QVERIFY(!coin_control.IsSelected(spent));
+    QVERIFY(coin_control.IsSelected(live));
+    QCOMPARE(labels.findChild<QLabel*>(QStringLiteral("labelCoinControlQuantity"))->text(), QStringLiteral("1"));
+    QCOMPARE(labels.findChild<QLabel*>(QStringLiteral("labelCoinControlChange"))->property(CoinControlDialog::kRawAmountProperty).toLongLong(), qlonglong{3 * COIN});
+}
+
+void VaultTests::coinControlOffDropsTheCustomChange()
+{
+    // S0243-A-06: switching coin control off replaced the state, which has no
+    // custom change address, but left the box ticked and the address shown.
+    TransferPrecheckFixture fixture(m_node);
+    auto* box = fixture.dialog->findChild<QCheckBox*>(QStringLiteral("checkBoxCoinControlChange"));
+    auto* edit = fixture.dialog->findChild<QLineEdit*>(QStringLiteral("lineEditCoinControlChange"));
+    QVERIFY(box && edit);
+    QVERIFY(QMetaObject::invokeMethod(fixture.dialog.get(), "coinControlFeatureChanged", Q_ARG(bool, true)));
+    box->setChecked(true);
+    edit->setText(fixture.address);
+    QVERIFY(QMetaObject::invokeMethod(fixture.dialog.get(), "coinControlFeatureChanged", Q_ARG(bool, false)));
+    QVERIFY(!box->isChecked());
+    QVERIFY(edit->text().isEmpty());
 }
 
 void VaultTests::transferPrecheckRefusesOverBalanceBeforeUnlock()
@@ -8765,7 +9159,7 @@ void VaultTests::ledgerCoinbaseMaturesAfter101Blocks()
         int num_blocks{0};
         int64_t block_time{0};
         if (!vault->tryGetTxStatus(transaction->GetHash(), wtx, num_blocks, block_time)) return TransactionStatus{};
-        record.updateStatus(wtx, uint256::ONE, num_blocks, block_time);
+        record.updateStatus(wtx, uint256::ONE);
         return record.status;
     };
 
@@ -9550,6 +9944,100 @@ static void SendTransferTheNodeRefused(interfaces::Node& node, const std::string
     shown.commit_calls = vault_ptr->commit_calls;
 }
 
+//! What the Transfer page showed around a send whose commit the vault refused.
+struct FailedCommitShown {
+    QString question;
+    bool panel_shown_at_question{false};
+    QString status_at_question;
+    bool panel_hidden_after{false};
+    int coins_sent{0};
+    int commit_calls{0};
+};
+
+//! Drive the Transfer page through Send and confirm, to a vault whose commit
+//! fails (PollMarkerVault::commit_error), with a recipient label that HTML
+//! would read as markup.
+static void SendTransferWhoseCommitFails(interfaces::Node& node, const QString& label, FailedCommitShown& shown)
+{
+    TestChain100Setup test;
+    auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
+    test.m_node.vault_loader = vault_loader.get();
+    ScopedNodeContext scoped_context(node, test.m_node);
+
+    std::unique_ptr<const PlatformStyle> platformStyle(PlatformStyle::instantiate("other"));
+    auto vault = std::make_unique<PollMarkerVault>();
+    PollMarkerVault* vault_ptr = vault.get();
+    vault_ptr->balance = 2 * COIN;
+    vault_ptr->transaction_creation_available = true;
+    vault_ptr->commit_error = Untranslated("Transaction is invalid by consensus rules: tx-pow-invalid");
+
+    CKey key;
+    key.MakeNewKey(true);
+    const CTxDestination destination{WitnessV0KeyHash(key.GetPubKey())};
+    CMutableTransaction created;
+    created.vout.emplace_back(COIN, GetScriptForDestination(destination));
+    vault_ptr->create_result = MakeTransactionRef(std::move(created));
+
+    OptionsModel options_model(node);
+    bilingual_str error;
+    QVERIFY(options_model.Init(error));
+    VaultModel vault_model(std::move(vault), node, &options_model, platformStyle.get());
+
+    SendCoinsDialog send_dialog(platformStyle.get());
+    send_dialog.setModel(&vault_model);
+    QVBoxLayout* entries = send_dialog.findChild<QVBoxLayout*>(QStringLiteral("entries"));
+    QVERIFY(entries);
+    SendCoinsEntry* entry = qobject_cast<SendCoinsEntry*>(entries->itemAt(0)->widget());
+    QVERIFY(entry);
+    entry->findChild<QValidatedLineEdit*>(QStringLiteral("payTo"))->setText(QString::fromStdString(EncodeDestination(destination)));
+    entry->findChild<QuicksilverAmountField*>(QStringLiteral("payAmount"))->setValue(COIN);
+    entry->findChild<QLineEdit*>(QStringLiteral("addAsLabel"))->setText(label);
+    QFrame* panel = send_dialog.findChild<QFrame*>(QStringLiteral("sendWorkProgressPanel"));
+    QLabel* status = send_dialog.findChild<QLabel*>(QStringLiteral("sendWorkStatusLabel"));
+    QVERIFY(panel && status);
+
+    QSignalSpy messages(&send_dialog, &SendCoinsDialog::message);
+    QObject scope;
+    QObject::connect(&send_dialog, &SendCoinsDialog::coinsSent, &scope, [&](const uint256&) { ++shown.coins_sent; });
+    QObject::connect(&send_dialog, &SendCoinsDialog::prepareSendConfirmationReadyForTesting, &scope, [&] {
+        shown.panel_shown_at_question = !panel->isHidden();
+        shown.status_at_question = status->text();
+        QTimer::singleShot(0, &scope, [&] { QVERIFY(ConfirmOpenSendDialog(&shown.question)); });
+    });
+    QVERIFY(QMetaObject::invokeMethod(&send_dialog, "sendButtonClicked", Q_ARG(bool, false)));
+    QTRY_COMPARE_WITH_TIMEOUT(vault_ptr->commit_calls, 1, 30000);
+    QTRY_COMPARE(messages.count(), 1);
+    shown.panel_hidden_after = panel->isHidden();
+    shown.commit_calls = vault_ptr->commit_calls;
+}
+
+void VaultTests::transferHidesReadyPanelAfterAFailedCommit()
+{
+    // S0243-A-02: after a failed commit the panel still read "Proof-of-work
+    // ready for review", with nothing left to review.
+    FailedCommitShown shown;
+    SendTransferWhoseCommitFails(m_node, QStringLiteral("plain"), shown);
+    if (QTest::currentTestFailed()) return;
+    QCOMPARE(shown.commit_calls, 1);
+    QCOMPARE(shown.coins_sent, 0);
+    QVERIFY(shown.panel_shown_at_question);
+    QCOMPARE(shown.status_at_question, QStringLiteral("Proof-of-work ready for review"));
+    QVERIFY(shown.panel_hidden_after);
+}
+
+void VaultTests::transferQuestionEscapesTheLabelOnce()
+{
+    // S0243-A-04: the one-recipient question escaped the label twice, so a
+    // label "Tom & Jerry <b>" read "Tom &amp; Jerry &lt;b&gt;" on screen.
+    FailedCommitShown shown;
+    SendTransferWhoseCommitFails(m_node, QStringLiteral("Tom & Jerry <b>"), shown);
+    if (QTest::currentTestFailed()) return;
+    QVERIFY2(shown.question.contains(QStringLiteral("to 'Tom &amp; Jerry &lt;b&gt;'")), qPrintable(shown.question));
+    QVERIFY2(!shown.question.contains(QStringLiteral("&amp;amp;")), qPrintable(shown.question));
+    QVERIFY2(!shown.question.contains(QStringLiteral("&amp;lt;")), qPrintable(shown.question));
+    QVERIFY2(!shown.question.contains(QStringLiteral("<b>'")), qPrintable(shown.question));
+}
+
 void VaultTests::transferSaysAFullPoolLeftItSavedNotSent()
 {
     KeptTransferShown shown;
@@ -10234,7 +10722,7 @@ void VaultTests::paymentConfirmsAtTheRecommendedTwentyConfirmations()
         wtx.depth_in_main_chain = depth;
         wtx.is_trusted = true;
         wtx.is_in_main_chain = depth > 0;
-        rec.updateStatus(wtx, uint256::ONE, /*numBlocks=*/100 + depth, /*block_time=*/0);
+        rec.updateStatus(wtx, uint256::ONE);
         return rec.status.status;
     };
     QCOMPARE(status_at(0), TransactionStatus::Unconfirmed);
@@ -10595,6 +11083,102 @@ void VaultTests::psqtDialogRefusesOutOfRangeOutputs()
     }
 }
 
+void VaultTests::psqtDialogOffersNothingAfterARefusedLoad()
+{
+    // c05b-10: a refused load left Copy and Save enabled, and they exported the
+    // transaction that was just refused.
+    TestChain100Setup test;
+    ScopedNodeContext context(m_node, test.m_node);
+    std::unique_ptr<const PlatformStyle> style{PlatformStyle::instantiate("other")};
+    OptionsModel options(m_node);
+    bilingual_str error;
+    QVERIFY(options.Init(error));
+    VaultModel model(std::make_unique<PollMarkerVault>(), m_node, &options, style.get());
+    PSQTOperationsDialog dialog(nullptr, &model, nullptr);
+    auto* copy = dialog.findChild<QPushButton*>("copyToClipboardButton");
+    auto* save = dialog.findChild<QPushButton*>("saveButton");
+    QVERIFY(copy && save);
+    dialog.openWithPSQT(GMPSQT(COIN, true));
+    QVERIFY(copy->isEnabled() && save->isEnabled());
+    dialog.openWithPSQT(GMPSQT(-1));
+    QVERIFY(!copy->isEnabled());
+    QVERIFY(!save->isEnabled());
+    // A good PSQT opened afterwards offers them again.
+    dialog.openWithPSQT(GMPSQT(COIN, true));
+    QVERIFY(copy->isEnabled() && save->isEnabled());
+}
+
+void VaultTests::psqtDialogKeepsCopyAndSaveWhenTheVaultCannotFillIt()
+{
+    // Ruling 1 A (2026-11-27): a fillPSQT error means this vault can't process
+    // a valid PSQT. Its message is shown and Copy and Save stay on, as in the
+    // base; only the out-of-range refusal turns them off.
+    TestChain100Setup test;
+    ScopedNodeContext context(m_node, test.m_node);
+    std::unique_ptr<const PlatformStyle> style{PlatformStyle::instantiate("other")};
+    OptionsModel options(m_node);
+    bilingual_str error;
+    QVERIFY(options.Init(error));
+    auto vault = std::make_unique<PollMarkerVault>();
+    PollMarkerVault* vault_ptr = vault.get();
+    VaultModel model(std::move(vault), m_node, &options, style.get());
+    PSQTOperationsDialog dialog(nullptr, &model, nullptr);
+    auto* copy = dialog.findChild<QPushButton*>("copyToClipboardButton");
+    auto* save = dialog.findChild<QPushButton*>("saveButton");
+    auto* status = dialog.findChild<QLabel*>("statusBar");
+    QVERIFY(copy && save && status);
+
+    vault_ptr->fill_psqt_error = common::PSQTError::UNSUPPORTED;
+    dialog.openWithPSQT(GMPSQT(COIN, true));
+    QVERIFY(copy->isEnabled());
+    QVERIFY(save->isEnabled());
+    QCOMPARE(status->text(), QStringLiteral("Failed to load transaction: Signer does not support PSQT"));
+
+    // The out-of-range refusal still turns them off.
+    dialog.openWithPSQT(GMPSQT(-1));
+    QVERIFY(!copy->isEnabled());
+    QVERIFY(!save->isEnabled());
+}
+
+void VaultTests::shutdownWindowCentresOnTheMainWindow()
+{
+    // c05b-10: the shutdown window was centred with its size before layout,
+    // so it landed off centre.
+    QMainWindow main;
+    main.setGeometry(100, 100, 900, 700);
+    main.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&main));
+    // Round-2 review: it was moved only after show(), so it could appear in
+    // one place and jump. Record where it is when it is shown.
+    struct ShowWatcher : QObject {
+        std::optional<QRect> at_show;
+        bool eventFilter(QObject* obj, QEvent* event) override
+        {
+            if (event->type() == QEvent::Show && !at_show) {
+                if (auto* w = qobject_cast<ShutdownWindow*>(obj)) at_show = w->frameGeometry();
+            }
+            return false;
+        }
+    } watcher;
+    qApp->installEventFilter(&watcher);
+    std::unique_ptr<QWidget> shutdown{ShutdownWindow::showShutdownWindow(&main)};
+    qApp->removeEventFilter(&watcher);
+    QVERIFY(shutdown);
+    QVERIFY(QTest::qWaitForWindowExposed(shutdown.get()));
+    const QPoint want = main.mapToGlobal(main.rect().center());
+    // move() places the frame, so the frame is what is centred.
+    const QPoint got = shutdown->frameGeometry().center();
+    QVERIFY2((want - got).manhattanLength() <= 2,
+             qPrintable(QStringLiteral("centre %1,%2, expected %3,%4").arg(got.x()).arg(got.y()).arg(want.x()).arg(want.y())));
+    // It was already there, at its final size, when it was shown.
+    QVERIFY(watcher.at_show);
+    QVERIFY2(*watcher.at_show == shutdown->frameGeometry(),
+             qPrintable(QStringLiteral("shown at %1,%2 %3x%4, now %5,%6 %7x%8")
+                            .arg(watcher.at_show->x()).arg(watcher.at_show->y()).arg(watcher.at_show->width()).arg(watcher.at_show->height())
+                            .arg(shutdown->frameGeometry().x()).arg(shutdown->frameGeometry().y())
+                            .arg(shutdown->frameGeometry().width()).arg(shutdown->frameGeometry().height())));
+}
+
 void VaultTests::psqtSaveReportsAWriteFailure()
 {
     QTemporaryDir temp;
@@ -10652,7 +11236,7 @@ void VaultTests::transactionViewClosesDetailDialogsWhenDestroyed()
     MiniGUI mini(m_node, style.get());
     mini.initModelForVault(m_node, vault, style.get());
 
-    auto view = std::make_unique<TransactionView>(style.get());
+    auto view = std::make_unique<TransactionView>();
     view->setModel(mini.vaultModel.get());
     auto* table = view->findChild<QTableView*>("transactionView");
     QVERIFY(table && table->model());
@@ -10678,7 +11262,7 @@ void VaultTests::homeLedgerDetailsRespectMaskValues()
     MiniGUI mini(m_node, style.get());
     mini.initModelForVault(m_node, vault, style.get());
 
-    DesktopLaunchPage page(style.get(), 128, 26, nullptr);
+    DesktopLaunchPage page(128, 26, nullptr);
     page.setVaultModel(mini.vaultModel.get());
     auto* table = page.findChild<QTableView*>("homeLedgerTable");
     QVERIFY(table && table->model());
@@ -10727,6 +11311,32 @@ void VaultTests::networkPageAddPeerRejectsAnyWhitespace()
     }
 }
 
+void VaultTests::vaultFrameReportsInvalidPeerAndUnavailablePeerList()
+{
+    BasicTestingSetup test{ChainType::SANDBOX};
+    QVERIFY(!test.m_node.connman);
+    ScopedNodeContext context(m_node, test.m_node);
+    std::unique_ptr<const PlatformStyle> style{PlatformStyle::instantiate("other")};
+    OptionsModel options(m_node);
+    bilingual_str error;
+    QVERIFY(options.Init(error));
+    ClientModel client(m_node, &options);
+    VaultFrame frame(style.get(), nullptr);
+    frame.setClientModel(&client);
+    auto* page = frame.findChild<NetworkPage*>();
+    QVERIFY(page);
+    auto* result = page->findChild<QLabel*>("addPeerResult");
+    QVERIFY(result);
+
+    for (const QString& endpoint : {QStringLiteral("peer.example:invalid"), QStringLiteral("https://peer.example"),
+                                    QStringLiteral("[2001:db8::wrong]:1234")}) {
+        Q_EMIT page->addPeerRequested(endpoint);
+        QCOMPARE(result->text(), QStringLiteral("Enter a valid peer address with an optional port."));
+    }
+    Q_EMIT page->addPeerRequested(QStringLiteral("peer.example:1234"));
+    QCOMPARE(result->text(), QStringLiteral("Could not add peer.example:1234 to the peer list."));
+}
+
 namespace {
 std::string StoredRequest(int64_t id, const QString& label)
 {
@@ -10758,6 +11368,141 @@ void VaultTests::recentRequestsSkipACorruptRecord()
     QCOMPARE(requests->rowCount({}), 1);
     QCOMPARE(requests->entry(0).id, int64_t{7});
     QCOMPARE(requests->entry(0).recipient.label, QStringLiteral("good"));
+    QVERIFY(vault_ptr->receive_request_writes.empty());
+}
+
+void VaultTests::recentRequestsKeepDatesPast2106()
+{
+    // F-709 (S0240-C-03): the request date was stored as 32-bit unsigned seconds
+    // and wrapped on 2106-02-07. Version 2 (owner ruling 3 B, 2026-11-27) keeps
+    // the uint32_t slot in place, clamped, and appends the int64_t seconds after
+    // the recipient; a stored version 1 record still reads with its original date.
+    std::unique_ptr<const PlatformStyle> style(PlatformStyle::instantiate("other"));
+    OptionsModel options(m_node);
+    bilingual_str error;
+    QVERIFY(options.Init(error));
+    auto vault = std::make_unique<PollMarkerVault>();
+    PollMarkerVault* vault_ptr = vault.get();
+
+    // 2200-01-01T00:00:00Z, past the 32-bit wrap.
+    const int64_t late_secs{7'258'118'400};
+    RecentRequestEntry late;
+    late.id = 8;
+    late.date = QDateTime::fromSecsSinceEpoch(late_secs);
+    late.recipient.address = QStringLiteral("hg1qlateaddress");
+    late.recipient.label = QStringLiteral("late");
+    late.recipient.amount = 12345;
+    late.recipient.message = QStringLiteral("late message");
+    DataStream late_ss{};
+    late_ss << late;
+
+    // Round trip of the version 2 record.
+    {
+        DataStream copy{late_ss};
+        RecentRequestEntry back;
+        copy >> back;
+        QCOMPARE(back.nVersion, 2);
+        QCOMPARE(back.id, int64_t{8});
+        QCOMPARE(back.date.toSecsSinceEpoch(), late_secs);
+        QCOMPARE(back.recipient.address, late.recipient.address);
+        QCOMPARE(back.recipient.label, late.recipient.label);
+        QCOMPARE(back.recipient.amount, late.recipient.amount);
+        QCOMPARE(back.recipient.message, late.recipient.message);
+        QVERIFY(copy.empty());
+    }
+
+    // A version 2 record cut off before its appended int64_t (round-2 review)
+    // reads with the 32-bit date instead of throwing and losing the row.
+    {
+        std::vector<std::byte> cut(late_ss.begin(), late_ss.end() - sizeof(int64_t));
+        DataStream truncated{cut};
+        RecentRequestEntry back;
+        try {
+            truncated >> back;
+        } catch (const std::exception& e) {
+            QFAIL(e.what());
+        }
+        QCOMPARE(back.nVersion, 2);
+        QCOMPARE(back.id, int64_t{8});
+        QCOMPARE(back.date.toSecsSinceEpoch(), int64_t{std::numeric_limits<uint32_t>::max()});
+        QCOMPARE(back.recipient.address, late.recipient.address);
+        QCOMPARE(back.recipient.label, late.recipient.label);
+        QCOMPARE(back.recipient.amount, late.recipient.amount);
+        QCOMPARE(back.recipient.message, late.recipient.message);
+        QVERIFY(truncated.empty());
+    }
+
+    // A reader from before F-709 (a2305506:src/qt/recentrequeststablemodel.h,
+    // RecentRequestEntry::SERIALIZE_METHODS) reads nVersion, id, an unsigned int
+    // date and the recipient, and ignores what follows. It must read the right
+    // recipient and amount, and the date clamped to the 32-bit range.
+    {
+        DataStream old_reader{late_ss};
+        int version{0};
+        int64_t id{0};
+        unsigned int date_timet{0};
+        SendCoinsRecipient recipient;
+        try {
+            old_reader >> version >> id >> date_timet >> recipient;
+        } catch (const std::exception& e) {
+            QFAIL(e.what());
+        }
+        QCOMPARE(version, 2);
+        QCOMPARE(id, int64_t{8});
+        QCOMPARE(date_timet, std::numeric_limits<uint32_t>::max());
+        QCOMPARE(recipient.address, late.recipient.address);
+        QCOMPARE(recipient.label, late.recipient.label);
+        QCOMPARE(recipient.amount, late.recipient.amount);
+        QCOMPARE(recipient.message, late.recipient.message);
+        // Only the appended int64_t date is left, and the old reader ignores it.
+        QCOMPARE(old_reader.size(), sizeof(int64_t));
+    }
+    // A date inside the 32-bit range reads unchanged in the old slot.
+    {
+        RecentRequestEntry now_entry;
+        now_entry.id = 9;
+        now_entry.date = QDateTime::fromSecsSinceEpoch(1'800'000'000);
+        DataStream now_ss{};
+        now_ss << now_entry;
+        int version{0};
+        int64_t id{0};
+        unsigned int date_timet{0};
+        now_ss >> version >> id >> date_timet;
+        QCOMPARE(date_timet, 1'800'000'000u);
+    }
+
+    // A version 1 record as builds before F-709 wrote it.
+    const uint32_t v1_secs{1'700'000'123};
+    SendCoinsRecipient v1_recipient;
+    v1_recipient.label = QStringLiteral("old");
+    DataStream v1_ss{};
+    v1_ss << int{1} << int64_t{3} << v1_secs << v1_recipient;
+
+    vault_ptr->receive_requests = {v1_ss.str(), late_ss.str()};
+    VaultModel model(std::move(vault), m_node, &options, style.get());
+    RecentRequestsTableModel* requests = model.getRecentRequestsTableModel();
+    QVERIFY(requests);
+    QCOMPARE(requests->rowCount({}), 2);
+    const RecentRequestEntry* old_row{nullptr};
+    const RecentRequestEntry* late_row{nullptr};
+    for (int row = 0; row < 2; ++row) {
+        const RecentRequestEntry& e = requests->entry(row);
+        (e.id == 3 ? old_row : late_row) = &e;
+    }
+    QVERIFY(old_row && late_row);
+    QCOMPARE(old_row->nVersion, 1);
+    QCOMPARE(old_row->date.toSecsSinceEpoch(), int64_t{v1_secs});
+    QCOMPARE(old_row->recipient.label, QStringLiteral("old"));
+    QCOMPARE(late_row->nVersion, 2);
+    QCOMPARE(late_row->date.toSecsSinceEpoch(), late_secs);
+    QCOMPARE(late_row->recipient.label, QStringLiteral("late"));
+
+    // Sort and display follow the full date.
+    requests->sort(RecentRequestsTableModel::Date, Qt::AscendingOrder);
+    QCOMPARE(requests->entry(0).id, int64_t{3});
+    QCOMPARE(requests->entry(1).id, int64_t{8});
+    QCOMPARE(requests->data(requests->index(1, RecentRequestsTableModel::Date), Qt::DisplayRole).toString(),
+             GUIUtil::dateTimeStr(QDateTime::fromSecsSinceEpoch(late_secs)));
     QVERIFY(vault_ptr->receive_request_writes.empty());
 }
 
@@ -10891,11 +11636,39 @@ void VaultTests::thinHeaderSourceIgnoresARemovedStoreOnceATipIsApplied()
     QCOMPARE(loader.tips_offered, 2);
 }
 
+namespace {
+//! The debug.log lines written after `offset`, so a check sees only its own run.
+QList<QByteArray> DebugLogLinesSince(qint64 offset)
+{
+    QFile debug_log(GUIUtil::PathToQString(LogInstance().m_file_path));
+    if (!debug_log.open(QIODevice::ReadOnly) || !debug_log.seek(offset)) return {};
+    return debug_log.readAll().split('\n');
+}
+
+qint64 DebugLogSize()
+{
+    return QFileInfo(GUIUtil::PathToQString(LogInstance().m_file_path)).size();
+}
+} // namespace
+
 void VaultTests::vaultControllerNoticesAThinHeaderRefusalOncePerChange()
 {
     // S0245-C-01 (b): a refused store was only a log line. The controller keeps
     // the notice, signals it once per change, and clears it on recovery.
     BasicTestingSetup test{ChainType::SANDBOX};
+    // Vault-only startup (F-716): when baseInitialize runs, the logger has its
+    // debug file configured but is still buffering. The testing setup started
+    // it; put it back in that state.
+    LogInstance().DisconnectTestLogger();
+    QVERIFY(LogInstance().Buffering());
+    QVERIFY(LogInstance().m_print_to_file);
+    const qint64 log_start = DebugLogSize();
+    const QByteArray early_line{"F-716 line logged before debug.log was opened"};
+    LogInfo(HgLog::QT, "%s\n", early_line.toStdString());
+    // Without consensus, baseInitialize opens debug.log itself; AppInitMain
+    // never runs to do it.
+    QVERIFY(QuicksilverApplication::startVaultOnlyLogging());
+    QVERIFY(!LogInstance().Buffering());
     TipCountingVaultLoader loader;
     test.m_node.vault_loader = &loader;
     ScopedNodeContext context(m_node, test.m_node);
@@ -10908,11 +11681,31 @@ void VaultTests::vaultControllerNoticesAThinHeaderRefusalOncePerChange()
     OptionsModel options(m_node);
     bilingual_str error;
     QVERIFY(options.Init(error));
+    const QString path = QString::fromStdString(fs::PathToString(store));
+    const QString detail = QStringLiteral("Thin header store %1 tried to replace the current tip with an older or conflicting tip.").arg(path);
+    const QString warning = QStringLiteral("Thin vault header refresh failed: ") + detail;
     VaultController controller(m_node, &options, style.get(), nullptr);
     // The first refresh runs in the constructor.
     const QString notice = controller.thinHeaderNotice();
-    QVERIFY(!notice.isEmpty());
-    QVERIFY2(notice.contains(QString::fromStdString(fs::PathToString(store))), qPrintable(notice));
+    QCOMPARE(notice, QStringLiteral("Vault balances are not being updated from the header store. The details are in debug.log."));
+    QVERIFY(!notice.contains(path));
+    QVERIFY(!notice.contains(detail));
+    // Both the line held while buffering and the warning reach the file once,
+    // through the logger.
+    int early_lines = 0;
+    int warning_lines = 0;
+    for (const QByteArray& line : DebugLogLinesSince(log_start)) {
+        if (line.contains(early_line)) ++early_lines;
+        if (line.contains(warning.toUtf8())) ++warning_lines;
+    }
+    QCOMPARE(early_lines, 1);
+    QCOMPARE(warning_lines, 1);
+    // Turning consensus on later runs AppInitMain, which calls StartLogging
+    // again. The open log is left alone.
+    const qint64 log_before_node = DebugLogSize();
+    QVERIFY(init::StartLogging(gArgs));
+    QVERIFY(!LogInstance().Buffering());
+    QCOMPARE(DebugLogSize(), log_before_node);
 
     // A window connected after construction still hears the startup refusal, once,
     // and an unchanged refusal on the next ticks is not signalled again.
@@ -10929,6 +11722,215 @@ void VaultTests::vaultControllerNoticesAThinHeaderRefusalOncePerChange()
     QCOMPARE(changes.at(1).at(0).toString(), QString());
     QVERIFY(controller.thinHeaderNotice().isEmpty());
     fs::remove(store);
+}
+
+void VaultTests::vaultControllerLogsAThinHeaderRefusalThroughTheStartedLogger()
+{
+    // F-710 round 2: once StartLogging() has run (consensus started), the
+    // logger owns debug.log. The refusal goes through it alone, so its line
+    // carries the logger's category tag and is written once, never also
+    // appended directly.
+    BasicTestingSetup test{ChainType::SANDBOX};
+    QVERIFY(!LogInstance().Buffering());
+    QVERIFY(LogInstance().m_print_to_file);
+    TipCountingVaultLoader loader;
+    test.m_node.vault_loader = &loader;
+    ScopedNodeContext context(m_node, test.m_node);
+    const fs::path store{DefaultThinVaultHeaderStorePath()};
+    fs::create_directories(store.parent_path());
+    const agent::HeaderChain headers{Params().GetConsensus(), Params().GenesisBlock()};
+    QCOMPARE(agent::SaveHeaderChain(headers, store), agent::HeaderStoreResult::OK);
+
+    std::unique_ptr<const PlatformStyle> style(PlatformStyle::instantiate("other"));
+    OptionsModel options(m_node);
+    bilingual_str error;
+    QVERIFY(options.Init(error));
+    const QString path = QString::fromStdString(fs::PathToString(store));
+    const QString detail = QStringLiteral("Thin header store %1 tried to replace the current tip with an older or conflicting tip.").arg(path);
+    const QByteArray warning = (QStringLiteral("Thin vault header refresh failed: ") + detail).toUtf8();
+    const qint64 log_start = DebugLogSize();
+    VaultController controller(m_node, &options, style.get(), nullptr);
+    QCOMPARE(controller.thinHeaderNotice(), QStringLiteral("Vault balances are not being updated from the header store. The details are in debug.log."));
+
+    QList<QByteArray> warning_lines;
+    for (const QByteArray& line : DebugLogLinesSince(log_start)) {
+        if (line.contains("Thin vault header refresh failed")) warning_lines.append(line);
+    }
+    QCOMPARE(warning_lines.size(), 1);
+    const QByteArray& line = warning_lines.front();
+    QVERIFY2(line.contains("[qt:warning] " + warning), line.constData());
+    QVERIFY2(!line.contains("GUI: "), line.constData());
+    if (LogInstance().m_log_timestamps) {
+        // The logger prefixes "[*] " while any source location is rate-limited
+        // (an earlier test class can leave that active).
+        static const QRegularExpression timestamp{QStringLiteral("^(\\[\\*\\] )?\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}")};
+        QVERIFY2(timestamp.match(QString::fromUtf8(line)).hasMatch(), line.constData());
+    }
+    fs::remove(store);
+}
+
+void VaultTests::ledgerShowsAllChangeTransaction()
+{
+    CMutableTransaction tx;
+    tx.vin.emplace_back(Txid::FromUint256(uint256::ONE), 0);
+    tx.vout.emplace_back(COIN, CScript{});
+    interfaces::VaultTx entry{};
+    entry.tx = MakeTransactionRef(tx);
+    entry.txin_is_mine = {vault::ISMINE_SPENDABLE};
+    entry.txout_is_change = {true};
+    entry.credit = entry.debit = COIN;
+    const auto rows = TransactionRecord::decomposeTransaction(entry);
+    QCOMPARE(rows.size(), 1);
+    QVERIFY(rows.front().hash == entry.tx->GetHash());
+    QCOMPARE(rows.front().credit + rows.front().debit, CAmount{0});
+}
+
+void VaultTests::ledgerSortsFourDigitOutputIndexes()
+{
+    TransactionRecord left(uint256::ONE, 0);
+    TransactionRecord right(uint256::ONE, 0);
+    left.idx = 999;
+    right.idx = 1000;
+    const interfaces::VaultTxStatus status{};
+    left.updateStatus(status, uint256::ONE);
+    right.updateStatus(status, uint256::ONE);
+    QVERIFY(left.status.sortKey < right.status.sortKey);
+}
+
+void VaultTests::ledgerDateRangeExcludesUpperBound()
+{
+    QStandardItemModel source(1, 1);
+    const QDateTime boundary = QDateTime::fromSecsSinceEpoch(86400);
+    QVERIFY(source.setData(source.index(0, 0), boundary, TransactionTableModel::DateRole));
+    TransactionFilterProxy filter;
+    filter.setSourceModel(&source);
+    filter.setDateRange(std::nullopt, boundary);
+    QCOMPARE(filter.rowCount(), 0);
+    filter.setDateRange(boundary, boundary.addDays(1));
+    QCOMPARE(filter.rowCount(), 1);
+}
+
+void VaultTests::ledgerProcessesQueuedChangesInOrder()
+{
+    BasicTestingSetup test{ChainType::SANDBOX};
+    ScopedNodeContext context(m_node, test.m_node);
+    std::unique_ptr<const PlatformStyle> style{PlatformStyle::instantiate("other")};
+    OptionsModel options(m_node);
+    bilingual_str error;
+    QVERIFY(options.Init(error));
+    auto owned = std::make_unique<PollMarkerVault>();
+    auto& mock = *owned;
+    VaultModel model(std::move(owned), m_node, &options, style.get());
+    auto& ledger = *model.getTransactionTableModel();
+    QVERIFY(!mock.transaction_changed_handlers.empty());
+    QVERIFY(!mock.progress_handlers.empty());
+    const auto& notify = mock.transaction_changed_handlers.front();
+    const auto& progress = mock.progress_handlers.front();
+
+    CMutableTransaction tx;
+    tx.vin.emplace_back(Txid::FromUint256(uint256::ONE), 0);
+    tx.vout.emplace_back(COIN, CScript{});
+    interfaces::VaultTx entry{};
+    entry.tx = MakeTransactionRef(tx);
+    entry.txin_is_mine = {vault::ISMINE_NO};
+    entry.txout_is_mine = {vault::ISMINE_SPENDABLE};
+    entry.txout_is_change = {false};
+    entry.txout_address = {CNoDestination{}};
+    entry.txout_address_is_mine = {vault::ISMINE_NO};
+    entry.credit = COIN;
+    entry.time = 86400;
+    const uint256 hash = entry.tx->GetHash();
+    mock.ledger_transactions.emplace(hash, entry);
+
+    QStringList events;
+    connect(&ledger, &QAbstractItemModel::rowsInserted, this, [&] { events << "insert"; });
+    connect(&ledger, &QAbstractItemModel::dataChanged, this, [&] { events << "update"; });
+    connect(&ledger, &QAbstractItemModel::rowsRemoved, this, [&] { events << "remove"; });
+    std::thread producer([&] {
+        progress("test", 0);
+        notify(hash, CT_NEW);
+        notify(hash, CT_UPDATED);
+    });
+    producer.join();
+    QCoreApplication::processEvents();
+    QVERIFY(events.empty());
+    std::thread finish([&] { progress("test", 100); });
+    finish.join();
+    // Compare the joined text: QTRY_COMPARE calls operator== in its retry loop, and Qt 5's
+    // QList<T>::operator== uses stdext::checked_array_iterator, which MSVC 14.39 marks deprecated
+    // (STL4043), so it fails the WERROR build. No event name contains a comma.
+    QTRY_COMPARE(events.join(QLatin1Char(',')), QStringLiteral("insert,update"));
+    QVERIFY(!ledger.index(0, ledger.columnCount({})).isValid());
+    QVERIFY(!ledger.index(0, 0, ledger.index(0, 0)).isValid());
+
+    notify(hash, CT_DELETED);
+    QTRY_COMPARE(events.join(QLatin1Char(',')), QStringLiteral("insert,update,remove"));
+    QCOMPARE(ledger.rowCount({}), 0);
+}
+
+void VaultTests::measureLedgerWorkWithSeveralVaults()
+{
+    BasicTestingSetup test{ChainType::SANDBOX};
+    TipCountingVaultLoader loader;
+    test.m_node.vault_loader = &loader;
+    ScopedNodeContext context(m_node, test.m_node);
+    std::unique_ptr<const PlatformStyle> style{PlatformStyle::instantiate("other")};
+    OptionsModel options(m_node);
+    bilingual_str error;
+    QVERIFY(options.Init(error));
+    ClientModel client(m_node, &options);
+
+    CKey key;
+    key.MakeNewKey(true);
+    const CTxDestination destination{WitnessV0KeyHash(key.GetPubKey())};
+    const CScript script = GetScriptForDestination(destination);
+    std::vector<std::unique_ptr<VaultModel>> models;
+    VaultFrame frame(style.get(), nullptr);
+    frame.setClientModel(&client);
+    PollMarkerVault* current{nullptr};
+    constexpr int VAULT_COUNT{3};
+    constexpr int COINS_PER_VAULT{500};
+    for (int i = 0; i < VAULT_COUNT; ++i) {
+        auto vault = std::make_unique<PollMarkerVault>();
+        if (!current) current = vault.get();
+        vault->name = strprintf("hr-%d", i);
+        vault->coin_listing_available = true;
+        vault::AgentAllotmentRecord record;
+        record.id = vault->name;
+        record.funding_address = EncodeDestination(destination);
+        record.funding_limit = COIN;
+        vault->agent_records.push_back(record);
+        auto& outputs = vault->coin_list[destination];
+        for (int j = 0; j < COINS_PER_VAULT; ++j) {
+            interfaces::VaultTxOut coin{};
+            coin.txout = CTxOut{COIN, script};
+            outputs.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), static_cast<uint32_t>(j)}, coin);
+        }
+        models.push_back(std::make_unique<VaultModel>(std::move(vault), m_node, &options, style.get()));
+        QVERIFY(frame.addView(new VaultView(models.back().get(), style.get(), &frame)));
+    }
+
+    QElapsedTimer elapsed;
+    elapsed.start();
+    const int before = current->try_list_coin_calls;
+    constexpr int CHANGES_PER_VAULT{100};
+    for (int i = 0; i < CHANGES_PER_VAULT; ++i) {
+        for (const auto& model : models) Q_EMIT model->balanceChanged({});
+    }
+    const auto summary_us = elapsed.nsecsElapsed() / 1000;
+    const int coin_reads = current->try_list_coin_calls - before;
+
+    int polls{0};
+    const auto mining_models = frame.findChildren<MiningModel*>();
+    for (auto* mining_model : mining_models) {
+        connect(mining_model, &MiningModel::statusUpdated, this, [&] { ++polls; });
+    }
+    elapsed.restart();
+    QTest::qWait(2250);
+    qInfo("HR measurement: %d vaults, %d mock coins/vault, %d balance signals, %d coin listings in %lld us, %d mining-status polls from %d models in %lld ms",
+          VAULT_COUNT, COINS_PER_VAULT, VAULT_COUNT * CHANGES_PER_VAULT, coin_reads,
+          static_cast<long long>(summary_us), polls, static_cast<int>(mining_models.size()),
+          static_cast<long long>(elapsed.elapsed()));
 }
 
 namespace {
@@ -10981,4 +11983,361 @@ void VaultTests::startupVaultThatFailsToLoadIsReported()
     QVERIFY(!notice.contains(QStringLiteral("first")));
     QVERIFY(VaultController::startupLoadNotice({}).isEmpty());
     m_node.updateRwSetting("vault", {});
+}
+
+// slice HU (F-689 remainder)
+
+void VaultTests::sentTransferIsInHistoryWhenCoinsSentFires()
+{
+    // c05b-10 (S0249-A-06): History is told of a new transfer through a queued
+    // call. coinsSent must follow that insert, or History's focusTransaction
+    // finds no row and only clears the selection.
+    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
+    for (int i = 0; i < 5; ++i) {
+        test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+    }
+    auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
+    test.m_node.vault_loader = vault_loader.get();
+    ScopedNodeContext scoped_context(m_node, test.m_node);
+    std::shared_ptr<CVault> vault = SetupDescriptorsVault(m_node, test);
+    QVERIFY(vault);
+    std::unique_ptr<const PlatformStyle> platformStyle(PlatformStyle::instantiate("other"));
+    MiniGUI mini_gui(m_node, platformStyle.get());
+    mini_gui.initModelForVault(m_node, vault, platformStyle.get());
+    TransactionTableModel* history = mini_gui.vaultModel->getTransactionTableModel();
+    QVERIFY(history);
+    auto* table = mini_gui.transactionView.findChild<QTableView*>(QStringLiteral("transactionView"));
+    QVERIFY(table);
+
+    // The page's own wiring, as VaultView makes it.
+    QObject::connect(&mini_gui.sendCoinsDialog, &SendCoinsDialog::coinsSent, &mini_gui.transactionView,
+                     qOverload<const uint256&>(&TransactionView::focusTransaction));
+    int coins_sent{0};
+    bool row_present_at_signal{false};
+    QObject scope;
+    QObject::connect(&mini_gui.sendCoinsDialog, &SendCoinsDialog::coinsSent, &scope, [&](const uint256& txid) {
+        ++coins_sent;
+        row_present_at_signal = FindTx(*history, txid).isValid();
+    });
+
+    const uint256 txid = SendCoins(*vault, mini_gui.sendCoinsDialog, PKHash(), COIN);
+    if (QTest::currentTestFailed()) return;
+    QVERIFY(!txid.IsNull());
+    QTRY_COMPARE(coins_sent, 1);
+    QVERIFY(row_present_at_signal);
+    // History selected the row of the transfer just sent.
+    const QModelIndexList selected = table->selectionModel()->selectedRows();
+    QVERIFY(!selected.isEmpty());
+    for (const QModelIndex& index : selected) {
+        QCOMPARE(index.data(TransactionTableModel::TxHashRole).toString(), QString::fromStdString(txid.ToString()));
+    }
+}
+
+namespace {
+//! A Transfer page over a vault double, for the page-only checks below.
+struct SendPageOverDouble {
+    TestChain100Setup test;
+    std::unique_ptr<interfaces::VaultLoader> vault_loader;
+    std::optional<ScopedNodeContext> scoped_context;
+    std::unique_ptr<const PlatformStyle> platform_style{PlatformStyle::instantiate("other")};
+    PollMarkerVault* vault{nullptr};
+    std::unique_ptr<OptionsModel> options_model;
+    std::unique_ptr<VaultModel> vault_model;
+    std::unique_ptr<SendCoinsDialog> dialog;
+
+    explicit SendPageOverDouble(interfaces::Node& node)
+    {
+        vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
+        test.m_node.vault_loader = vault_loader.get();
+        scoped_context.emplace(node, test.m_node);
+        auto double_vault = std::make_unique<PollMarkerVault>();
+        vault = double_vault.get();
+        options_model = std::make_unique<OptionsModel>(node);
+        bilingual_str error;
+        QVERIFY(options_model->Init(error));
+        vault_model = std::make_unique<VaultModel>(std::move(double_vault), node, options_model.get(), platform_style.get());
+        dialog = std::make_unique<SendCoinsDialog>(platform_style.get());
+        dialog->setModel(vault_model.get());
+    }
+
+    SendCoinsEntry* entry(int i) const
+    {
+        QVBoxLayout* entries = dialog->findChild<QVBoxLayout*>(QStringLiteral("entries"));
+        if (!entries || !entries->itemAt(i)) return nullptr;
+        return qobject_cast<SendCoinsEntry*>(entries->itemAt(i)->widget());
+    }
+};
+} // namespace
+
+void VaultTests::pasteWhileATransferIsPreparedSaysSo()
+{
+    // c05b-11: a recipient pasted (a payment link, "Fund setup") while a
+    // transfer waits for confirmation was dropped with no word.
+    SendPageOverDouble page(m_node);
+    PollMarkerVault& vault = *page.vault;
+    vault.balance = 2 * COIN;
+    vault.transaction_creation_available = true;
+    CKey key;
+    key.MakeNewKey(true);
+    const CTxDestination destination{WitnessV0KeyHash(key.GetPubKey())};
+    CMutableTransaction created;
+    created.vout.emplace_back(COIN, GetScriptForDestination(destination));
+    vault.create_result = MakeTransactionRef(std::move(created));
+
+    SendCoinsEntry* entry = page.entry(0);
+    QVERIFY(entry);
+    const QString address = QString::fromStdString(EncodeDestination(destination));
+    entry->findChild<QValidatedLineEdit*>(QStringLiteral("payTo"))->setText(address);
+    entry->findChild<QuicksilverAmountField*>(QStringLiteral("payAmount"))->setValue(COIN);
+
+    CKey other_key;
+    other_key.MakeNewKey(true);
+    const QString other = QString::fromStdString(EncodeDestination(WitnessV0KeyHash(other_key.GetPubKey())));
+    QSignalSpy messages(page.dialog.get(), &SendCoinsDialog::message);
+    QSignalSpy finished(page.dialog.get(), &SendCoinsDialog::sendPreparationFinishedForTesting);
+    int pasted_messages{-1};
+    bool cancelled{false};
+    QObject scope;
+    QObject::connect(page.dialog.get(), &SendCoinsDialog::prepareSendConfirmationReadyForTesting, &scope, [&] {
+        QTimer::singleShot(0, &scope, [&] {
+            page.dialog->pasteEntry(SendCoinsRecipient(other, QStringLiteral("later"), COIN, QString()));
+            pasted_messages = messages.count();
+            cancelled = ConfirmOpenSendDialog(nullptr, QMessageBox::Cancel);
+        });
+    });
+    QVERIFY(QMetaObject::invokeMethod(page.dialog.get(), "sendButtonClicked", Q_ARG(bool, false)));
+    QTRY_VERIFY_WITH_TIMEOUT(cancelled, 30000);
+    QCOMPARE(finished.count(), 1);
+
+    QCOMPARE(pasted_messages, 1);
+    QCOMPARE(messages.at(0).at(1).toString(),
+             QStringLiteral("A transfer is already being prepared, so this recipient was not added. "
+                            "Finish or cancel that transfer, then try again."));
+    QCOMPARE(messages.at(0).at(2).toUInt(), static_cast<unsigned int>(CClientUIInterface::MSG_WARNING));
+    // The prepared transfer's recipient is untouched and no row was added.
+    QVERIFY(!page.entry(1));
+    QCOMPARE(entry->getValue().address, address);
+    QCOMPARE(vault.commit_calls, 0);
+}
+
+void VaultTests::useAvailableBalanceOnABusyVaultKeepsTheAmount()
+{
+    // c05b-25, dialog side: a vault that cannot answer now set the amount to 0
+    // with no word, which reads as an empty vault.
+    SendPageOverDouble page(m_node);
+    PollMarkerVault& vault = *page.vault;
+    SendCoinsEntry* entry = page.entry(0);
+    QVERIFY(entry);
+    entry->setAmount(COIN);
+    QSignalSpy messages(page.dialog.get(), &SendCoinsDialog::message);
+
+    vault.transaction_creation_available = false;
+    Q_EMIT entry->useAvailableBalance(entry);
+    QCOMPARE(entry->getValue().amount, COIN);
+    QCOMPARE(messages.count(), 1);
+    QCOMPARE(messages.at(0).at(1).toString(),
+             QStringLiteral("The available balance cannot be read right now, so the amount was not changed. Try again in a moment."));
+    QCOMPARE(messages.at(0).at(2).toUInt(), static_cast<unsigned int>(CClientUIInterface::MSG_WARNING));
+
+    // Once it can answer, the button fills in the balance as before.
+    vault.transaction_creation_available = true;
+    vault.block_hash.SetNull();
+    vault.balance = 3 * COIN;
+    page.vault_model->pollBalanceChanged();
+    QCOMPARE(page.vault_model->getCachedBalance().balance, 3 * COIN);
+    Q_EMIT entry->useAvailableBalance(entry);
+    QCOMPARE(entry->getValue().amount, 3 * COIN);
+    QCOMPARE(messages.count(), 1);
+}
+
+void VaultTests::recipientShortcutsActOnTheFocusedRow()
+{
+    // c05b-10 (S0261-B-02, -B-03): with two rows, each row's Alt+P was the same
+    // window-wide shortcut, so the key was ambiguous and did nothing. The
+    // icon-only buttons also had no accessible name.
+    SendPageOverDouble page(m_node);
+    SendCoinsDialog& dialog = *page.dialog;
+    SendCoinsEntry* second = dialog.addEntry();
+    SendCoinsEntry* first = page.entry(0);
+    QVERIFY(first && second && first != second);
+    for (SendCoinsEntry* row : {first, second}) {
+        QCOMPARE(row->findChild<QToolButton*>(QStringLiteral("addressBookButton"))->accessibleName(), QStringLiteral("Address book"));
+        QCOMPARE(row->findChild<QToolButton*>(QStringLiteral("pasteButton"))->accessibleName(), QStringLiteral("Paste address"));
+    }
+
+    dialog.resize(1200, 800);
+    dialog.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&dialog));
+    QApplication::setActiveWindow(&dialog);
+    QTRY_VERIFY(dialog.isActiveWindow());
+
+    const QString clip = QStringLiteral("hg1qshortcutpastedaddress");
+    QApplication::clipboard()->setText(clip);
+    auto* first_pay_to = first->findChild<QValidatedLineEdit*>(QStringLiteral("payTo"));
+    auto* second_pay_to = second->findChild<QValidatedLineEdit*>(QStringLiteral("payTo"));
+    second_pay_to->setFocus();
+    QTRY_VERIFY(second_pay_to->hasFocus());
+    QTest::keyClick(second_pay_to, Qt::Key_P, Qt::AltModifier);
+    QTRY_COMPARE(second_pay_to->text(), clip);
+    QCOMPARE(first_pay_to->text(), QString());
+
+    first_pay_to->setFocus();
+    QTRY_VERIFY(first_pay_to->hasFocus());
+    QTest::keyClick(first_pay_to, Qt::Key_P, Qt::AltModifier);
+    QTRY_COMPARE(first_pay_to->text(), clip);
+
+    // Alt+A opens the address book of the row that has the focus. It used to
+    // clash with the "Clear &All" mnemonic on the same page, so it did nothing
+    // with any number of rows (c05b-10).
+    auto* first_book = first->findChild<QToolButton*>(QStringLiteral("addressBookButton"));
+    auto* second_book = second->findChild<QToolButton*>(QStringLiteral("addressBookButton"));
+    QSignalSpy first_book_clicks(first_book, &QToolButton::clicked);
+    QSignalSpy second_book_clicks(second_book, &QToolButton::clicked);
+    const auto close_address_book = [&dialog](SendCoinsEntry* row) {
+        AddressBookPage* book = nullptr;
+        QTRY_VERIFY((book = row->findChild<AddressBookPage*>()) != nullptr);
+        book->close();
+        QTRY_VERIFY(row->findChild<AddressBookPage*>() == nullptr);
+        QApplication::setActiveWindow(&dialog);
+        QTRY_VERIFY(dialog.isActiveWindow());
+    };
+
+    second_pay_to->setFocus();
+    QTRY_VERIFY(second_pay_to->hasFocus());
+    QTest::keyClick(second_pay_to, Qt::Key_A, Qt::AltModifier);
+    QTRY_COMPARE(second_book_clicks.count(), 1);
+    QCOMPARE(first_book_clicks.count(), 0);
+    close_address_book(second);
+
+    first_pay_to->setFocus();
+    QTRY_VERIFY(first_pay_to->hasFocus());
+    QTest::keyClick(first_pay_to, Qt::Key_A, Qt::AltModifier);
+    QTRY_COMPARE(first_book_clicks.count(), 1);
+    QCOMPARE(second_book_clicks.count(), 1);
+    close_address_book(first);
+    dialog.hide();
+}
+
+void VaultTests::recipientShortcutsReachTheOnlyRowFromOutsideIt()
+{
+    // c05b-10: with one row, Alt+A and Alt+P act on that row wherever the
+    // focus is on the Transfer page, as the buttons' own shortcuts did before
+    // c05b-10. Here the focus is on the Clear All button, outside the row.
+    SendPageOverDouble page(m_node);
+    SendCoinsDialog& dialog = *page.dialog;
+    SendCoinsEntry* row = page.entry(0);
+    QVERIFY(row);
+    QVERIFY(!page.entry(1));
+    auto* clear_button = dialog.findChild<QPushButton*>(QStringLiteral("clearButton"));
+    QVERIFY(clear_button);
+
+    dialog.resize(1200, 800);
+    dialog.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&dialog));
+    QApplication::setActiveWindow(&dialog);
+    QTRY_VERIFY(dialog.isActiveWindow());
+
+    const QString clip = QStringLiteral("hg1qonlyrowpastedaddress");
+    QApplication::clipboard()->setText(clip);
+    auto* pay_to = row->findChild<QValidatedLineEdit*>(QStringLiteral("payTo"));
+    QSignalSpy clear_clicks(clear_button, &QPushButton::clicked);
+
+    clear_button->setFocus();
+    QTRY_VERIFY(clear_button->hasFocus());
+    QTest::keyClick(clear_button, Qt::Key_P, Qt::AltModifier);
+    QTRY_COMPARE(pay_to->text(), clip);
+
+    auto* book_button = row->findChild<QToolButton*>(QStringLiteral("addressBookButton"));
+    QSignalSpy book_clicks(book_button, &QToolButton::clicked);
+    clear_button->setFocus();
+    QTRY_VERIFY(clear_button->hasFocus());
+    QTest::keyClick(clear_button, Qt::Key_A, Qt::AltModifier);
+    QTRY_COMPARE(book_clicks.count(), 1);
+    AddressBookPage* book = nullptr;
+    QTRY_VERIFY((book = row->findChild<AddressBookPage*>()) != nullptr);
+    book->close();
+    QTRY_VERIFY(row->findChild<AddressBookPage*>() == nullptr);
+    QCOMPARE(clear_clicks.count(), 0);
+    QCOMPARE(page.entry(0), row);
+    // Clear All keeps its words and gives up its Alt+A mnemonic (F-689).
+    QCOMPARE(clear_button->text(), QStringLiteral("Clear All"));
+    dialog.hide();
+}
+
+void VaultTests::recipientRowNumberHasAnAccessibleName()
+{
+    // S0261-B-03 remainder: the row number label had no
+    // accessible name. It names the recipient by its position.
+    SendPageOverDouble page(m_node);
+    SendCoinsDialog& dialog = *page.dialog;
+    SendCoinsEntry* second = dialog.addEntry();
+    SendCoinsEntry* first = page.entry(0);
+    QVERIFY(first && second && first != second);
+    QCOMPARE(first->findChild<QLabel*>(QStringLiteral("sendCoinsEntryIndex"))->accessibleName(), QStringLiteral("Recipient 1"));
+    QCOMPARE(second->findChild<QLabel*>(QStringLiteral("sendCoinsEntryIndex"))->accessibleName(), QStringLiteral("Recipient 2"));
+    QMetaObject::invokeMethod(first, "deleteClicked");
+    QCOMPARE(page.entry(0), second);
+    QCOMPARE(second->findChild<QLabel*>(QStringLiteral("sendCoinsEntryIndex"))->accessibleName(), QStringLiteral("Recipient 1"));
+}
+
+namespace {
+//! Leftmost and rightmost dark column of `image`, over rows [top, bottom).
+std::pair<int, int> DarkColumns(const QImage& image, int top, int bottom)
+{
+    int left = image.width();
+    int right = -1;
+    for (int y = top; y < bottom; ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+            if (qGray(image.pixel(x, y)) < 128) {
+                left = std::min(left, x);
+                right = std::max(right, x);
+            }
+        }
+    }
+    return {left, right};
+}
+} // namespace
+
+void VaultTests::qrCodeKeepsItsQuietZoneWithAndWithoutCaption()
+{
+    // S0233-C-01: without a caption the canvas is the code's width, but the code
+    // was drawn at the caption margin and lost its right edge.
+    const QString uri = QStringLiteral("quicksilver:hg1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?amount=1.5&label=quiet");
+    for (const QString& caption : {QString(), QStringLiteral("hg1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")}) {
+        QRImageWidget widget;
+        QVERIFY(widget.setQR(uri, caption));
+        QVERIFY(GUIUtil::HasPixmap(&widget));
+        const QImage image = GUIUtil::GetImage(&widget);
+        QCOMPARE(image.width(), caption.isEmpty() ? 300 : 340);
+        // Rows inside the code only: a caption is drawn below it.
+        const auto [left, right] = DarkColumns(image, 40, 260);
+        const int left_margin = left;
+        const int right_margin = image.width() - 1 - right;
+        const QString where = QStringLiteral("caption '%1': left %2, right %3").arg(caption).arg(left_margin).arg(right_margin);
+        QVERIFY2(right >= 0, qPrintable(where));
+        // The code sits whole inside the canvas, centred, with a quiet zone on
+        // both sides. Scaling the modules to 300 px rounds each edge by up to 1 px.
+        QVERIFY2(left_margin > 0 && right_margin > 0, qPrintable(where));
+        QVERIFY2(std::abs(left_margin - right_margin) <= 1, qPrintable(where));
+    }
+}
+
+void VaultTests::licenceTextIsEscapedBeforeLinking()
+{
+    // S0249-B-02: the licence text is escaped before it becomes HTML, and only
+    // a web address in angle brackets becomes a link.
+    const QString text = QStringLiteral("Copyright (C) A & B <dev@example.org>\n"
+                                        "See <https://example.org/a?x=1&y=2> for 1 < 2 > 0.\n");
+    QTextDocument doc;
+    doc.setHtml(LicenseTextToHtml(text));
+    QCOMPARE(doc.toPlainText(), QStringLiteral("Copyright (C) A & B <dev@example.org>\n"
+                                               "See https://example.org/a?x=1&y=2 for 1 < 2 > 0.\n"));
+    QStringList links;
+    for (QTextBlock block = doc.begin(); block.isValid(); block = block.next()) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+            const QTextFragment fragment = it.fragment();
+            if (fragment.isValid() && fragment.charFormat().isAnchor()) links << fragment.charFormat().anchorHref();
+        }
+    }
+    QCOMPARE(links, QStringList{QStringLiteral("https://example.org/a?x=1&y=2")});
 }

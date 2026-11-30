@@ -88,16 +88,6 @@ using MillisecondsDouble = std::chrono::duration<double, std::chrono::millisecon
 
 /**
  * DEPRECATED
- * Use either ClockType::now() or Now<TimePointType>() if a cast is needed.
- * ClockType is
- * - SteadyClock/std::chrono::steady_clock for steady time
- * - SystemClock/std::chrono::system_clock for system time
- * - NodeClock                             for mockable system time
- */
-int64_t GetTime();
-
-/**
- * DEPRECATED
  * Use SetMockTime with chrono type
  *
  * @param[in] nMockTimeIn Time in seconds.
@@ -119,7 +109,14 @@ T Now()
 {
     return std::chrono::time_point_cast<typename T::duration>(T::clock::now());
 }
-/** DEPRECATED, see GetTime */
+/**
+ * DEPRECATED
+ * Use either ClockType::now() or Now<TimePointType>() if a cast is needed.
+ * ClockType is
+ * - SteadyClock/std::chrono::steady_clock for steady time
+ * - SystemClock/std::chrono::system_clock for system time
+ * - NodeClock                             for mockable system time
+ */
 template <typename T>
 T GetTime()
 {

@@ -306,6 +306,15 @@ BOOST_AUTO_TEST_CASE(script_standard_GetScriptFor_)
     result = GetScriptForDestination(CNoDestination());
     BOOST_CHECK(result == expected);
 
+    // A nonempty CNoDestination keeps its script: raw-transaction data outputs
+    // reach GetScriptForDestination this way, holding an OP_RETURN script.
+    const std::vector<unsigned char> data{0xde, 0xad, 0xbe, 0xef};
+    expected.clear();
+    expected << OP_RETURN << data;
+    result = GetScriptForDestination(CNoDestination{expected});
+    BOOST_CHECK(result == expected);
+    BOOST_CHECK_EQUAL(HexStr(result), "6a04deadbeef");
+
     // GetScriptForRawPubKey
     expected.clear();
     expected << ToByteVector(pubkeys[0]) << OP_CHECKSIG;

@@ -6,6 +6,7 @@
 #include <qt/vaultframe.h>
 
 #include <chainparams.h>
+#include <netbase.h>
 #include <node/interface_ui.h>
 #include <psqt.h>
 #include <qt/benchpanel.h>
@@ -25,6 +26,7 @@
 #include <interfaces/node.h>
 #include <util/fs.h>
 #include <util/fs_helpers.h>
+#include <util/strencodings.h>
 
 #include <cassert>
 #include <fstream>
@@ -41,6 +43,7 @@
 #include <QPushButton>
 #include <QSettings>
 #include <QStringList>
+#include <QUrl>
 #include <QVBoxLayout>
 
 VaultFrame::VaultFrame(const PlatformStyle* _platformStyle, QWidget* parent)
@@ -56,7 +59,7 @@ VaultFrame::VaultFrame(const PlatformStyle* _platformStyle, QWidget* parent)
     vaultFrameLayout->setContentsMargins(0,0,0,0);
     vaultFrameLayout->addWidget(vaultStack);
 
-    m_launch_page = new DesktopLaunchPage(platformStyle, Params().AssumedBlockchainSize(), Params().AssumedChainStateSize(), vaultStack);
+    m_launch_page = new DesktopLaunchPage(Params().AssumedBlockchainSize(), Params().AssumedChainStateSize(), vaultStack);
     connect(m_launch_page, &DesktopLaunchPage::vaultRequested, this, &VaultFrame::vaultRequested);
     connect(m_launch_page, &DesktopLaunchPage::backupRequested, this, &VaultFrame::backupVault);
     // Consensus on: the network page. Consensus off: the review page, which is
@@ -166,6 +169,7 @@ int VaultFrame::heightForWidth(int width) const
 
 void VaultFrame::setClientModel(ClientModel *_clientModel)
 {
+    if (clientModel) disconnect(clientModel, nullptr, this, nullptr);
     this->clientModel = _clientModel;
 
     m_mining_page->setSavedPayoutAddress(_clientModel
@@ -194,8 +198,7 @@ void VaultFrame::setClientModel(ClientModel *_clientModel)
             connect(m_mining_page, &MineMintPage::startRequested, m_mining_model, &MiningModel::start);
             connect(m_mining_page, &MineMintPage::startScriptRequested, m_mining_model, &MiningModel::startScript);
             connect(m_mining_page, &MineMintPage::stopRequested, m_mining_model, &MiningModel::stop);
-            connect(m_mining_page, &MineMintPage::newAddressRequested, this, [this] {
-                if (!m_mining_model) return;
+            connect(m_mining_page, &MineMintPage::newAddressRequested, m_mining_model, [this] {
                 refreshTopLevelMiningAddressHelper();
                 m_mining_page->setPayoutAddress(m_mining_model->freshPayoutAddress());
             });
@@ -238,7 +241,6 @@ void VaultFrame::setSyncState(ClientModel::SyncState sync_state, double progress
 
 void VaultFrame::setVaultRuntimeAvailable(bool available)
 {
-    m_vault_runtime_available = available;
     m_launch_page->setVaultRuntimeAvailable(available);
     m_no_vault_body->setText(available
         ? tr("Create a new vault or open an existing one from this desktop.")
@@ -316,22 +318,10 @@ void VaultFrame::removeVault(VaultModel* vault_model)
     if (was_current_widget && m_current_vault_view) {
         m_current_vault_view->setCurrentIndex(vaultView->currentIndex());
         vaultStack->setCurrentWidget(m_current_vault_view);
-    } else if (was_current_widget || !m_current_vault_view) {
+    } else if (was_current_widget) {
         gotoLaunchPage();
     }
     delete vaultView;
-    updateLaunchSummary();
-    refreshTopLevelMiningAddressHelper();
-}
-
-void VaultFrame::removeAllVaults()
-{
-    QMap<VaultModel*, VaultView*>::const_iterator i;
-    for (i = mapVaultViews.constBegin(); i != mapVaultViews.constEnd(); ++i)
-        vaultStack->removeWidget(i.value());
-    mapVaultViews.clear();
-    m_current_vault_view = nullptr;
-    gotoLaunchPage();
     updateLaunchSummary();
     refreshTopLevelMiningAddressHelper();
 }
@@ -457,9 +447,7 @@ void VaultFrame::gotoSendCoinsPage(QString addr)
         gotoVaultPage();
         return;
     }
-    QMap<VaultModel*, VaultView*>::const_iterator i;
-    for (i = mapVaultViews.constBegin(); i != mapVaultViews.constEnd(); ++i)
-        i.value()->gotoSendCoinsPage(addr);
+    vaultView->gotoSendCoinsPage(addr);
     vaultStack->setCurrentWidget(vaultView);
 }
 
@@ -490,7 +478,7 @@ void VaultFrame::gotoLoadPSQT(bool from_clipboard)
     std::vector<unsigned char> data;
 
     if (from_clipboard) {
-        std::string raw = QApplication::clipboard()->text().toStdString();
+        std::string raw = QApplication::clipboard()->text().trimmed().toStdString();
         auto result = DecodeBase64(raw);
         if (!result) {
             Q_EMIT message(tr("Error"), tr("Unable to decode PSQT from clipboard (invalid base64)"), CClientUIInterface::MSG_ERROR);
@@ -558,8 +546,11 @@ void VaultFrame::backupVault()
     VaultView *vaultView = currentVaultView();
     if (!vaultView) return;
     QPointer<VaultFrame> self{this};
-    vaultView->backupVault([self](bool recorded) {
-        if (self && recorded) self->refreshBackupState();
+    QPointer<VaultModel> backed_up_vault{currentVaultModel()};
+    vaultView->backupVault([self, backed_up_vault](bool recorded) {
+        if (self && recorded && backed_up_vault && self->mapVaultViews.contains(backed_up_vault.data())) {
+            self->refreshBackupState();
+        }
     });
 }
 
@@ -568,13 +559,6 @@ void VaultFrame::changePassphrase()
     VaultView *vaultView = currentVaultView();
     if (vaultView)
         vaultView->changePassphrase();
-}
-
-void VaultFrame::unlockVault()
-{
-    VaultView *vaultView = currentVaultView();
-    if (vaultView)
-        vaultView->unlockVault();
 }
 
 void VaultFrame::usedSendingAddresses()
@@ -759,13 +743,29 @@ void VaultFrame::addPeer(const QString& address)
         m_network_page->setAddPeerResult(tr("Consensus is not running, so there is nothing to connect."));
         return;
     }
-    // Accepted means queued for retrying, not connected: the connection manager dials
-    // added peers on its own schedule. Saying "connected" here would repeat the very
-    // mistake this panel exists to fix.
-    const bool added = clientModel->node().addNode(address.toStdString());
+    const std::string endpoint{address.toStdString()};
+    std::string host;
+    uint16_t port{0};
+    if (!SplitHostPort(endpoint, port, host) || host.empty()) {
+        m_network_page->setAddPeerResult(tr("Enter a valid peer address with an optional port."));
+        return;
+    }
+
+    // Check syntax without doing a DNS lookup on the GUI thread. The node
+    // resolves and dials the endpoint on its own schedule.
+    const bool numeric_or_special = LookupHost(host, /*fAllowLookup=*/false).has_value();
+    QUrl hostname;
+    hostname.setHost(QString::fromStdString(host), QUrl::StrictMode);
+    const bool requires_parsed_address = endpoint.starts_with('[') || host.find(':') != std::string::npos ||
+        host.ends_with(".onion") || host.ends_with(".b32.i2p");
+    if (!numeric_or_special && (requires_parsed_address || !hostname.isValid() || hostname.host().isEmpty())) {
+        m_network_page->setAddPeerResult(tr("Enter a valid peer address with an optional port."));
+        return;
+    }
+    const bool added = clientModel->node().addNode(endpoint);
     m_network_page->setAddPeerResult(added
         ? tr("Added %1. If it answers, the peer count changes within a minute or two.").arg(address)
-        : tr("%1 is already on the list of peers this node tries.").arg(address));
+        : tr("Could not add %1 to the peer list.").arg(address));
 }
 
 void VaultFrame::refreshTopLevelMiningAddressHelper()

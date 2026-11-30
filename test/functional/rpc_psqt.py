@@ -119,15 +119,19 @@ class PSQTTest(QuicksilverTestFramework):
         assert_raises_rpc_error(-4, f"Maximum transaction weight must be between {min_tx_weight} and {MAX_STANDARD_TX_WEIGHT}", self.nodes[0].vaultcreatefundedpsqt, [], dest_arg, 0, {"max_tx_weight": 0})
         assert_raises_rpc_error(-4, f"Maximum transaction weight must be between {min_tx_weight} and {MAX_STANDARD_TX_WEIGHT}", self.nodes[0].vaultcreatefundedpsqt, [], dest_arg, 0, {"max_tx_weight": MAX_STANDARD_TX_WEIGHT + 1})
 
-        # Base transaction vsize: version (4) + locktime (4) + input count (1) + witness overhead (1) = 10 vbytes
-        base_tx_vsize = 10
+        # Base transaction vsize: version (4) + locktime (4) + input count (1) = 9 vbytes, plus the per-transaction
+        # PoW tail every Quicksilver transaction carries: nAnchorHeight (4) + nPowNonce (4) + 42 nCycle edges (168)
+        # = 176 vbytes, none of it witness (F-714). The witness marker and flag are not here: selection counts them
+        # with the inputs, and only when an input spends a witness program.
+        base_tx_vsize = 9 + 176
         # One P2WPKH output vsize: outpoint (31 vbytes)
         p2wpkh_output_vsize = 31
         # 1 vbyte for output count
         output_count = 1
         tx_weight_without_inputs = (base_tx_vsize + output_count + p2wpkh_output_vsize) * WITNESS_SCALE_FACTOR
-        # min_tx_weight is greater than transaction weight without inputs
-        assert_greater_than(min_tx_weight, tx_weight_without_inputs)
+        # The PoW tail puts every transaction's weight without inputs above min_tx_weight, the policy floor
+        # the option is range-checked against (F-714).
+        assert_greater_than(tx_weight_without_inputs, min_tx_weight)
 
         # In order to test for when the passed max weight is less than the transaction weight without inputs
         # Define destination with two outputs.

@@ -27,6 +27,7 @@ private Q_SLOTS:
     void freeSpaceCautionNamesTheFullChainOnlyWhenThatIsTheRequirement();
     void pathUnderAnUnsearchableDirectoryIsReportedNotThrown();
     void chainSetOnlyInTheConfigFileSelectsTheProbedNetwork();
+    void firstRunQuestionComesFromTheSavedDataDirSetting();
     void pruneArgumentLocksTheChoiceAndNothingIsWritten();
 };
 
