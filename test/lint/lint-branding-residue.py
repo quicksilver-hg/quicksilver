@@ -92,6 +92,9 @@ ALLOW_CATEGORIES = {
         re.compile(r"in Bitcoin'?s serialization", re.IGNORECASE),
         re.compile(r"diverged from Bitcoin'?s serialization", re.IGNORECASE),
         re.compile(r"over ten fixed Bitcoin blocks", re.IGNORECASE),
+        # The 0.1.11 release notes (owner-signed) say where version 3 came from when
+        # removing it (F-718). One phrase, not a blanket allowance for the word.
+        re.compile(r"Version 3 carried Bitcoin'?s$", re.IGNORECASE),
     ],
     "GENESIS_PROVENANCE_TEXT": [
         re.compile(r"no Bitcoin-linked residue", re.IGNORECASE),

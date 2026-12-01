@@ -135,13 +135,17 @@ public:
         // uint256{"..."} inside the braced TrustAnchor list (C7595).
         // 17000: provisional, read 2026-11-16 (tip 18220).
         // 21000: the v0.1.10 release anchor, read 2026-11-30 (tip 21725).
+        // 21100: the v0.1.11 release anchor, read 2026-12-01 (tip 22178).
         const uint256 anchor_17000_hash{"ff79c0ed2df2c3156141aeb0fe507a0d616218fe5eef55d694fd172ac38c439e"};
         const uint256 anchor_17000_work{"0000000000000000000000000000000000000000000000000000000000020553"};
         const uint256 anchor_21000_hash{"323fa4c1cce8d1259c46fc1624fb2fb0b813fd41e2124eedf361f62d9dd77d72"};
         const uint256 anchor_21000_work{"000000000000000000000000000000000000000000000000000000000002a15c"};
+        const uint256 anchor_21100_hash{"5471da680201a4458b194a5ca4a178c8fa053cb3301f8d2a8980deada4fa1b05"};
+        const uint256 anchor_21100_work{"000000000000000000000000000000000000000000000000000000000002a43e"};
         SetTrustAnchors({
             {17000, anchor_17000_hash, anchor_17000_work},
             {21000, anchor_21000_hash, anchor_21000_work},
+            {21100, anchor_21100_hash, anchor_21100_work},
         });
 
         // The mainnet message prefix is the ASCII sequence HGQS.
@@ -200,12 +204,12 @@ public:
         fDefaultConsistencyChecks = false;
         m_is_mockable_chain = false;
 
-        // Data from RPC: getchaintxstats 4096 323fa4c1cce8d1259c46fc1624fb2fb0b813fd41e2124eedf361f62d9dd77d72
-        // height 21000
+        // Data from RPC: getchaintxstats 4096 5471da680201a4458b194a5ca4a178c8fa053cb3301f8d2a8980deada4fa1b05
+        // height 21100
         chainTxData = ChainTxData{
-            .nTime    = 1795807418,
-            .tx_count = 21024,
-            .dTxRate  = 0.003104893238973687,
+            .nTime    = 1795825984,
+            .tx_count = 21124,
+            .dTxRate  = 0.003115404595678137,
         };
     }
 };

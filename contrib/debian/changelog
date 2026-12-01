@@ -1,10 +1,14 @@
-quicksilver (0.1.11-1) UNRELEASED; urgency=low
+quicksilver (0.1.11-1) unstable; urgency=low
 
-  * Development series after the 0.1.10 release. Not a release: the 0.1.10 tag
-    is what a release build identifies itself as, and this tree carries work
-    that has not been tagged.
+  * Quicksilver 0.1.11: the first-run screen now offers Enable Consensus,
+    once for each network, and with Consensus off Home's Node panel is one
+    line with a Turn on Consensus… button; a block mined on a graphics card
+    now carries a time within about a minute of when it was found; version 3
+    transactions are no longer standard; and Alt+A on the Sign / Verify
+    message page now opens the address book.
+    Ubuntu 22.04, Ubuntu 24.04 and Windows x64, from public tag v0.1.11.
 
- -- The Quicksilver developers <quicksilver.maintainers@gmail.com>  Mon, 30 Nov 2026 00:00:00 +0000
+ -- The Quicksilver developers <quicksilver.maintainers@gmail.com>  Tue, 01 Dec 2026 11:00:00 -0500
 
 quicksilver (0.1.10-1) unstable; urgency=low
 

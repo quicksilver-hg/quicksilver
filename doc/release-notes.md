@@ -49,6 +49,41 @@ Notable changes
   node that cannot reach Tor needs an explicit peer configured with `-addnode`,
   `-connect`, or `-seednode`; see `doc/bootstrapping.md`.
 
+Changes in 0.1.11
+=================
+
+- The first-run screen now offers an **Enable Consensus** box beside the
+  storage choices. It starts unticked: leave it and no node starts, as
+  before. Tick it and the node starts as soon as the desktop opens. The
+  screen now gives the storage cost once, as first-year growth: "If you
+  enable Consensus, it also keeps a copy of the Quicksilver blockchain
+  there: about 2 GB in the first year (1 GB of block data and 1 GB of chain
+  state), growing after that."
+- Each network now asks its own question. The first visit to the public
+  test network or the sandbox, from Network or with `-chain`, shows the
+  first-run screen for that network. The data folder is shown locked there:
+  "This folder is shared by all networks and can only be changed on first
+  run." Once a network's choice is made, switching to it no longer asks.
+- With Consensus off, Home's Node panel is now one line, "Consensus is off.
+  The vault keeps your keys and addresses but can't see incoming payments or
+  send.", and a **Turn on Consensus…** button that opens the Consensus page.
+  That page is shorter and is now the only place the full cost is given.
+- A block mined on a graphics card now carries a time within about a minute
+  of when it was found. Before, the miner set the time once per search
+  window of 4096 graphs, which on a card lasts one to two and a half hours,
+  so a block could carry a time long before it was found. The miner now
+  sizes each window to about one minute from its measured rate and refreshes
+  the time before each one. With several cards, each window is split evenly
+  between them.
+- Version 3 transactions are no longer standard. Version 3 carried Bitcoin's
+  TRUC relay rules, which exist for fee bumping; Quicksilver has no fees and
+  the vault builds only version 2. A version 3 transaction is now refused
+  for relay with the reason `version`, and `quicksilver-tx nversion=3` is
+  refused. Consensus is unchanged: a block may still contain one.
+- On the Sign / Verify message page, Alt+A now opens the address book. It
+  did nothing before, because "Clear All" used the same key. "Clear All" no
+  longer has a shortcut, as on the Transfer page.
+
 Changes in 0.1.10
 =================
 
