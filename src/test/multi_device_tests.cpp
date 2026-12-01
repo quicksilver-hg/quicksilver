@@ -444,14 +444,17 @@ BOOST_AUTO_TEST_CASE(blocks_never_overlap_and_cover_the_budget)
         auto launches = Launches(argv);
         std::sort(launches.begin(), launches.end(), [](const auto& x, const auto& y) { return x.start < y.start; });
         BOOST_REQUIRE(!launches.empty());
+        // Each block is the budget over the two cards, capped at BLOCK (F-706):
+        // 197 moves in 64-graph blocks, 70 in two 35-graph blocks.
+        const uint32_t block = std::min<uint32_t>(BLOCK, (budget + 1) / 2);
         uint64_t expected{start};
         uint64_t covered{0};
         for (size_t i{0}; i < launches.size(); ++i) {
             const auto& launch = launches[i];
             BOOST_CHECK_EQUAL(launch.start, expected);
             const uint32_t expected_attempts = i + 1 == launches.size()
-                ? (budget % 64 == 0 ? 64 : budget % 64)
-                : 64;
+                ? (budget % block == 0 ? block : budget % block)
+                : block;
             BOOST_CHECK_EQUAL(launch.attempts, expected_attempts);
             expected += launch.attempts;
             covered += launch.attempts;
@@ -459,6 +462,67 @@ BOOST_AUTO_TEST_CASE(blocks_never_overlap_and_cover_the_budget)
         BOOST_CHECK_EQUAL(covered, budget);
         BOOST_CHECK_EQUAL(expected, uint64_t{start} + budget);
     }
+}
+
+// F-706: a window is about a minute of the box's rate, often fewer graphs than
+// one 64-graph block. Handed out in fixed blocks, all of it went to whichever
+// card claimed first and the other idled for the whole window. Each card waits
+// in its first launch until the other has launched, so the case asserts the
+// split, not how the two workers raced.
+BOOST_AUTO_TEST_CASE(small_window_is_split_across_the_cards)
+{
+    Fixture f;
+    const std::string released_a = FreshPath(f, "qs-multi-split-a");
+    const std::string released_b = FreshPath(f, "qs-multi-split-b");
+    const std::string argv = f.Configure("await " + released_a + "\nexit 0\n",
+                                         "await " + released_b + "\nexit 0\n");
+    ReleaseAfterLaunches release_a{argv, DEVICE_B, 1, released_a};
+    ReleaseAfterLaunches release_b{argv, DEVICE_A, 1, released_b};
+    const std::vector<unsigned char> pre(64, 0xCD);
+    constexpr uint32_t START{11};
+    constexpr uint32_t BUDGET{25};
+    cuckatoo::Cycle cycle{}; uint32_t nonce{0};
+    cuckatoo::GpuSolveStatus status{};
+    BOOST_CHECK(!Solve(pre, START, BUDGET, cycle, nonce, {}, {}, {}, false, &status));
+    auto launches = Launches(argv);
+    std::sort(launches.begin(), launches.end(), [](const auto& x, const auto& y) { return x.start < y.start; });
+    uint64_t expected{START};
+    uint32_t a{0}, b{0};
+    for (const auto& launch : launches) {
+        BOOST_CHECK_EQUAL(launch.start, expected);  // no gap, no overlap
+        expected += launch.attempts;
+        (launch.device == DEVICE_A ? a : b) += launch.attempts;
+    }
+    BOOST_CHECK_EQUAL(expected, uint64_t{START} + BUDGET);  // every nonce exactly once
+    BOOST_CHECK_GT(a, 0U);
+    BOOST_CHECK_GT(b, 0U);
+    BOOST_CHECK_LE(a, 13U);
+    BOOST_CHECK_LE(b, 13U);
+    for (const auto& row : cuckatoo::GetGpuDeviceStats()) {
+        BOOST_CHECK_MESSAGE(row.state != cuckatoo::GpuDeviceState::kFaulted, row.device << " faulted");
+    }
+}
+
+// A full window (MAX_WINDOW_GRAPHS in mining_service.cpp) still moves in
+// 64-graph blocks, as every window did before F-706.
+BOOST_AUTO_TEST_CASE(full_window_keeps_64_graph_blocks)
+{
+    Fixture f;
+    const std::string argv = f.Configure("exit 0\n", "exit 0\n");
+    const std::vector<unsigned char> pre(64, 0xCD);
+    constexpr uint32_t BUDGET{4096};
+    cuckatoo::Cycle cycle{}; uint32_t nonce{0};
+    BOOST_CHECK(!Solve(pre, 0, BUDGET, cycle, nonce));
+    auto launches = Launches(argv);
+    std::sort(launches.begin(), launches.end(), [](const auto& x, const auto& y) { return x.start < y.start; });
+    BOOST_CHECK_EQUAL(launches.size(), BUDGET / BLOCK);
+    uint64_t expected{0};
+    for (const auto& launch : launches) {
+        BOOST_CHECK_EQUAL(launch.start, expected);
+        BOOST_CHECK_EQUAL(launch.attempts, BLOCK);
+        expected += launch.attempts;
+    }
+    BOOST_CHECK_EQUAL(expected, uint64_t{BUDGET});
 }
 
 BOOST_AUTO_TEST_CASE(faster_card_takes_more_blocks)

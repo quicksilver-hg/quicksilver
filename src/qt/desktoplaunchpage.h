@@ -41,9 +41,9 @@ class DesktopLaunchPage : public QWidget
     Q_OBJECT
 
 public:
-    //! Storage sizes are injected rather than read from Params() so this screen can be
-    //! tested at the figures a mainnet user actually sees; the Qt suite runs on sandbox,
-    //! where both are zero. Same reason Intro takes them. See doc/design/chain-storage.md.
+    //! Home quotes no storage figure: with Consensus off the Node panel says what the
+    //! vault lacks and opens the cost page, which alone holds the cost (F-720). The two
+    //! sizes are no longer read; the signature stays for the callers that pass them.
     explicit DesktopLaunchPage(uint64_t blockchain_size_gb, uint64_t chain_state_size_gb, QWidget* parent);
     ~DesktopLaunchPage() override;
 
@@ -115,9 +115,6 @@ private:
     //! The Last block value, aged from m_last_block_time to now.
     void refreshLastBlockAge();
     QDateTime now() const { return m_now ? m_now() : QDateTime::currentDateTime(); }
-
-    const uint64_t m_blockchain_size_gb;
-    const uint64_t m_chain_state_size_gb;
 
     // Ledger panel.
     QFrame* m_ledger{nullptr};

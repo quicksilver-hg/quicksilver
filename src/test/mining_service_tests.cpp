@@ -1846,4 +1846,243 @@ BOOST_AUTO_TEST_CASE(mining_status_poll_does_not_rediscover)
     BOOST_CHECK_EQUAL(listings, 1U);
 }
 
+// F-706: mining windows sized to about WINDOW_TARGET_SECONDS of the measured rate.
+// Every case runs on mock time. A fake solver at a fixed mock rate moves both the
+// node clock (which UpdateTime stamps into the header) and the mockable steady
+// clock (the miner's attempt rate and window cap), so no case waits on a real clock
+// except to watch the worker reach a state.
+namespace {
+struct MinerMockClocks {
+    std::chrono::milliseconds steady{std::chrono::seconds{1'000'000}};
+    MinerMockClocks() { MockableSteadyClock::SetMockTime(steady); }
+    ~MinerMockClocks() { MockableSteadyClock::ClearMockTime(); }
+    MinerMockClocks(const MinerMockClocks&) = delete;
+    MinerMockClocks& operator=(const MinerMockClocks&) = delete;
+    //! Called only from the worker thread, inside the fake solver.
+    void Advance(std::chrono::milliseconds by)
+    {
+        const auto node_before{std::chrono::duration_cast<std::chrono::seconds>(steady)};
+        steady += by;
+        MockableSteadyClock::SetMockTime(steady);
+        const auto node_step{std::chrono::duration_cast<std::chrono::seconds>(steady) - node_before};
+        if (node_step.count() > 0) SetMockTime(GetMockTime() + node_step);
+    }
+};
+
+//! What the fake solver saw, one entry per window.
+struct WindowLog {
+    std::mutex mutex;
+    std::vector<uint64_t> budgets;
+    std::vector<uint32_t> start_nonces;
+    std::vector<uint256> parents;
+    size_t Count()
+    {
+        std::lock_guard lock{mutex};
+        return budgets.size();
+    }
+};
+
+//! Hold the worker in this window until Stop(); for a case that has seen enough.
+bool HoldUntilAbandoned(const std::function<bool()>& abandon, cuckatoo::GpuSolveStatus* out_status)
+{
+    while (!abandon()) std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    if (out_status) *out_status = cuckatoo::GpuSolveStatus::kCancelled;
+    return false;
+}
+
+//! A solver at a fixed mock rate that finds nothing: each graph costs `per_graph`
+//! of mock time and fires on_attempt, as the real solver's progress callback does.
+//! After `windows` windows it holds until Stop().
+MiningService::SolveFn FixedRateNoCycleSolver(MinerMockClocks& clocks, WindowLog& log,
+                                              std::chrono::milliseconds per_graph, size_t windows)
+{
+    return [&clocks, &log, per_graph, windows](ChainstateManager&, CBlock& block, uint64_t& max_tries, bool,
+                                               const std::function<bool()>& abandon, const std::function<void()>& on_attempt,
+                                               cuckatoo::GpuSolveStatus* out_status, std::vector<cuckatoo::GpuDeviceFault>*) {
+        bool enough;
+        {
+            std::lock_guard lock{log.mutex};
+            enough = log.budgets.size() >= windows;
+            if (!enough) {
+                log.budgets.push_back(max_tries);
+                log.start_nonces.push_back(block.nNonce);
+                log.parents.push_back(block.hashPrevBlock);
+            }
+        }
+        // Outside the lock: the test thread reads the log while this holds.
+        if (enough) return HoldUntilAbandoned(abandon, out_status);
+        for (uint64_t graph = 0; graph < max_tries; ++graph) {
+            if (abandon()) {
+                if (out_status) *out_status = cuckatoo::GpuSolveStatus::kCancelled;
+                return false;
+            }
+            clocks.Advance(per_graph);
+            on_attempt();
+        }
+        block.nNonce += static_cast<uint32_t>(max_tries);
+        if (out_status) *out_status = cuckatoo::GpuSolveStatus::kNoCycle;
+        return false;
+    };
+}
+
+std::vector<uint64_t> RunFixedRateWindows(ChainstateManager& chainman, interfaces::Mining& mining, const CScript& payout,
+                                          std::chrono::milliseconds per_graph, size_t windows)
+{
+    MinerMockClocks clocks;
+    WindowLog log;
+    MiningService svc(chainman, mining);
+    svc.SetSolveFunctionForTesting(FixedRateNoCycleSolver(clocks, log, per_graph, windows));
+    BOOST_REQUIRE(svc.Start(payout, "test-payout"));
+    BOOST_CHECK(WaitUntil([&] { return log.Count() >= windows; }, std::chrono::seconds{30}));
+    svc.Stop();
+    std::lock_guard lock{log.mutex};
+    return log.budgets;
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(window_budget_follows_rate)
+{
+    auto mining = interfaces::MakeMining(m_node);
+    BOOST_REQUIRE(mining);
+    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+
+    // 0.5 graphs/s (2 s per graph, the E28 order of one card): once the rate
+    // window holds a full AttemptRateWindow::WINDOW_SECONDS of attempts, every
+    // window is 0.5 * 60 = 30 graphs. That is from window 3 on (136 s in);
+    // windows 0-2 are the first-window budget and windows sized from a shorter
+    // sample.
+    const auto slow{RunFixedRateWindows(*m_node.chainman, *mining, payout, std::chrono::milliseconds{2000}, 10)};
+    BOOST_REQUIRE_EQUAL(slow.size(), 10U);
+    for (size_t i = 3; i < slow.size(); ++i) BOOST_CHECK_EQUAL(slow[i], 30U);
+
+    // 100 graphs/s: 6000 graphs would last 60 s, so the window stops at the
+    // ceiling, which is the pre-F-706 window size.
+    const auto fast{RunFixedRateWindows(*m_node.chainman, *mining, payout, std::chrono::milliseconds{10}, 6)};
+    BOOST_REQUIRE_EQUAL(fast.size(), 6U);
+    for (const uint64_t budget : fast) BOOST_CHECK_LE(budget, 4096U);
+    BOOST_CHECK_EQUAL(fast.back(), 4096U);
+}
+
+BOOST_AUTO_TEST_CASE(first_window_uses_small_budget)
+{
+    auto mining = interfaces::MakeMining(m_node);
+    BOOST_REQUIRE(mining);
+    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+
+    // No attempt has been recorded when the first window is sized: no rate yet.
+    const auto budgets{RunFixedRateWindows(*m_node.chainman, *mining, payout, std::chrono::milliseconds{2000}, 1)};
+    BOOST_REQUIRE_EQUAL(budgets.size(), 1U);
+    BOOST_CHECK_EQUAL(budgets[0], node::FIRST_WINDOW_GRAPHS);
+}
+
+BOOST_AUTO_TEST_CASE(mined_block_time_is_within_target)
+{
+    // F-706's defect: the header time is stamped when a window starts. A card at
+    // 0.5 graphs/s that finds its cycle on the 200th graph finds it ~400 s after
+    // the first window began; at 4096-graph windows the block carried that start.
+    auto mining = interfaces::MakeMining(m_node);
+    BOOST_REQUIRE(mining);
+    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    const int start_height{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Height())};
+
+    MinerMockClocks clocks;
+    // Touched only by the worker thread, and read here after Stop() joins it.
+    uint64_t graphs{0};
+    std::optional<int64_t> found_at;
+    MiningService svc(*m_node.chainman, *mining);
+    svc.SetSolveFunctionForTesting(
+        [&](ChainstateManager& chainman, CBlock& block, uint64_t& max_tries, bool cpu_fallback,
+            const std::function<bool()>& abandon, const std::function<void()>& on_attempt,
+            cuckatoo::GpuSolveStatus* out_status, std::vector<cuckatoo::GpuDeviceFault>* out_faults) {
+            if (found_at) return HoldUntilAbandoned(abandon, out_status);
+            for (uint64_t graph = 0; graph < max_tries; ++graph) {
+                if (abandon()) {
+                    if (out_status) *out_status = cuckatoo::GpuSolveStatus::kCancelled;
+                    return false;
+                }
+                clocks.Advance(std::chrono::milliseconds{2000});
+                on_attempt();
+                if (++graphs == 200) {
+                    found_at = GetTime<std::chrono::seconds>().count();
+                    // The cycle itself: sandbox's proof takes no solver and no time.
+                    return node::SolveBlockPoW(chainman, block, max_tries, cpu_fallback, abandon, on_attempt,
+                                               out_status, out_faults);
+                }
+            }
+            block.nNonce += static_cast<uint32_t>(max_tries);
+            if (out_status) *out_status = cuckatoo::GpuSolveStatus::kNoCycle;
+            return false;
+        });
+    BOOST_REQUIRE(svc.Start(payout, "test-payout"));
+    BOOST_REQUIRE(WaitUntil([&] { return svc.GetStatus().blocks_found >= 1; }, std::chrono::seconds{30}));
+    svc.Stop();
+
+    const CBlockIndex* mined{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain()[start_height + 1])};
+    BOOST_REQUIRE(mined);
+    const int64_t found{found_at.value_or(0)};
+    BOOST_REQUIRE_GT(found, 0);
+    BOOST_CHECK_LE(mined->GetBlockTime(), found);
+    BOOST_CHECK_GE(mined->GetBlockTime(), found - node::WINDOW_TARGET_SECONDS);
+}
+
+BOOST_AUTO_TEST_CASE(stalled_window_ends_at_cap)
+{
+    // A card that stops reporting progress inside a window: the window ends at
+    // WINDOW_CAP_SECONDS of mock time, and the next window runs on the same
+    // template. Not a tip wait, not a template rebuild, not a stop.
+    auto mining = interfaces::MakeMining(m_node);
+    BOOST_REQUIRE(mining);
+    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+
+    constexpr uint32_t window_one_nonce_marker{0x7706'0001};
+    constexpr std::chrono::seconds stall_bound{1000};
+    MinerMockClocks clocks;
+    WindowLog log;
+    std::optional<std::chrono::milliseconds> capped_after;
+    MiningService svc(*m_node.chainman, *mining);
+    svc.SetSolveFunctionForTesting(
+        [&](ChainstateManager&, CBlock& block, uint64_t& max_tries, bool,
+            const std::function<bool()>& abandon, const std::function<void()>&,
+            cuckatoo::GpuSolveStatus* out_status, std::vector<cuckatoo::GpuDeviceFault>*) {
+            size_t window;
+            {
+                std::lock_guard lock{log.mutex};
+                window = log.budgets.size();
+                log.budgets.push_back(max_tries);
+                log.start_nonces.push_back(block.nNonce);
+                log.parents.push_back(block.hashPrevBlock);
+            }
+            if (window > 0) return HoldUntilAbandoned(abandon, out_status);
+            // Window one: no progress at all, one mock second at a time.
+            const auto began{clocks.steady};
+            while (clocks.steady - began < stall_bound) {
+                clocks.Advance(std::chrono::seconds{1});
+                if (abandon()) {
+                    std::lock_guard lock{log.mutex};
+                    capped_after = clocks.steady - began;
+                    break;
+                }
+            }
+            block.nNonce = window_one_nonce_marker;
+            // What GpuSolveBytes reports for a helper the abandon predicate killed.
+            if (out_status) *out_status = cuckatoo::GpuSolveStatus::kCancelled;
+            return false;
+        });
+    BOOST_REQUIRE(svc.Start(payout, "test-payout"));
+    BOOST_CHECK(WaitUntil([&] { return log.Count() >= 2; }, std::chrono::seconds{30}));
+    const bool active_in_window_two{svc.IsActive()};
+    const MiningStatus status{svc.GetStatus()};
+    svc.Stop();
+
+    std::lock_guard lock{log.mutex};
+    BOOST_REQUIRE(capped_after.has_value());
+    BOOST_CHECK_EQUAL(capped_after->count(), std::chrono::milliseconds{std::chrono::seconds{node::WINDOW_CAP_SECONDS}}.count());
+    BOOST_REQUIRE_GE(log.budgets.size(), 2U);
+    // The same template: a rebuild would start window two at a fresh nonce.
+    BOOST_CHECK_EQUAL(log.start_nonces[1], window_one_nonce_marker);
+    BOOST_CHECK(log.parents[1] == log.parents[0]);
+    BOOST_CHECK(active_in_window_two);
+    BOOST_CHECK(status.solver_ok);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

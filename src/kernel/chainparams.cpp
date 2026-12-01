@@ -152,12 +152,14 @@ public:
         nDefaultPort = 9555;
         m_onion_service_port = 9556;  // RPC is 9554, so P2P+1 is free here
         nPruneAfterHeight = 20000;
-        // Quicksilver: these are FIRST-YEAR growth figures, not a snapshot of a chain
-        // that already exists — this chain starts at height 0, so a snapshot would be
-        // zero and would tell a prospective operator nothing about the commitment they
-        // are taking on. Measured at the honest 2-output traffic shape in M5
-        // (tools/calibration/m5-disk-cost): 1,217,399 blocks+undo bytes and 244,224
-        // chainstate bytes per block, at 288 blocks/day. See doc/design/chain-storage.md.
+        // Quicksilver: these are FIRST-YEAR growth figures (GB of block data, GB of
+        // chain state), not a snapshot and not capacity. They are an estimate from the
+        // measured chain, which grows by about 0.07 GB a year, plus a margin (F-601,
+        // measured 2026-11-10). The desktop quotes them as storage "in the first year"
+        // and sums them; it never hard-codes a figure. The full-traffic capacity, about
+        // 128 GB of block data and 26 GB of chain state a year (M5,
+        // tools/calibration/m5-disk-cost), stays the design ceiling, not this value.
+        // See doc/design/chain-storage.md.
         m_assumed_blockchain_size = 1;
         m_assumed_chain_state_size = 1;
 

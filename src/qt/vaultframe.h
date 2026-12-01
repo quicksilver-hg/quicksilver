@@ -34,6 +34,10 @@ QT_END_NAMESPACE
 
 //! Per-network QSettings key. QSettings() is already named for the network.
 inline constexpr char CONSENSUS_ENABLED_SETTING[] = "Desktop/ConsensusEnabled";
+//! Per network, like CONSENSUS_ENABLED_SETTING: this network's Consensus question has
+//! been answered, on the first-run dialog or on Home, either way (F-720). An absent
+//! CONSENSUS_ENABLED_SETTING cannot tell "declined" from "never asked".
+inline constexpr char CONSENSUS_CHOICE_MADE_SETTING[] = "Desktop/ConsensusChoiceMade";
 
 /**
  * A container for embedding all vault-related
@@ -137,7 +141,6 @@ private:
     void refreshBackupState();
     void updateConsensusState();
     void setConsensusEnabled(bool enabled);
-    void acceptConsensusAndShowStatus();
     void refreshNetworkPage();
     void refreshTopLevelMiningAddressHelper();
     //! Push the connection count to every surface that has to distinguish an isolated
@@ -159,6 +162,10 @@ public:
      * has started it, which is the state a failed start already leaves behind.
      */
     void revertConsensusOptIn() { setConsensusEnabled(false); }
+
+    /** Home's Enable: save the opt-in and show the network page. The window then starts
+     *  Consensus, or says why it cannot. Also the route a first-run opt-in takes (F-720). */
+    void acceptConsensusAndShowStatus();
 
 public Q_SLOTS:
     /** Switch to the desktop launch page */

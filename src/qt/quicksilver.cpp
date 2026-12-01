@@ -325,7 +325,8 @@ static int qt_argc = 1;
 static const char* qt_argv = "quicksilver";
 
 QuicksilverApplication::QuicksilverApplication()
-    : QApplication(qt_argc, const_cast<char**>(&qt_argv))
+    : QApplication(qt_argc, const_cast<char**>(&qt_argv)),
+      m_tor_locator{tor::LocateBundledTor}
 {
     // Qt runs setlocale(LC_ALL, "") on initialization.
     RegisterMetaTypes();
@@ -391,10 +392,12 @@ void QuicksilverApplication::createWindow(const NetworkStyle *networkStyle)
     pollShutdownTimer = nullptr;
     delete window;
     window = nullptr;
+    // A new window has not been shown yet.
+    m_window_shown = false;
     window = new QuicksilverGUI(node(), platformStyle, networkStyle, nullptr);
     if (optionsModel) window->setOptionsModel(optionsModel);
 #ifdef ENABLE_VAULT
-    window->setConsensusPreflight([] { return ConsensusTorAvailable(gArgs, tor::LocateBundledTor); });
+    window->setConsensusPreflight([this] { return ConsensusTorAvailable(gArgs, m_tor_locator); });
 #endif
     connect(window, &QuicksilverGUI::quitRequested, this, &QuicksilverApplication::requestShutdown);
     connect(window, &QuicksilverGUI::consensusActivationRequested, this, &QuicksilverApplication::requestInitialize);
@@ -538,6 +541,38 @@ void QuicksilverApplication::InitPruneSetting(int64_t prune_MiB)
     optionsModel->SetPruneTargetGB(PruneMiBtoGB(prune_MiB));
 }
 
+void QuicksilverApplication::InitConsensusChoice(bool enabled)
+{
+    QSettings settings;
+    settings.setValue(QLatin1String(CONSENSUS_CHOICE_MADE_SETTING), true);
+    // Never true here: see startDesktop.
+    if (!enabled) settings.setValue(QLatin1String(CONSENSUS_ENABLED_SETTING), false);
+}
+
+bool QuicksilverApplication::consensusEnabledAtLaunch(const std::optional<bool>& intro_consensus_choice)
+{
+    // The dialog asks only while the network's choice is not made, or after
+    // -resetguisettings, whose reset clears the saved opt-in this read would see.
+    if (intro_consensus_choice) return false;
+    return ConsensusEnabledOnThisDesktop();
+}
+
+bool QuicksilverApplication::startDesktop(bool consensus_enabled, [[maybe_unused]] const std::optional<bool>& intro_consensus_choice)
+{
+    if (consensus_enabled) {
+        // A dialog with detailed error will have been shown by InitError()
+        return startPersistedConsensus();
+    }
+    showWindow();
+#ifdef ENABLE_VAULT
+    // Ticked on the first-run dialog: the same route as Home's Enable, so the Tor
+    // pre-check, the vault handover and a failed start behave as they do there,
+    // and the desktop stays open whatever happens (F-720).
+    if (intro_consensus_choice.value_or(false) && window) window->enableConsensusFromIntro();
+#endif // ENABLE_VAULT
+    return true;
+}
+
 bool QuicksilverApplication::consensusTorAvailableForTesting(const ArgsManager& args, const TorLocator& locate)
 {
     return ConsensusTorAvailable(args, locate);
@@ -560,8 +595,9 @@ bool QuicksilverApplication::startVaultOnlyLogging()
 
 bool QuicksilverApplication::startPersistedConsensus()
 {
+    ++m_persisted_consensus_starts;
 #ifdef ENABLE_VAULT
-    if (window && LaunchOpensVaultOnly(gArgs, tor::LocateBundledTor)) {
+    if (window && LaunchOpensVaultOnly(gArgs, m_tor_locator)) {
         // baseInitialize() left the vault and the logger to AppInitMain because
         // consensus was on; nothing will start them now, so the desktop does.
         delete m_splash;
@@ -1083,8 +1119,11 @@ int GuiMain(int argc, char* argv[])
     // Intro dialog prune configuration; unset when no choice was offered because the
     // data directory already holds a chain, in which case its storage policy stands.
     std::optional<int64_t> prune_MiB;
+    // The dialog's Enable Consensus box; unset when it was not offered because this
+    // network's choice is already made (F-720).
+    std::optional<bool> consensus_choice;
     // Gracefully exit if the user cancels
-    if (!Intro::showIfNeeded(did_show_intro, prune_MiB)) return EXIT_SUCCESS;
+    if (!Intro::showIfNeeded(did_show_intro, prune_MiB, consensus_choice)) return EXIT_SUCCESS;
 
     /// 6-7. Parse quicksilver.conf, determine network, switch to network specific
     /// options, and create datadir and settings.json.
@@ -1150,7 +1189,8 @@ int GuiMain(int argc, char* argv[])
     app.parameterSetup();
     GUIUtil::LogQtInfo();
 
-    const bool consensus_enabled = ConsensusEnabledOnThisDesktop();
+    // False for an opt-in just made on the dialog: that one starts in session.
+    const bool consensus_enabled = QuicksilverApplication::consensusEnabledAtLaunch(consensus_choice);
     if (consensus_enabled && gArgs.GetBoolArg("-splash", DEFAULT_SPLASHSCREEN) && !gArgs.GetBoolArg("-min", false))
         app.createSplashScreen(networkStyle.data());
 
@@ -1165,6 +1205,9 @@ int GuiMain(int argc, char* argv[])
         // Store intro dialog settings other than datadir (network specific)
         app.InitPruneSetting(*prune_MiB);
     }
+    if (did_show_intro && consensus_choice) {
+        app.InitConsensusChoice(*consensus_choice);
+    }
 
     try
     {
@@ -1173,12 +1216,7 @@ int GuiMain(int argc, char* argv[])
         // This is acceptable because this function only contains steps that are quick to execute,
         // so the GUI thread won't be held up.
         if (app.baseInitialize()) {
-            if (consensus_enabled) {
-                // A dialog with detailed error will have been shown by InitError()
-                if (!app.startPersistedConsensus()) return EXIT_FAILURE;
-            } else {
-                app.showWindow();
-            }
+            if (!app.startDesktop(consensus_enabled, consensus_choice)) return EXIT_FAILURE;
 #if defined(Q_OS_WIN)
             WinShutdownMonitor::registerShutdownBlockReason(QObject::tr("%1 didn't yet exit safely…").arg(CLIENT_NAME), (HWND)app.getMainWinId());
 #endif

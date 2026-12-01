@@ -86,6 +86,12 @@ public:
     /** Consensus was not started because the Tor it needs was not found (F-441). */
     void markConsensusTorMissing();
     /**
+     * Enable Consensus as ticked on the first-run dialog, through Home's Enable route
+     * (VaultFrame::acceptConsensusAndShowStatus): one path, so the Tor pre-check, the
+     * vault handover and a failed start behave as they do on Home (F-720).
+     */
+    void enableConsensusFromIntro();
+    /**
      * Asked before consensus is started from this window; false refuses the
      * start, before an open vault is handed over, and shows why. Unset: proceed.
      */

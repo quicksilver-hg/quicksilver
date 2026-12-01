@@ -118,10 +118,10 @@ static constexpr unsigned int STANDARD_LOCKTIME_VERIFY_FLAGS{LOCKTIME_VERIFY_SEQ
 
 bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_datacarrier_bytes, TxoutType& whichType);
 
-// Changing the default transaction version requires a two step process: first
-// adapting relay policy by bumping TX_MAX_STANDARD_VERSION, and then later
-// allowing the new transaction version in the vault/RPC.
-static constexpr decltype(CTransaction::version) TX_MAX_STANDARD_VERSION{3};
+// Relay accepts transaction versions 1 and 2; the vault builds version 2
+// (CTransaction::CURRENT_VERSION). Version 3 (TRUC, a fee-bumping relay policy)
+// is not standard: Quicksilver has no fees and removed it (F-718).
+static constexpr decltype(CTransaction::version) TX_MAX_STANDARD_VERSION{2};
 
 /**
 * Check for standard transaction types

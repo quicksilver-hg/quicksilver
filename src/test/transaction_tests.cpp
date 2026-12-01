@@ -839,6 +839,11 @@ BOOST_AUTO_TEST_CASE(test_IsStandard)
     t.version = TX_MAX_STANDARD_VERSION + 1;
     CheckIsNotStandard(t, "version");
 
+    // F-718: version 3 (TRUC) is not standard. Quicksilver removed the TRUC
+    // relay policy; the vault builds version 2 and relay stops at it.
+    t.version = 3;
+    CheckIsNotStandard(t, "version");
+
     // Allowed version
     t.version = 1;
     CheckIsStandard(t);

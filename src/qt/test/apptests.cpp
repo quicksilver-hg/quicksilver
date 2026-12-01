@@ -20,6 +20,7 @@
 #include <qt/networkstyle.h>
 #include <qt/platformstyle.h>
 #include <qt/guiutil.h>
+#include <qt/intro.h>
 #include <qt/optionsdialog.h>
 #include <qt/optionsmodel.h>
 #include <qt/qvaluecombobox.h>
@@ -50,10 +51,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <sstream>
 #include <thread>
+#include <vector>
 
 #include <QAbstractButton>
 #include <QAction>
@@ -69,6 +72,7 @@
 #include <QSpinBox>
 #include <QSystemTrayIcon>
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QEvent>
 #include <QFrame>
 #include <QImage>
@@ -737,16 +741,12 @@ void TestModernShell(QuicksilverGUI* window)
     QVERIFY(launch->findChild<QFrame*>(QStringLiteral("launchMiningCard")));
     QLabel* launch_cost = launch->findChild<QLabel*>(QStringLiteral("desktopLaunchCostCopy"));
     QVERIFY(launch_cost);
-    // Sandbox publishes no storage estimate (chainparams.cpp) and this suite runs on
-    // sandbox, so VaultFrame passes those zeros to the page and it must use the approved
-    // copy instead of quoting zero growth. This still pins the wiring, which is what the
-    // pre-F-562 assertion was for: any nonzero reaching the page selects the measured
-    // sentence instead and fails this compare. The figures a real user reads are asserted
-    // in StorageCostsTests, at the chainparams figures injected. F-705 (owner,
-    // 2026-11-21): the desktop keeps the full chain by default, so this copy no longer
-    // says consensus "records up to 3 GB", which was the pruned figure.
-    const QString sandbox_cost_copy = QStringLiteral("Transfers require proof-of-work. Enabling consensus keeps the full chain by default. Pruning is an option that caps the block data at 4 GB. Without consensus, the vault keeps your keys and addresses but cannot see incoming payments or send.");
-    QCOMPARE(launch_cost->text(), sandbox_cost_copy);
+    // F-720 (owner-signed 2026-11-30, S5): Home's Node panel says what the vault lacks
+    // and quotes no cost; the cost page alone holds it. This replaces the F-705/F-611
+    // sandbox cost sentence (B2z + B3) this assertion pinned before.
+    QCOMPARE(launch_cost->text(), QStringLiteral("Consensus is off. The vault keeps your keys and addresses but can't see incoming payments or send."));
+    // S6.
+    QCOMPARE(launch->findChild<QPushButton*>(QStringLiteral("launchConsensusCardButton"))->text(), QStringLiteral("Turn on Consensus…"));
     QWidget* backup_panel = launch->findChild<QWidget*>(QStringLiteral("desktopLaunchBackupPanel"));
     QVERIFY(backup_panel);
     QVERIFY(backup_panel->isHidden());
@@ -769,22 +769,26 @@ void TestModernShell(QuicksilverGUI* window)
     QCOMPARE(vault_stack->currentWidget()->objectName(), QStringLiteral("consensusReviewPage"));
     QWidget* consensus_review = window->findChild<QWidget*>(QStringLiteral("consensusReviewPage"));
     QVERIFY(consensus_review);
-    QCOMPARE(consensus_review->findChild<QLabel*>(QStringLiteral("consensusReviewTitle"))->text(), QStringLiteral("Consensus is optional"));
-    QLabel* consensus_storage = consensus_review->findChild<QLabel*>(QStringLiteral("consensusStorageCostValue"));
-    QVERIFY(consensus_storage);
-    // The same network estimate must select the same copy on Consensus.
-    QCOMPARE(consensus_storage->text(), sandbox_cost_copy);
+    // F-720 (owner-signed 2026-11-30, S7) replaced C1-C8, which these assertions pinned:
+    // the title is the panel's "Consensus" (C1's "Consensus is optional" is gone), the
+    // storage row, C2's intro and C7's choice copy are folded into one paragraph, and
+    // the buttons read "Not now" / "Enable Consensus". This suite runs on sandbox, which
+    // publishes no estimate, so the paragraph carries the no-estimate sentence: any
+    // nonzero figure reaching the page would select the measured form and fail here.
+    QCOMPARE(consensus_review->findChild<QLabel*>(QStringLiteral("consensusReviewTitle"))->text(), QStringLiteral("Consensus"));
+    QVERIFY(consensus_review->findChild<QLabel*>(QStringLiteral("consensusReviewTitle"))->isHidden());
+    QVERIFY(!consensus_review->findChild<QLabel*>(QStringLiteral("consensusStorageCostValue")));
     QPushButton* consensus_decline = consensus_review->findChild<QPushButton*>(QStringLiteral("consensusDeclineButton"));
     QVERIFY(consensus_decline);
+    QCOMPARE(consensus_decline->text(), QStringLiteral("Not now"));
     QPushButton* consensus_continue = consensus_review->findChild<QPushButton*>(QStringLiteral("consensusContinueButton"));
     QVERIFY(consensus_continue);
-    QCOMPARE(consensus_continue->text(), QStringLiteral("Enable consensus"));
+    QCOMPARE(consensus_continue->text(), QStringLiteral("Enable Consensus"));
     // F-611 (owner, 2026-11-12): the page says what the vault cannot do without
-    // consensus, and G15 is decided (F5a): Enable consensus is the primary button.
+    // consensus, and G15 is decided (F5a): Enable Consensus is the primary button.
     QCOMPARE(consensus_review->findChild<QLabel*>(QStringLiteral("consensusReviewIntro"))->text(),
-             QStringLiteral("Consensus verifies the ledger on this computer. It uses the storage below and runs in the background. Without consensus, the vault keeps your keys and addresses but cannot see incoming payments or send."));
-    QCOMPARE(consensus_review->findChild<QLabel*>(QStringLiteral("consensusChoiceCopy"))->text(),
-             QStringLiteral("You can decline for now and enable it later from Home. Until you do, payments sent to this vault will not appear."));
+             QStringLiteral("Consensus verifies the blockchain on this computer and stays online in the background to sync with peers. The vault needs it to see incoming payments and to send; keys and addresses work without it. This network has no published storage estimate. The full blockchain is kept unless you turn on pruning, which caps block data at 4 GB."));
+    QVERIFY(consensus_review->findChild<QLabel*>(QStringLiteral("consensusChoiceCopy"))->isHidden());
     QCOMPARE(consensus_decline->property("class").toString(), QStringLiteral("secondaryActionButton"));
     QCOMPARE(consensus_continue->property("class").toString(), QStringLiteral("primaryActionButton"));
     consensus_continue->click();
@@ -1423,7 +1427,8 @@ void TestConsensusOptInMovesTheRail(interfaces::Node& node, const NetworkStyle* 
 
         QPushButton* consensus_continue = vault_stack->currentWidget()->findChild<QPushButton*>(QStringLiteral("consensusContinueButton"));
         QVERIFY(consensus_continue);
-        QCOMPARE(consensus_continue->text(), QStringLiteral("Enable consensus"));
+        // S7 (owner-signed 2026-11-30): "Enable Consensus", was "Enable consensus".
+        QCOMPARE(consensus_continue->text(), QStringLiteral("Enable Consensus"));
         consensus_continue->click();
         QCOMPARE(vault_stack->currentWidget()->objectName(), QStringLiteral("networkPage"));
         QVERIFY(network_action->isChecked());
@@ -2626,4 +2631,302 @@ void AppTests::headerHidesTheCurrentPagesButton()
     home->setChecked(true);
     QVERIFY(request->isVisible());
     QVERIFY(transfer->isVisible());
+}
+
+namespace {
+//! A bundled Tor that will start and cannot be found, for the consensus preflight
+//! (F-441) of the window QuicksilverApplication creates. The suite forces
+//! -listenonion=0; this puts it back on with -bundledtor=1 while it lives.
+struct NoTorForConsensus {
+    QuicksilverApplication& app;
+    explicit NoTorForConsensus(QuicksilverApplication& a) : app{a}
+    {
+        gArgs.ForceSetArg("-listenonion", "1");
+        gArgs.ForceSetArg("-bundledtor", "1");
+        app.setTorLocatorForTesting([](const fs::path&) { return std::optional<fs::path>{}; });
+    }
+    ~NoTorForConsensus()
+    {
+        app.setTorLocatorForTesting(tor::LocateBundledTor);
+        gArgs.ForceSetArg("-listenonion", "0");
+        gArgs.LockSettings([](common::Settings& s) { s.forced_settings.erase("bundledtor"); });
+    }
+};
+
+//! This network's Consensus keys, as a fresh network has them: absent.
+void ForgetConsensusChoice()
+{
+    QSettings settings;
+    settings.remove(QLatin1String(CONSENSUS_ENABLED_SETTING));
+    settings.remove(QLatin1String(CONSENSUS_CHOICE_MADE_SETTING));
+}
+} // namespace
+
+//! F-720, anti-goal: a Consensus ticked on the first-run dialog that fails to start
+//! (here, no Tor) must not end the app on its first run. It takes Home's in-session
+//! route: the window stays open vault-only and the opt-in is cleared.
+void AppTests::introOptInFailureKeepsDesktopOpen()
+{
+    struct ReleaseGuard {
+        AppTests* tests;
+        ~ReleaseGuard()
+        {
+            ForgetConsensusChoice();
+            tests->releaseConsensusOffWindow();
+        }
+    } release{this};
+    QuicksilverGUI* window = consensusOffWindow();
+    QVERIFY(window);
+    ForgetConsensusChoice();
+    NoTorForConsensus no_tor{m_app};
+    QuicksilverGUI* shown{nullptr};
+    const auto shown_connection = connect(&m_app, &QuicksilverApplication::windowShown, this, [&shown](QuicksilverGUI* w) { shown = w; });
+    QSignalSpy activation(window, &QuicksilverGUI::consensusActivationRequested);
+    QSignalSpy quit(window, &QuicksilverGUI::quitRequested);
+    QVERIFY(activation.isValid());
+    QVERIFY(quit.isValid());
+
+    const std::optional<bool> intro_choice{true};
+    m_app.InitConsensusChoice(*intro_choice);
+    QVERIFY(m_app.startDesktop(QuicksilverApplication::consensusEnabledAtLaunch(intro_choice), intro_choice));
+    disconnect(shown_connection);
+
+    QCOMPARE(shown, window);
+    QVERIFY(window->isVisible());
+    QCOMPARE(activation.count(), 0);
+    QCOMPARE(quit.count(), 0);
+    QVERIFY(!m_app.node().shutdownRequested());
+    QCOMPARE(QSettings().value(QLatin1String(CONSENSUS_ENABLED_SETTING), true).toBool(), false);
+    QVERIFY(QSettings().value(QLatin1String(CONSENSUS_CHOICE_MADE_SETTING)).toBool());
+    // The network page says why, as for Home's Enable without Tor.
+    auto* stack = window->findChild<QStackedWidget*>(QStringLiteral("vaultFrameStack"));
+    QVERIFY(stack);
+    QCOMPARE(stack->currentWidget()->objectName(), QStringLiteral("networkPage"));
+    QCOMPARE(stack->currentWidget()->findChild<QLabel*>(QStringLiteral("networkStatusValue"))->text(), QStringLiteral("Startup failed"));
+    window->hide();
+}
+
+//! F-720: the dialog's opt-in is never saved as Consensus on before the window
+//! shows, so the launch never takes startPersistedConsensus, the saved-opt-in path
+//! that exits when the node cannot start.
+void AppTests::introOptInDoesNotTakePersistedPath()
+{
+    struct ReleaseGuard {
+        AppTests* tests;
+        ~ReleaseGuard()
+        {
+            ForgetConsensusChoice();
+            tests->releaseConsensusOffWindow();
+        }
+    } release{this};
+    QuicksilverGUI* window = consensusOffWindow();
+    QVERIFY(window);
+    ForgetConsensusChoice();
+    NoTorForConsensus no_tor{m_app};
+    const int persisted_before{m_app.persistedConsensusStartsForTesting()};
+
+    const std::optional<bool> intro_choice{true};
+    m_app.InitConsensusChoice(*intro_choice);
+    // Recorded as made, and not saved as on.
+    QVERIFY(QSettings().value(QLatin1String(CONSENSUS_CHOICE_MADE_SETTING)).toBool());
+    QVERIFY(!QSettings().value(QLatin1String(CONSENSUS_ENABLED_SETTING), false).toBool());
+    QVERIFY(!QuicksilverApplication::consensusEnabledAtLaunch(intro_choice));
+    // Even with an opt-in still in the file (-resetguisettings reads it before the reset
+    // that clears it), a dialog answer is started in session.
+    QSettings().setValue(QLatin1String(CONSENSUS_ENABLED_SETTING), true);
+    QVERIFY(!QuicksilverApplication::consensusEnabledAtLaunch(intro_choice));
+    QVERIFY(!QuicksilverApplication::consensusEnabledAtLaunch(std::optional<bool>{false}));
+    // A returning user's saved opt-in still takes the saved path.
+    QVERIFY(QuicksilverApplication::consensusEnabledAtLaunch(std::nullopt));
+    QSettings().remove(QLatin1String(CONSENSUS_ENABLED_SETTING));
+
+    QVERIFY(m_app.startDesktop(QuicksilverApplication::consensusEnabledAtLaunch(intro_choice), intro_choice));
+    QCOMPARE(m_app.persistedConsensusStartsForTesting(), persisted_before);
+    QVERIFY(window->isVisible());
+    window->hide();
+}
+
+namespace {
+//! Runs showIfNeeded as a relaunched process would. A dialog, if one opens, is
+//! answered with OK, the Consensus box ticked or not as <tick> says.
+struct IntroRun {
+    bool accepted{false};
+    bool shown{false};
+    bool box_offered{false};
+    std::optional<bool> consensus_choice;
+};
+IntroRun RunIntro(bool tick)
+{
+    IntroRun run;
+    QTimer driver;
+    QElapsedTimer deadline;
+    deadline.start();
+    QObject::connect(&driver, &QTimer::timeout, [&] {
+        auto* intro = qobject_cast<Intro*>(QApplication::activeModalWidget());
+        if (!intro) return;
+        auto* box = intro->findChild<QCheckBox*>(QStringLiteral("consensus"));
+        run.box_offered = box && box->isVisibleTo(intro);
+        if (box && tick) box->setChecked(true);
+        auto* buttons = intro->findChild<QDialogButtonBox*>(QStringLiteral("buttonBox"));
+        QPushButton* ok = buttons ? buttons->button(QDialogButtonBox::Ok) : nullptr;
+        if (deadline.hasExpired(5000)) {
+            intro->reject();
+        } else if (ok && ok->isEnabled()) {
+            ok->click();
+        }
+    });
+    driver.start(10);
+    std::optional<int64_t> prune;
+    run.accepted = Intro::showIfNeeded(run.shown, prune, run.consensus_choice);
+    driver.stop();
+    return run;
+}
+} // namespace
+
+//! F-720: Network -> Switch relaunches the GUI on the target network. Its first visit
+//! shows the dialog; once the choice is made there (either way), or on Home, the next
+//! switch does not.
+void AppTests::networkSwitchShowsIntroOnce()
+{
+    // The relaunch carries the network on its command line.
+    struct ClearRestartLauncher {
+        QuicksilverApplication& app;
+        ~ClearRestartLauncher() { app.setRestartLauncherForTesting({}); }
+    } clear_launcher{m_app};
+    QStringList relaunch_arguments;
+    m_app.setRestartLauncherForTesting([&](const QString&, const QStringList& arguments) {
+        relaunch_arguments = arguments;
+        return true;
+    });
+    m_app.requestRestart(QStringLiteral("publictest"));
+    QVERIFY(relaunch_arguments.contains(QStringLiteral("-chain=publictest")));
+
+    // The relaunched process: a configured desktop, started with -chain=publictest.
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const fs::path configured{GUIUtil::QStringToPath(temp.path()) / "configured"};
+    fs::create_directories(configured);
+    QSettings settings;
+    const QVariant saved = settings.value("strDataDir");
+    const QVariant saved_reset = settings.value("fReset");
+    settings.remove("fReset");
+    settings.setValue("strDataDir", GUIUtil::PathToQString(configured));
+    settings.sync();
+    QSettings publictest{QSettings::defaultFormat(), QSettings::UserScope, QStringLiteral(QAPP_ORG_NAME), QStringLiteral(QAPP_APP_NAME_PUBLIC_TEST)};
+    const auto saved_datadir = gArgs.GetArg("-datadir");
+    gArgs.ForceSetArg("-datadir", "");
+    gArgs.ForceSetArg("-chain", "publictest");
+    const ChainType saved_chain = Params().GetChainType();
+    const QString saved_app_name = QCoreApplication::applicationName();
+    // main() applies the dialog's answer once InitConfig has renamed the application
+    // for the network; QSettings() then opens the network's file.
+    const auto as_publictest = [&](const std::function<void()>& step) {
+        QCoreApplication::setApplicationName(QStringLiteral(QAPP_APP_NAME_PUBLIC_TEST));
+        step();
+        QCoreApplication::setApplicationName(saved_app_name);
+    };
+    const auto relaunch = [&](bool tick) {
+        IntroRun run = RunIntro(tick);
+        if (run.accepted && run.shown && run.consensus_choice) {
+            as_publictest([&] { m_app.InitConsensusChoice(*run.consensus_choice); });
+        }
+        publictest.sync();
+        return run;
+    };
+
+    std::vector<IntroRun> runs;
+    for (const bool tick : {false, true}) {
+        publictest.clear();
+        publictest.sync();
+        runs.push_back(relaunch(tick));  // first visit: the dialog
+        runs.push_back(relaunch(tick));  // the next switch: none
+    }
+    // Answered on Home instead: VaultFrame's Decline records the choice too.
+    publictest.clear();
+    publictest.sync();
+    as_publictest([] {
+        QScopedPointer<const PlatformStyle> platform_style(PlatformStyle::instantiate(QuicksilverGUI::DEFAULT_UIPLATFORM.c_str()));
+        VaultFrame frame(platform_style.data(), nullptr);
+        frame.gotoConsensusReviewPage();
+        auto* stack = frame.findChild<QStackedWidget*>(QStringLiteral("vaultFrameStack"));
+        auto* decline = stack ? stack->currentWidget()->findChild<QPushButton*>(QStringLiteral("consensusDeclineButton")) : nullptr;
+        if (decline) decline->click();
+    });
+    publictest.sync();
+    const IntroRun after_home = RunIntro(false);
+
+    gArgs.LockSettings([](common::Settings& s) { s.forced_settings.erase("chain"); });
+    SelectParams(saved_chain);
+    if (saved_datadir) gArgs.ForceSetArg("-datadir", *saved_datadir);
+    else gArgs.LockSettings([](common::Settings& s) { s.forced_settings.erase("datadir"); });
+    if (saved.isValid()) settings.setValue("strDataDir", saved);
+    else settings.remove("strDataDir");
+    if (saved_reset.isValid()) settings.setValue("fReset", saved_reset);
+    else settings.remove("fReset");
+    publictest.clear();
+
+    QCOMPARE(runs.size(), size_t{4});
+    for (const bool tick : {false, true}) {
+        const IntroRun& first = runs[tick ? 2 : 0];
+        const IntroRun& second = runs[tick ? 3 : 1];
+        QVERIFY(first.shown);
+        QVERIFY(first.accepted);
+        QVERIFY(first.box_offered);
+        QCOMPARE(first.consensus_choice, std::optional<bool>{tick});
+        QVERIFY(!second.shown);
+        QVERIFY(second.accepted);
+        QCOMPARE(second.consensus_choice, std::nullopt);
+    }
+    QVERIFY(!after_home.shown);
+    QVERIFY(after_home.accepted);
+}
+
+//! F-720 non-goal: a main desktop set up before the Consensus question existed (a
+//! folder, no choice key) is never shown the dialog again. Home's Node panel carries
+//! the choice for it instead (S5, S6).
+void AppTests::existingMainUserSeesNoIntro()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const fs::path configured{GUIUtil::QStringToPath(temp.path()) / "configured"};
+    fs::create_directories(configured);
+    QSettings settings;
+    const QVariant saved = settings.value("strDataDir");
+    const QVariant saved_reset = settings.value("fReset");
+    settings.remove("fReset");
+    settings.setValue("strDataDir", GUIUtil::PathToQString(configured));
+    settings.sync();
+    QSettings main_network{QSettings::defaultFormat(), QSettings::UserScope, QStringLiteral(QAPP_ORG_NAME), QStringLiteral(QAPP_APP_NAME_DEFAULT)};
+    main_network.clear();
+    main_network.sync();
+    const auto saved_datadir = gArgs.GetArg("-datadir");
+    gArgs.ForceSetArg("-datadir", "");
+    const ChainType saved_chain = Params().GetChainType();
+
+    const IntroRun run = RunIntro(/*tick=*/false);
+
+    SelectParams(saved_chain);
+    if (saved_datadir) gArgs.ForceSetArg("-datadir", *saved_datadir);
+    else gArgs.LockSettings([](common::Settings& s) { s.forced_settings.erase("datadir"); });
+    if (saved.isValid()) settings.setValue("strDataDir", saved);
+    else settings.remove("strDataDir");
+    if (saved_reset.isValid()) settings.setValue("fReset", saved_reset);
+
+    QVERIFY(!run.shown);
+    QVERIFY(run.accepted);
+    QCOMPARE(run.consensus_choice, std::nullopt);
+
+    struct ReleaseGuard {
+        AppTests* tests;
+        ~ReleaseGuard() { tests->releaseConsensusOffWindow(); }
+    } release{this};
+    QuicksilverGUI* window = consensusOffWindow();
+    QVERIFY(window);
+    ForgetConsensusChoice();
+    auto* launch = window->findChild<QWidget*>(QStringLiteral("desktopLaunchPage"));
+    QVERIFY(launch);
+    QCOMPARE(launch->findChild<QLabel*>(QStringLiteral("desktopLaunchCostCopy"))->text(),
+             QStringLiteral("Consensus is off. The vault keeps your keys and addresses but can't see incoming payments or send."));
+    QVERIFY(!launch->findChild<QWidget*>(QStringLiteral("desktopLaunchCostPanel"))->isHidden());
+    QCOMPARE(launch->findChild<QPushButton*>(QStringLiteral("launchConsensusCardButton"))->text(), QStringLiteral("Turn on Consensus…"));
 }

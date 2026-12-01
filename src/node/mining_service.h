@@ -210,6 +210,28 @@ private:
     MiningStatus m_status GUARDED_BY(m_stats_mutex);
 };
 
+//! F-706: a block's header time is stamped when its search window starts, so a
+//! window must be short for a found block to carry a current time. Each window
+//! is sized from the miner's own measured rate to last about
+//! WINDOW_TARGET_SECONDS. Nothing is cut off mid-graph: the solver finishes the
+//! graphs it was given and returns, and the next window refreshes the time.
+static constexpr int64_t WINDOW_TARGET_SECONDS{60};
+//! A window still running at twice the target (a card that slowed down after
+//! its window was sized) is ended through the abandon predicate. It is an
+//! ordinary unsolved window: same template, fresh time, no tip wait.
+static constexpr int64_t WINDOW_CAP_SECONDS{2 * WINDOW_TARGET_SECONDS};
+//! The window size before F-706, kept as the ceiling for a very fast miner.
+static constexpr uint64_t MAX_WINDOW_GRAPHS{4096};
+//! Before any rate is known (the first window of a session), a short fixed
+//! window: about 9 s on one E28 card at ~0.46 graphs/s, and enough attempts
+//! for the next window's rate.
+static constexpr uint64_t FIRST_WINDOW_GRAPHS{4};
+
+//! Graphs for the next window at `rate` attempts per second:
+//! clamp(round(rate * WINDOW_TARGET_SECONDS), 1, MAX_WINDOW_GRAPHS), or
+//! FIRST_WINDOW_GRAPHS when no rate is known yet.
+uint64_t MiningWindowBudget(std::optional<double> rate);
+
 //! Whether a solve window sends the worker to the bounded tip wait instead of
 //! straight into the next window: no card, no solver, or every card benched,
 //! with the CPU fallback off (F-651).

@@ -150,6 +150,7 @@ private Q_SLOTS:
     void signVerifyMessageRejectsNonBase58WithoutBitcoinVocabulary();
     void sendEntryAddressBookFillsDestinationWithoutNestedEventLoop();
     void signVerifyAddressBookDoesNotNestEventLoop();
+    void signVerifyAltAOpensAddressBook();
     void closeVaultDoesNotNestEventLoop();
     void closeAllVaultsDoesNotNestEventLoop();
     void abandonProofOfWorkConfirmDoesNotNestEventLoop();

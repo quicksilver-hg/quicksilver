@@ -1297,6 +1297,12 @@ void QuicksilverGUI::markConsensusInitializationFailed()
     setVaultActionsEnabled(vaultFrame->currentVaultModel());
 }
 
+void QuicksilverGUI::enableConsensusFromIntro()
+{
+    if (!vaultFrame) return;
+    vaultFrame->acceptConsensusAndShowStatus();
+}
+
 void QuicksilverGUI::markConsensusTorMissing()
 {
     if (!vaultFrame) return;

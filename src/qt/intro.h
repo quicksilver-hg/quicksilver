@@ -28,7 +28,7 @@ namespace Ui {
 
 /** Introduction screen (pre-GUI startup).
   Allows the user to choose a data directory,
-  in which the vault and block chain will be stored.
+  in which the vault and blockchain will be stored.
  */
 class Intro : public QDialog
 {
@@ -42,6 +42,25 @@ public:
 
     QString getDataDirectory();
     void setDataDirectory(const QString &dataDir);
+
+    /** The network this dialog is for, and the name its storage sentence uses (F-720). */
+    void setNetwork(ChainType chain, const QString& network_name);
+    /** The name the dialog gives <chain>'s blockchain when the caller passes none. */
+    static QString NetworkName(ChainType chain);
+    /**
+     * Show the data folder without letting it change. The folder is shared by every
+     * network, so once a desktop has one, only an explicit -choosedatadir may move it:
+     * a developer network's dialog must not move main's data (F-720).
+     */
+    void setFolderLocked(bool locked);
+    /** Offer the Enable Consensus box, unticked: this network's choice is not yet made. */
+    void setConsensusOffered(bool offered);
+    /**
+     * Whether the user ticked Enable Consensus, or std::nullopt when the box was not
+     * offered. Ticking it starts nothing here; the desktop starts Consensus through
+     * Home's Enable route once its window is shown.
+     */
+    std::optional<bool> getConsensusChoice() const;
 
     /**
      * The pruning choice the user made, or std::nullopt when they were not offered one
@@ -65,10 +84,28 @@ public:
      * (F-123). doc/getting-started.md leads with quicksilver-daemon, so that was the
      * documented path.
      *
+     * Each network also gets the dialog once, for its Consensus choice (F-720): a
+     * developer network (public test, sandbox) whose choice is not yet made needs it
+     * even on a configured desktop. Main's first run is the strDataDir case above, so
+     * an existing main user is never asked again; they keep the choice on Home.
+     *
      * @param desktop_configured  this desktop has completed the dialog before
      * @param datadir_exists      the candidate data directory is present on disk
+     * @param chain               the network this run will use
+     * @param choice_made         that network's CONSENSUS_CHOICE_MADE_SETTING
+     * @param consensus_enabled   that network's CONSENSUS_ENABLED_SETTING
      */
-    static bool IsNeeded(bool desktop_configured, bool datadir_exists);
+    static bool IsNeeded(bool desktop_configured, bool datadir_exists,
+                         ChainType chain = ChainType::MAIN, bool choice_made = false, bool consensus_enabled = false);
+
+    /**
+     * Whether a network still has to be asked about Consensus (F-720). An absent
+     * Desktop/ConsensusEnabled cannot tell "declined" from "never asked", so the
+     * answer is kept in its own per-network key, CONSENSUS_CHOICE_MADE_SETTING. A
+     * network that already has Consensus on (an opt-in saved by an older version,
+     * before the key existed) counts as answered.
+     */
+    static bool ConsensusChoiceNeeded(bool choice_made, bool consensus_enabled);
 
     /**
      * Whether <datadir> already holds chain data for the network kept in <net_subdir>
@@ -94,13 +131,17 @@ public:
      * Determine data directory. Let the user choose if the current one doesn't exist.
      * Let the user configure additional preferences such as pruning.
      *
+     * @param[out] consensus_choice  the Enable Consensus box, or std::nullopt when it
+     * was not offered. Carried out like prune_MiB: the network's settings file is only
+     * QSettings() once InitConfig has renamed the application (F-720).
+     *
      * @returns true if a data directory was selected, false if the user cancelled the selection
      * dialog.
      *
      * @note do NOT call global gArgs.GetDataDirNet() before calling this function, this
      * will cause the wrong path to be cached.
      */
-    static bool showIfNeeded(bool& did_show_intro, std::optional<int64_t>& prune_MiB);
+    static bool showIfNeeded(bool& did_show_intro, std::optional<int64_t>& prune_MiB, std::optional<bool>& consensus_choice);
 
 Q_SIGNALS:
     void requestCheck();
@@ -134,6 +175,10 @@ private:
     bool m_required_is_pruned{false};
     uint64_t m_bytes_available{0};
     int64_t m_prune_target_gb;
+    //! The network's name in the storage sentence.
+    QString m_network_name;
+    bool m_folder_locked{false};
+    bool m_consensus_offered{false};
 
     void startThread();
     void checkPath(const QString &dataDir);
@@ -141,6 +186,8 @@ private:
     void UpdatePruneLabels(bool prune_checked);
     void UpdatePruneVisibility();
     void UpdateFreeSpaceLabel();
+    void UpdateStorageLabel();
+    void UpdateFolderControls();
 
     friend class FreespaceChecker;
 };

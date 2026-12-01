@@ -1,3 +1,11 @@
+quicksilver (0.1.11-1) UNRELEASED; urgency=low
+
+  * Development series after the 0.1.10 release. Not a release: the 0.1.10 tag
+    is what a release build identifies itself as, and this tree carries work
+    that has not been tagged.
+
+ -- The Quicksilver developers <quicksilver.maintainers@gmail.com>  Mon, 30 Nov 2026 00:00:00 +0000
+
 quicksilver (0.1.10-1) unstable; urgency=low
 
   * Quicksilver 0.1.10: a new desktop keeps the full chain by default, and a

@@ -29,6 +29,11 @@ private Q_SLOTS:
     void chainSetOnlyInTheConfigFileSelectsTheProbedNetwork();
     void firstRunQuestionComesFromTheSavedDataDirSetting();
     void pruneArgumentLocksTheChoiceAndNothingIsWritten();
+    void consensusChoiceNeededTable();
+    void developerNetworkFirstVisitShowsIntro();
+    void consensusBoxUntickedByDefault();
+    void folderLockedOnDeveloperNetwork();
+    void signedStringsVerbatim();
 };
 
 #endif // QUICKSILVER_QT_TEST_INTROTESTS_H

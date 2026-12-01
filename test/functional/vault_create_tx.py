@@ -89,7 +89,7 @@ class CreateTxVaultTest(QuicksilverTestFramework):
         test_vault.unloadvault()
 
     def test_version3(self):
-        self.log.info('Check vault does not create transactions with version=3 yet')
+        self.log.info('Check vault creates version-2 transactions')
         vault_rpc = self.nodes[0].get_vault_rpc(self.default_vault_name)
 
         self.nodes[0].createvault("version3")
@@ -99,9 +99,8 @@ class CreateTxVaultTest(QuicksilverTestFramework):
         vault_tx_data = vault_rpc.gettransaction(tx_data["txid"])
         tx_current_version = tx_from_hex(vault_tx_data["hex"])
 
-        # While version=3 transactions are standard, the CURRENT_VERSION is 2.
-        # This test can be removed if CURRENT_VERSION is changed, and replaced with tests that the
-        # vault handles TRUC rules properly.
+        # The vault builds CURRENT_VERSION (2), the highest standard version.
+        # Version 3 (TRUC) is not standard (F-718).
         assert_equal(tx_current_version.version, 2)
         vault_v3.unloadvault()
 

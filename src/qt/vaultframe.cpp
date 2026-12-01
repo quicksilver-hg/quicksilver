@@ -656,7 +656,11 @@ void VaultFrame::setConsensusEnabled(bool enabled)
 {
     const bool changed = m_consensus_enabled != enabled;
     m_consensus_enabled = enabled;
-    QSettings().setValue(QLatin1String(CONSENSUS_ENABLED_SETTING), enabled);
+    QSettings settings;
+    settings.setValue(QLatin1String(CONSENSUS_ENABLED_SETTING), enabled);
+    // Enabling or declining here answers this network's question as the first-run
+    // dialog does, so that dialog is not shown for it again (F-720).
+    settings.setValue(QLatin1String(CONSENSUS_CHOICE_MADE_SETTING), true);
     updateConsensusState();
     if (changed) Q_EMIT consensusStateChanged(enabled);
 }

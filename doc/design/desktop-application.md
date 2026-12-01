@@ -303,11 +303,11 @@ that accepts it, never after.
   processor. The command-line agent uses a graphics card on those networks
   unless `-allowcputxpow` is set. The flag is off by default because an
   agent can start the work while the computer is in use. See [delegation.md](delegation.md).
-- **Consensus** is estimated at up to about 2 GB a year (up to 154 GB a year at
-  full traffic). Its cost is shown before the control that accepts it. Without
-  consensus the vault keeps keys and addresses but cannot see incoming payments or
-  send, and the opt-in page says so and highlights *Enable consensus* (F-611). See
-  [chain-storage.md](chain-storage.md).
+- **Consensus** is estimated at about 2 GB in the first year (up to 154 GB a year at
+  full traffic). Its cost is shown before the control that accepts it, on the
+  first-run screen and on the opt-in page. Without consensus the vault keeps keys and
+  addresses but cannot see incoming payments or send, and the opt-in page says so and
+  highlights *Enable Consensus* (F-611, F-720). See [chain-storage.md](chain-storage.md).
 
 Burying either would be the same dishonesty as concealing a fee.
 

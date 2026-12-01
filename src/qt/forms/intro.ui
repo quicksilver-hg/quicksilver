@@ -44,16 +44,6 @@
     </spacer>
    </item>
    <item>
-    <widget class="QLabel" name="storageLabel">
-     <property name="text">
-      <string>As this is the first time the program is launched, you can choose where %1 will store its data.</string>
-     </property>
-     <property name="wordWrap">
-      <bool>true</bool>
-     </property>
-    </widget>
-   </item>
-   <item>
     <widget class="QLabel" name="sizeWarningLabel">
      <property name="wordWrap">
       <bool>true</bool>
@@ -201,19 +191,9 @@
     </layout>
    </item>
    <item>
-    <widget class="QLabel" name="lblExplanation1">
+    <widget class="QLabel" name="lblFolderLocked">
      <property name="text">
-      <string>This is where %1 will keep the ledger. Consensus builds it from the genesis block onward and, when other participants hold history, fetches and validates that history — you choose whether to turn Consensus on after this screen. The block data is estimated at up to about %2 GB a year.</string>
-     </property>
-     <property name="wordWrap">
-      <bool>true</bool>
-     </property>
-    </widget>
-   </item>
-   <item>
-    <widget class="QLabel" name="lblExplanation2">
-     <property name="text">
-      <string>Validating blocks is demanding, and may expose hardware problems with your computer that had previously gone unnoticed. Each time you run %1, it continues from where it left off.</string>
+      <string>This folder is shared by all networks and can only be changed on first run.</string>
      </property>
      <property name="wordWrap">
       <bool>true</bool>
@@ -245,7 +225,7 @@
      <item>
       <widget class="QCheckBox" name="prune">
        <property name="text">
-        <string>Limit block chain storage to</string>
+        <string>Limit blockchain storage to</string>
        </property>
        <property name="toolTip">
         <string>Reverting this setting requires re-downloading the entire blockchain. It is faster to download the full chain first and prune it later. Disables some advanced features.</string>
@@ -277,6 +257,19 @@
       </spacer>
      </item>
     </layout>
+   </item>
+   <item>
+    <widget class="QCheckBox" name="consensus">
+     <property name="text">
+      <string>Enable Consensus</string>
+     </property>
+     <property name="toolTip">
+      <string>Consensus verifies the blockchain on this computer. The vault needs it to see incoming payments and to send. You can turn it on later from Home.</string>
+     </property>
+     <property name="checked">
+      <bool>false</bool>
+     </property>
+    </widget>
    </item>
    <item>
     <spacer name="verticalSpacer">

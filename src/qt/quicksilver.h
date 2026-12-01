@@ -55,6 +55,27 @@ public:
     [[nodiscard]] bool createOptionsModel(bool resetSettings);
     /// Initialize prune setting
     void InitPruneSetting(int64_t prune_MiB);
+    /**
+     * Record the first-run dialog's Consensus answer in this network's settings
+     * (F-720). Runs after createOptionsModel, like InitPruneSetting. The choice is
+     * always marked made; a decline also saves Consensus off. It never saves
+     * Consensus on: an intro opt-in starts through Home's Enable route once the
+     * window shows (startDesktop), so a failure keeps the desktop open instead of
+     * taking the saved-opt-in path, which exits.
+     */
+    void InitConsensusChoice(bool enabled);
+    /**
+     * Whether this launch starts the consensus opt-in saved by an earlier session.
+     * Never when the first-run dialog just asked: that answer is started in session.
+     */
+    static bool consensusEnabledAtLaunch(const std::optional<bool>& intro_consensus_choice);
+    /**
+     * Start the desktop once baseInitialize has succeeded: the saved opt-in when
+     * <consensus_enabled>, otherwise show the window and, when the first-run dialog's
+     * box was ticked, enable Consensus from it. Returns false only when
+     * startPersistedConsensus does.
+     */
+    bool startDesktop(bool consensus_enabled, const std::optional<bool>& intro_consensus_choice);
     /// Create main window
     void createWindow(const NetworkStyle *networkStyle);
     /// Show the main shell before or after consensus initialization.
@@ -80,6 +101,10 @@ public:
     static bool consensusTorAvailableForTesting(const ArgsManager& args, const TorLocator& locate);
     //! Test wrapper for the launch decision: a saved opt-in without that Tor opens the vault alone.
     static bool launchOpensVaultOnlyForTesting(const ArgsManager& args, const TorLocator& locate);
+    //! Replace the Tor search the consensus preflight uses. tor::LocateBundledTor in production.
+    void setTorLocatorForTesting(TorLocator locate) { m_tor_locator = std::move(locate); }
+    //! How many times startPersistedConsensus has run in this process.
+    int persistedConsensusStartsForTesting() const { return m_persisted_consensus_starts; }
     //! Replace the process launch inside launchPendingRestart. Empty in production.
     void setRestartLauncherForTesting(std::function<bool(const QString& executable, const QStringList& arguments)> launcher);
     /**
@@ -163,6 +188,8 @@ private:
     QStringList m_restart_arguments;
     std::optional<QString> m_pending_restart_chain;
     std::function<bool(const QString& executable, const QStringList& arguments)> m_restart_launcher;
+    TorLocator m_tor_locator;
+    int m_persisted_consensus_starts{0};
 #ifdef ENABLE_VAULT
     PaymentServer* paymentServer{nullptr};
     VaultController* m_vault_controller{nullptr};

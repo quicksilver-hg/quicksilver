@@ -44,6 +44,12 @@ private Q_SLOTS:
     void optionsSaveWithNoNode();
     void networkPageOpensWithConsensusOff();
     void headerHidesTheCurrentPagesButton();
+    // F-720: the first-run dialog's Consensus choice. These use the consensus-off
+    // window and no node thread, so they too run before appTests.
+    void introOptInFailureKeepsDesktopOpen();
+    void introOptInDoesNotTakePersistedPath();
+    void networkSwitchShowsIntroOnce();
+    void existingMainUserSeesNoIntro();
     void appTests();
     void guiTests(QuicksilverGUI* window);
     void consoleTests(RPCConsole* console);

@@ -1159,7 +1159,7 @@ void TestGUI(interfaces::Node& node, const std::shared_ptr<CVault>& vault)
     QCOMPARE(vault_stack->currentWidget()->objectName(), QStringLiteral("consensusReviewPage"));
     QPushButton* consensus_continue = vault_stack->currentWidget()->findChild<QPushButton*>(QStringLiteral("consensusContinueButton"));
     QVERIFY(consensus_continue);
-    QCOMPARE(consensus_continue->text(), QStringLiteral("Enable consensus"));
+    QCOMPARE(consensus_continue->text(), QStringLiteral("Enable Consensus"));
     consensus_continue->click();
     NetworkPage* networkPage = qobject_cast<NetworkPage*>(vault_stack->currentWidget());
     QVERIFY(networkPage);
@@ -5552,7 +5552,7 @@ void VaultTests::consensusCancelDoesNotShowStarting()
         QVERIFY(!review->isHidden());
         review->click();
         QCOMPARE(stack->currentWidget()->objectName(), QStringLiteral("consensusReviewPage"));
-        QCOMPARE(stack->currentWidget()->findChild<QLabel*>(QStringLiteral("consensusReviewTitle"))->text(), QStringLiteral("Consensus is optional"));
+        QCOMPARE(stack->currentWidget()->findChild<QLabel*>(QStringLiteral("consensusReviewTitle"))->text(), QStringLiteral("Consensus"));
         auto* enable = stack->currentWidget()->findChild<QPushButton*>(QStringLiteral("consensusContinueButton"));
         QVERIFY(enable);
         enable->click();
@@ -8463,6 +8463,74 @@ void VaultTests::signVerifyAddressBookDoesNotNestEventLoop()
     ExpectModalWithoutNestedEventLoop("AddressBookPage", [&] {
         dialog.findChild<QPushButton*>(QStringLiteral("addressBookButton_VM"))->click();
     });
+}
+
+void VaultTests::signVerifyAltAOpensAddressBook()
+{
+    // F-719: on both tabs of the sign/verify dialog the address-book button
+    // carried Alt+A and "Clear &All" registered Alt+A as a mnemonic, so Qt saw
+    // the key as ambiguous and neither fired. Owner ruling (as on the Transfer
+    // page, F-689): the address-book button keeps Alt+A, Clear All has no
+    // accelerator. With no vault model the address-book slot returns before it
+    // would open a dialog, so the key press opens nothing and no event loop nests.
+    std::unique_ptr<const PlatformStyle> platformStyle(PlatformStyle::instantiate("other"));
+    SignVerifyMessageDialog dialog(platformStyle.get(), nullptr);
+    auto* tabs = dialog.findChild<QTabWidget*>(QStringLiteral("tabWidget"));
+    QVERIFY(tabs);
+    dialog.resize(900, 600);
+    dialog.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&dialog));
+    QApplication::setActiveWindow(&dialog);
+    QTRY_VERIFY(dialog.isActiveWindow());
+
+    const QKeySequence alt_a{QStringLiteral("Alt+A")};
+    struct Tab {
+        int index;
+        const char* book;
+        const char* clear;
+        const char* focus;
+    };
+    const Tab tab_list[] = {
+        {0, "addressBookButton_SM", "clearButton_SM", "messageIn_SM"},
+        {1, "addressBookButton_VM", "clearButton_VM", "messageIn_VM"},
+    };
+    for (const Tab& tab : tab_list) {
+        tabs->setCurrentIndex(tab.index);
+        auto* book = dialog.findChild<QPushButton*>(QString::fromLatin1(tab.book));
+        auto* clear = dialog.findChild<QPushButton*>(QString::fromLatin1(tab.clear));
+        auto* focus = dialog.findChild<QPlainTextEdit*>(QString::fromLatin1(tab.focus));
+        QVERIFY(book && clear && focus);
+        QTRY_VERIFY(book->isVisible() && clear->isVisible());
+        QCOMPARE(book->shortcut(), alt_a);
+        QCOMPARE(clear->text(), QStringLiteral("Clear All"));
+
+        // No other visible widget on the shown tab (or around it) has Alt+A
+        // as a shortcut or a mnemonic.
+        for (QWidget* w : dialog.findChildren<QWidget*>()) {
+            if (w == book || !w->isVisible()) continue;
+            QKeySequence key;
+            if (auto* button = qobject_cast<QAbstractButton*>(w)) {
+                key = button->shortcut();
+            } else if (auto* label = qobject_cast<QLabel*>(w)) {
+                key = QKeySequence::mnemonic(label->text());
+            }
+            QVERIFY2(key != alt_a, qPrintable(QStringLiteral("tab %1: %2 also has Alt+A").arg(tab.index).arg(w->objectName())));
+        }
+        for (int i = 0; i < tabs->count(); ++i) {
+            QVERIFY2(QKeySequence::mnemonic(tabs->tabText(i)) != alt_a, qPrintable(tabs->tabText(i)));
+        }
+
+        QSignalSpy book_clicks(book, &QPushButton::clicked);
+        QSignalSpy clear_clicks(clear, &QPushButton::clicked);
+        focus->setFocus();
+        QTRY_VERIFY(focus->hasFocus());
+        QTest::keyClick(focus, Qt::Key_A, Qt::AltModifier);
+        QTRY_COMPARE(book_clicks.count(), 1);
+        QTest::qWait(300); // animateClick's release; a second activation would land here
+        QCOMPARE(book_clicks.count(), 1);
+        QCOMPARE(clear_clicks.count(), 0);
+    }
+    dialog.hide();
 }
 
 void VaultTests::closeVaultDoesNotNestEventLoop()

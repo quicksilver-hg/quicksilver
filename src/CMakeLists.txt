@@ -327,7 +327,6 @@ add_library(quicksilver_node STATIC EXCLUDE_FROM_ALL
   policy/packages.cpp
   policy/replacement.cpp
   policy/settings.cpp
-  policy/truc_policy.cpp
   rpc/blockchain.cpp
   rpc/relaypool.cpp
   rpc/mining.cpp

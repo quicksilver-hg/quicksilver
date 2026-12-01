@@ -33,7 +33,6 @@
 #include <policy/policy.h>
 #include <policy/replacement.h>
 #include <policy/settings.h>
-#include <policy/truc_policy.h>
 #include <crypto/cuckatoo/cuckatoo.h>
 #include <pow.h>
 #include <primitives/block.h>
@@ -311,8 +310,6 @@ void Chainstate::MaybeUpdateRelayPoolForReorg(
     // Also updates valid entries' cached LockPoints if needed.
     // If false, the tx is still valid and its lockpoints are updated.
     // If true, the tx would be invalid in the next block; remove this entry and all of its descendants.
-    // Note that TRUC rules are not applied here, so reorgs may cause violations of TRUC inheritance or
-    // topology restrictions.
     const auto filter_final_and_mature = [&](CTxRelayPool::txiter it)
         EXCLUSIVE_LOCKS_REQUIRED(m_relaypool->cs, ::cs_main) {
         AssertLockHeld(m_relaypool->cs);
@@ -437,8 +434,6 @@ public:
          * any transaction spending the same inputs as a transaction in the relaypool is considered
          * a conflict. */
         const bool m_allow_replacement;
-        /** When true, allow sibling eviction. This only occurs in single transaction package settings. */
-        const bool m_allow_sibling_eviction;
         /** When true, the relaypool will not be trimmed when any transactions are submitted in
          * Finalize(). Instead, limits should be enforced at the end to ensure the package is not
          * partially submitted.
@@ -456,7 +451,6 @@ public:
                             /* m_coins_to_uncache */ coins_to_uncache,
                             /* m_test_accept */ test_accept,
                             /* m_allow_replacement */ true,
-                            /* m_allow_sibling_eviction */ true,
                             /* m_package_submission */ false,
                             /* m_allow_carveouts */ true,
             };
@@ -470,7 +464,6 @@ public:
                             /* m_coins_to_uncache */ coins_to_uncache,
                             /* m_test_accept */ true,
                             /* m_allow_replacement */ false,
-                            /* m_allow_sibling_eviction */ false,
                             /* m_package_submission */ false, // not submitting to relaypool
                             /* m_allow_carveouts */ false,
             };
@@ -484,7 +477,6 @@ public:
                             /* m_coins_to_uncache */ coins_to_uncache,
                             /* m_test_accept */ false,
                             /* m_allow_replacement */ true,
-                            /* m_allow_sibling_eviction */ false,
                             /* m_package_submission */ true,
                             /* m_allow_carveouts */ false,
             };
@@ -497,7 +489,6 @@ public:
                             /* m_coins_to_uncache */ package_args.m_coins_to_uncache,
                             /* m_test_accept */ package_args.m_test_accept,
                             /* m_allow_replacement */ true,
-                            /* m_allow_sibling_eviction */ true,
                             /* m_package_submission */ true, // do not LimitRelayPoolSize in Finalize()
                             /* m_allow_carveouts */ false,
             };
@@ -511,7 +502,6 @@ public:
                  std::vector<COutPoint>& coins_to_uncache,
                  bool test_accept,
                  bool allow_replacement,
-                 bool allow_sibling_eviction,
                  bool package_submission,
                  bool allow_carveouts)
             : m_accept_time{accept_time},
@@ -519,12 +509,9 @@ public:
               m_coins_to_uncache{coins_to_uncache},
               m_test_accept{test_accept},
               m_allow_replacement{allow_replacement},
-              m_allow_sibling_eviction{allow_sibling_eviction},
               m_package_submission{package_submission},
               m_allow_carveouts{allow_carveouts}
-        {
-            if (m_allow_sibling_eviction) Assume(m_allow_replacement);
-        }
+        {}
     };
 
     /** Clean up all non-chainstate coins from m_view and m_viewrelaypool. */
@@ -564,19 +551,14 @@ private:
     // of checking a given transaction.
     struct Workspace {
         explicit Workspace(const CTransactionRef& ptx) : m_ptx(ptx), m_hash(ptx->GetHash()) {}
-        /** Txids of relaypool transactions that this transaction directly conflicts with or may
-         * replace via sibling eviction. */
+        /** Txids of relaypool transactions that this transaction directly conflicts with. */
         std::set<Txid> m_conflicts;
-        /** Iterators to relaypool entries that this transaction directly conflicts with or may
-         * replace via sibling eviction. */
+        /** Iterators to relaypool entries that this transaction directly conflicts with. */
         CTxRelayPool::setEntries m_iters_conflicting;
         /** All relaypool ancestors of this transaction. */
         CTxRelayPool::setEntries m_ancestors;
         /* Handle to the tx in the changeset */
         CTxRelayPool::ChangeSet::TxHandle m_tx_handle;
-        /** Whether replacement-related data structures (m_conflicts, m_iters_conflicting,
-         * m_replaced_transactions) include a sibling in addition to txns with conflicting inputs. */
-        bool m_sibling_eviction{false};
 
         /** Virtual size of the transaction as used by the relaypool, calculated using serialized size
          * of the transaction and sigops. */
@@ -650,7 +632,7 @@ private:
         int64_t m_total_vsize{0};
 
         // replacement-related members
-        /** Whether the transaction(s) would replace any relaypool transactions and/or evict any siblings.
+        /** Whether the transaction(s) would replace any relaypool transactions.
          * If so, replacement rules apply. */
         bool m_replacement{false};
         /** RelayPool transactions that were replaced. */
@@ -952,8 +934,7 @@ bool RelayPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         // If the new transaction is relatively small (up to 40k weight)
         // and has at most one ancestor (ie ancestor limit of 2, including
         // the new transaction), allow it if its parent has exactly the
-        // descendant limit descendants. The transaction also cannot be TRUC,
-        // as its topology restrictions do not allow a second child.
+        // descendant limit descendants.
         //
         // This allows protocols which rely on distrusting counterparties
         // being able to broadcast descendants of an unconfirmed transaction
@@ -965,38 +946,13 @@ bool RelayPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
             .descendant_count = maybe_replacement_limits.descendant_count + 1,
             .descendant_size_vbytes = maybe_replacement_limits.descendant_size_vbytes + EXTRA_DESCENDANT_TX_SIZE_LIMIT,
         };
-        if (ws.m_vsize > EXTRA_DESCENDANT_TX_SIZE_LIMIT || ws.m_ptx->version == TRUC_VERSION) {
+        if (ws.m_vsize > EXTRA_DESCENDANT_TX_SIZE_LIMIT) {
             return state.Invalid(TxValidationResult::TX_RELAYPOOL_POLICY, "too-long-relaypool-chain", error_message);
         }
         if (auto ancestors_retry{m_subpackage.m_changeset->CalculateRelayPoolAncestors(ws.m_tx_handle, child_carve_out_limits)}) {
             ws.m_ancestors = std::move(*ancestors_retry);
         } else {
             return state.Invalid(TxValidationResult::TX_RELAYPOOL_POLICY, "too-long-relaypool-chain", error_message);
-        }
-    }
-
-    // Even though just checking direct relaypool parents for inheritance would be sufficient, we
-    // check using the full ancestor set here because it's more convenient to use what we have
-    // already calculated.
-    if (const auto err{SingleTRUCChecks(ws.m_ptx, ws.m_ancestors, ws.m_conflicts, ws.m_vsize)}) {
-        // Single transaction contexts only.
-        if (args.m_allow_sibling_eviction && err->second != nullptr) {
-            // We should only be considering where replacement is considered valid as well.
-            Assume(args.m_allow_replacement);
-
-            // Potential sibling eviction. Add the sibling to our list of relaypool conflicts to be
-            // included in replacement checks.
-            ws.m_conflicts.insert(err->second->GetHash());
-            // Adding the sibling to m_iters_conflicting here means that it doesn't count towards
-            // replacement carve-out above. This is correct, since removing to-be-replaced transactions from
-            // the descendant count is done separately in SingleTRUCChecks for TRUC transactions.
-            ws.m_iters_conflicting.insert(m_pool.GetIter(err->second->GetHash()).value());
-            ws.m_sibling_eviction = true;
-            // The sibling will be treated as part of the to-be-replaced set in ReplacementChecks.
-            // Replacement eligibility is from conflicts, not from an opt-in signal. The only way
-            // a TRUC transaction can have a non-TRUC descendant is due to a reorg.
-        } else {
-            return state.Invalid(TxValidationResult::TX_RELAYPOOL_POLICY, "TRUC-violation", err->first);
         }
     }
 
@@ -1030,7 +986,7 @@ bool RelayPoolAccept::ReplacementChecks(Workspace& ws)
     if (const auto err_string{PaysMoreWorkThanConflicts(ws.m_iters_conflicting, ws.m_txwork_surplus, ws.m_vsize, hash)}) {
         // TX_RECONSIDERABLE because validating in a package may change the result.
         return state.Invalid(TxValidationResult::TX_RECONSIDERABLE,
-                             strprintf("insufficient surplus work%s", ws.m_sibling_eviction ? " (including sibling eviction)" : ""), *err_string);
+                             "insufficient surplus work", *err_string);
     }
 
     CTxRelayPool::setEntries all_conflicts;
@@ -1038,14 +994,12 @@ bool RelayPoolAccept::ReplacementChecks(Workspace& ws)
     // Calculate all conflicting entries and enforce Rule #5.
     if (const auto err_string{GetEntriesForConflicts(tx, m_pool, ws.m_iters_conflicting, all_conflicts)}) {
         return state.Invalid(TxValidationResult::TX_RELAYPOOL_POLICY,
-                             strprintf("too many potential replacements%s", ws.m_sibling_eviction ? " (including sibling eviction)" : ""), *err_string);
+                             "too many potential replacements", *err_string);
     }
     // Enforce Rule #2.
     if (const auto err_string{HasNoNewUnconfirmed(tx, m_pool, all_conflicts)}) {
-        // Sibling eviction is only done for TRUC transactions, which cannot have multiple ancestors.
-        Assume(!ws.m_sibling_eviction);
         return state.Invalid(TxValidationResult::TX_RELAYPOOL_POLICY,
-                             strprintf("replacement-adds-unconfirmed%s", ws.m_sibling_eviction ? " (including sibling eviction)" : ""), *err_string);
+                             "replacement-adds-unconfirmed", *err_string);
     }
 
     // #6: abs-sum guard (BIP125 Rule 3 analog) — the replacement must out-work the SUM
@@ -1059,7 +1013,7 @@ bool RelayPoolAccept::ReplacementChecks(Workspace& ws)
     if (const auto err_string{PaysMoreWorkForReplacement(conflicting_surplus_sum, ws.m_txwork_surplus, hash)}) {
         // Result may change in a package context
         return state.Invalid(TxValidationResult::TX_RECONSIDERABLE,
-                             strprintf("insufficient surplus work%s", ws.m_sibling_eviction ? " (including sibling eviction)" : ""), *err_string);
+                             "insufficient surplus work", *err_string);
     }
 
     // Add all the to-be-removed transactions to the changeset.
@@ -1365,15 +1319,6 @@ PackageRelayPoolAcceptResult RelayPoolAccept::AcceptMultipleTransactions(const s
         // same package spending the same in-relaypool outpoints. This needs to be revisited for general
         // package replacement.
         m_viewrelaypool.PackageAddTransaction(ws.m_ptx);
-    }
-
-    // At this point we have all in-relaypool ancestors, and we know every transaction's vsize.
-    // Run the TRUC checks on the package.
-    for (Workspace& ws : workspaces) {
-        if (auto err{PackageTRUCChecks(ws.m_ptx, ws.m_vsize, txns, ws.m_ancestors)}) {
-            package_state.Invalid(PackageValidationResult::PCKG_POLICY, "TRUC-violation", err.value());
-            return PackageRelayPoolAcceptResult(package_state, {});
-        }
     }
 
     // Package replacement is rejected below, and normal package handling only

@@ -9,7 +9,6 @@
 #include <interfaces/vault.h>
 #include <qt/benchpanel.h>
 #include <qt/clientmodel.h>
-#include <qt/consensusreviewpage.h>
 #include <qt/guiconstants.h>
 #include <qt/guiutil.h>
 #include <qt/ledgerrows.h>
@@ -189,10 +188,8 @@ QPushButton* MakeQuietButton(const QString& object_name, QWidget* parent)
 
 } // namespace
 
-DesktopLaunchPage::DesktopLaunchPage(uint64_t blockchain_size_gb, uint64_t chain_state_size_gb, QWidget* parent)
-    : QWidget(parent),
-      m_blockchain_size_gb(blockchain_size_gb),
-      m_chain_state_size_gb(chain_state_size_gb)
+DesktopLaunchPage::DesktopLaunchPage(uint64_t /*blockchain_size_gb*/, uint64_t /*chain_state_size_gb*/, QWidget* parent)
+    : QWidget(parent)
 {
     setObjectName(QStringLiteral("desktopLaunchPage"));
     setProperty("class", QStringLiteral("quicksilverPage"));
@@ -352,20 +349,11 @@ DesktopLaunchPage::DesktopLaunchPage(uint64_t blockchain_size_gb, uint64_t chain
     m_cost_panel->setObjectName(QStringLiteral("desktopLaunchCostPanel"));
     auto* cost_layout = new QVBoxLayout(m_cost_panel);
     cost_layout->setContentsMargins(0, 0, 0, 0);
-    // When the chain publishes no estimate, avoid presenting zero as a measured
-    // yearly cost. Otherwise derive the archival total from chainparams, as the
-    // intro dialog does. Both state the default (F-705: the full chain, with
-    // pruning as an option), not this node's current prune setting. See
-    // doc/design/chain-storage.md.
+    // F-720 (owner-signed 2026-11-30): one line on what the vault lacks. The cost is
+    // on the page the button opens, and only there, so Home and that page cannot
+    // repeat or contradict each other. See doc/design/chain-storage.md.
     auto* cost_copy = MakeNote(QStringLiteral("desktopLaunchCostCopy"), m_cost_panel);
-    cost_copy->setText(m_blockchain_size_gb == 0
-        ? tr("Transfers require proof-of-work. Enabling consensus keeps the full chain by default. Pruning is an option that caps the block data at %1 GB. %2").arg(DEFAULT_PRUNE_TARGET_GB).arg(ConsensusReviewPage::vaultWithoutConsensusSentence())
-        : tr("Transfers spend proof-of-work. Consensus storage is estimated at up to about %3 GB a year: %1 GB of block data and %2 GB of chain state. The full chain is kept by default. Pruning is an option that caps the block data at %4 GB. %5")
-              .arg(m_blockchain_size_gb)
-              .arg(m_chain_state_size_gb)
-              .arg(m_blockchain_size_gb + m_chain_state_size_gb)
-              .arg(DEFAULT_PRUNE_TARGET_GB)
-              .arg(ConsensusReviewPage::vaultWithoutConsensusSentence()));
+    cost_copy->setText(tr("Consensus is off. The vault keeps your keys and addresses but can't see incoming payments or send."));
     cost_layout->addWidget(cost_copy);
     node.body->addWidget(m_cost_panel);
     m_consensus_button = MakeQuietButton(QStringLiteral("launchConsensusCardButton"), node.frame);
@@ -874,7 +862,7 @@ void DesktopLaunchPage::renderConsensusCards()
     // The rows say the ordinary cases; the note is for the one that needs a sentence.
     m_consensus_summary->setVisible(isolated);
     SetTone(m_consensus_summary, "warn");
-    m_consensus_button->setText(enabled ? tr("View status") : tr("Review cost"));
+    m_consensus_button->setText(enabled ? tr("View status") : tr("Turn on Consensus…"));
 
     // Before the first sync snapshot, peer-only callers retain the launch fallback.
     const ClientModel::SyncState sync_state = m_have_sync

@@ -23,10 +23,6 @@ public:
     //! Storage sizes are injected rather than read from Params(); see DesktopLaunchPage.
     explicit ConsensusReviewPage(uint64_t blockchain_size_gb, uint64_t chain_state_size_gb, QWidget* parent = nullptr);
 
-    //! F-611: what a vault can and cannot do with consensus off. One string, used by
-    //! this page and by Home, so the two cannot drift apart.
-    static QString vaultWithoutConsensusSentence();
-
     void setConsensusEnabled(bool enabled);
     void setStartupFailed(bool failed);
 
@@ -46,6 +42,8 @@ private:
     bool m_startup_failed{false};
 
     void refreshState();
+    //! The page's paragraph while Consensus is off (S7), with this network's figures.
+    QString offText() const;
 };
 
 #endif // QUICKSILVER_QT_CONSENSUSREVIEWPAGE_H

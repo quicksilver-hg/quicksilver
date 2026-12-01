@@ -48,15 +48,6 @@ std::optional<std::string>  CheckPackageRelayPoolAcceptResult(const Package& txn
                                                             bool expect_valid,
                                                             const CTxRelayPool* relaypool);
 
-/** For every transaction in tx_pool, check TRUC invariants:
- * - a TRUC tx's ancestor count must be within TRUC_ANCESTOR_LIMIT
- * - a TRUC tx's descendant count must be within TRUC_DESCENDANT_LIMIT
- * - if a TRUC tx has ancestors, its sigop-adjusted vsize must be within TRUC_CHILD_MAX_VSIZE
- * - any non-TRUC tx must only have non-TRUC parents
- * - any TRUC tx must only have TRUC parents
- *   */
-void CheckRelayPoolTRUCInvariants(const CTxRelayPool& tx_pool);
-
 /** One-line wrapper for creating a relaypool changeset with a single transaction
  *  and applying it. */
 void AddToRelayPool(CTxRelayPool& tx_pool, const CTxRelayPoolEntry& entry);

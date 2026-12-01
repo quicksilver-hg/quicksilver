@@ -40,9 +40,9 @@ chainstate at 25.7 GB/year, which is why §2's table sums to 153.7 rather than t
 The full-traffic capacity is 128 GB of block data and 26 GB of chain state a year,
 154 GB in all. Since F-601 the parameters carry the measured estimate instead (1 / 1 GB,
 see below), and the screens derive their totals from those two values, never a
-written-out number: `Intro` computes the sum, and `DesktopLaunchPage` and
-`ConsensusReviewPage` take the two sizes as constructor arguments and compute the same
-sum (`StorageCostsTests` pins all three screens to one figure).
+written-out number: `Intro` and `ConsensusReviewPage` take the two sizes as constructor
+arguments and compute the same first-year sum. Home quotes no figure; it opens the
+review page (F-720). `StorageCostsTests` pins the screens to one figure per network.
 
 **Use 152.0 when quoting the measurement** — against the 200 GB/year ceiling in
 [chain-growth.md](chain-growth.md), or in the calibration record. **Use 154 for the full-traffic capacity.**
@@ -117,7 +117,9 @@ matches it.
   wrote no prune setting at all, which left that operator **archival by silence**. An
   operator should see the cost and the choice before taking either on, and this failure
   was reachable by following [getting-started.md](../getting-started.md), which leads
-  with `quicksilver-daemon` (F-123).
+  with `quicksilver-daemon` (F-123). It also fires on a developer network (public test,
+  sandbox) whose Consensus choice is not yet made, with the shared data folder locked
+  (F-720).
 - **The pruning choice is offered only where it is still free to make.** A data
   directory that already holds a chain has a settled storage policy, so the dialog
   discloses that rather than defaulting it: checking the box would delete history the
@@ -126,8 +128,9 @@ matches it.
   (`Intro::getPruneMiB` returns nothing), so what the operator chose when they first ran
   the node stands, and Options is where they change it. This is the daemon-first
   operator, whose archival default §3 deliberately leaves alone.
-- The consensus review screen states both numbers, pruned and archival, before the
-  control that accepts the cost (`src/qt/consensusreviewpage.cpp`).
+- The consensus review screen states the first-year growth and the pruning cap before
+  the control that accepts the cost (`src/qt/consensusreviewpage.cpp`). The first-run
+  screen states the same figures beside its Enable Consensus box (F-720).
 - `m_assumed_blockchain_size` / `m_assumed_chain_state_size` are 1 / 1 GB on `main`
   and `publictest` (`src/kernel/chainparams.cpp`): an estimate from the measured chain
   plus a margin (F-601, measured 2026-11-10 at about 0.07 GB/year). The 128 / 26 GB

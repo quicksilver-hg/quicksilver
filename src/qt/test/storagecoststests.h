@@ -16,11 +16,12 @@ class StorageCostsTests : public QObject
 private Q_SLOTS:
     void launchPageUsesUnmeasuredNetworkCopy();
     void consensusReviewUsesUnmeasuredNetworkCopy();
-    void launchPageQuotesTheDerivedArchivalTotal();
+    void launchPageLeavesTheCostToTheCostPage();
     void consensusReviewQuotesTheDerivedArchivalTotal();
     void bothScreensAgreeWithIntroOnTheArchivalTotal();
     void storageCopyNamesTheFullChainAsTheDefault();
     void consensusReviewVaultRequirementSaysWhatTheVaultNeedsConsensusFor();
+    void everySurfaceGivesOneSumPerNetwork();
 };
 
 #endif // QUICKSILVER_QT_TEST_STORAGECOSTSTESTS_H

@@ -144,6 +144,13 @@ MultiDeviceResult MultiDeviceSolveBytes(const unsigned char* prepow, size_t len,
 
     const uint64_t nonce_capacity = uint64_t{std::numeric_limits<uint32_t>::max()} - start_nonce + 1;
     const uint64_t budget = std::min<uint64_t>(max_attempts, nonce_capacity);
+    // A window is sized to about a minute of the box's rate (F-706), so a small
+    // one handed out in fixed BLOCK_ATTEMPTS blocks went whole to the first
+    // card while the others idled. Each card's share is the budget over the
+    // cards, capped at BLOCK_ATTEMPTS so a full window still moves in 64-graph
+    // blocks and a faster card can take a slower one's remaining work.
+    const uint64_t block_attempts = std::clamp<uint64_t>(
+        (budget + devices.size() - 1) / devices.size(), 1, BLOCK_ATTEMPTS);
     std::atomic<uint64_t> next{0};
     std::atomic<bool> accepted{false};
     std::atomic<bool> external_cancelled{false};
@@ -168,14 +175,14 @@ MultiDeviceResult MultiDeviceSolveBytes(const unsigned char* prepow, size_t len,
             GpuSolveStatus last{GpuSolveStatus::kNoCycle};
             while (!accepted.load(std::memory_order_acquire)) {
                 if (coordinated_cancel()) { last = GpuSolveStatus::kCancelled; break; }
-                const uint64_t offset = next.fetch_add(BLOCK_ATTEMPTS, std::memory_order_relaxed);
+                const uint64_t offset = next.fetch_add(block_attempts, std::memory_order_relaxed);
                 if (offset >= budget) break;
                 // Per block: a block whose only cycle the caller rejected ended on
                 // kSolved, and without this the device was booked idle with
                 // last_status kSolved and no accepted proof (S0119-B-02).
                 last = GpuSolveStatus::kNoCycle;
                 const uint32_t block_start = static_cast<uint32_t>(uint64_t{start_nonce} + offset);
-                uint32_t block_left = static_cast<uint32_t>(std::min<uint64_t>(BLOCK_ATTEMPTS, budget - offset));
+                uint32_t block_left = static_cast<uint32_t>(std::min<uint64_t>(block_attempts, budget - offset));
                 uint32_t from = block_start;
                 while (block_left > 0 && !accepted.load(std::memory_order_acquire)) {
                     Cycle cycle{};

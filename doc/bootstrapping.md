@@ -45,8 +45,8 @@ Tor needs no manual torrc or proxy configuration. That section also covers
 `-bundledtor=0` for anyone who would rather run their own.
 
 What it does *not* do is start a node unasked. A desktop first run is
-vault-only: no node, no Tor and no peer until **Consensus** is enabled from
-**Home → Review cost → Enable consensus**. Until then the Node window reports
+vault-only: no node, no Tor and no peer until **Consensus** is enabled, on the
+first-run screen or from **Home → Turn on Consensus… → Enable Consensus**. Until then the Node window reports
 `N/A` in every field and nothing on screen explains why, so the whole of this
 document reads as broken when in fact nothing has been started. See
 [Getting Started](getting-started.md#a-first-run-is-vault-only-it-runs-no-node-until-you-enable-consensus).

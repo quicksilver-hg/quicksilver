@@ -14,7 +14,9 @@
 
 #include <qt/guiconstants.h>
 #include <qt/guiutil.h>
+#include <qt/networkstyle.h>
 #include <qt/optionsmodel.h>
+#include <qt/vaultframe.h>
 
 #include <common/args.h>
 #include <logging.h>
@@ -22,12 +24,15 @@
 #include <util/string.h>
 #include <validation.h>
 
+#include <QCoreApplication>
 #include <QFileDialog>
 #include <QSettings>
 #include <QMessageBox>
 
+#include <cassert>
 #include <cmath>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <system_error>
 
@@ -148,6 +153,18 @@ public:
     using ArgsManager::ReadConfigStream;
 };
 
+//! The settings file <chain> uses once InitConfig has renamed the application for it,
+//! the one VaultFrame reads CONSENSUS_ENABLED_SETTING from. The dialog runs before that
+//! rename, so it opens the file by name: the network's application name, in the same
+//! format and scope as a plain QSettings().
+std::unique_ptr<QSettings> NetworkSettings(ChainType chain)
+{
+    const std::unique_ptr<const NetworkStyle> style{NetworkStyle::instantiate(chain)};
+    assert(style);
+    return std::make_unique<QSettings>(QSettings::defaultFormat(), QSettings::UserScope,
+                                       QCoreApplication::organizationName(), style->getAppName());
+}
+
 //! Return pruning size that will be used if automatic pruning is enabled.
 int GetPruneTargetGB()
 {
@@ -164,17 +181,16 @@ Intro::Intro(QWidget *parent, int64_t blockchain_size_gb, int64_t chain_state_si
     m_blockchain_size_gb(blockchain_size_gb),
     m_chain_state_size_gb(chain_state_size_gb),
     m_net_subdir(std::move(net_subdir)),
-    m_prune_target_gb{GetPruneTargetGB()}
+    m_prune_target_gb{GetPruneTargetGB()},
+    m_network_name{NetworkName(ChainType::MAIN)}
 {
     ui->setupUi(this);
     ui->welcomeLabel->setText(ui->welcomeLabel->text().arg(CLIENT_NAME));
-    ui->storageLabel->setText(ui->storageLabel->text().arg(CLIENT_NAME));
-
-    ui->lblExplanation1->setText(ui->lblExplanation1->text()
-        .arg(CLIENT_NAME)
-        .arg(m_blockchain_size_gb)
-    );
-    ui->lblExplanation2->setText(ui->lblExplanation2->text().arg(CLIENT_NAME));
+    // F-720: shown only once the caller says the folder is locked, or offers the box.
+    ui->lblFolderLocked->setVisible(false);
+    // Vault-first opt-in: the box always starts unticked.
+    ui->consensus->setChecked(false);
+    ui->consensus->setVisible(false);
 
     const int min_prune_target_GB = std::ceil(MIN_DISK_SPACE_FOR_BLOCK_FILES / 1e9);
     ui->pruneGB->setRange(min_prune_target_GB, std::numeric_limits<int>::max());
@@ -229,13 +245,58 @@ void Intro::setDataDirectory(const QString &dataDir)
     if(dataDir == GUIUtil::getDefaultDataDirectory())
     {
         ui->dataDirDefault->setChecked(true);
-        ui->dataDirectory->setEnabled(false);
-        ui->ellipsisButton->setEnabled(false);
     } else {
         ui->dataDirCustom->setChecked(true);
-        ui->dataDirectory->setEnabled(true);
-        ui->ellipsisButton->setEnabled(true);
     }
+    UpdateFolderControls();
+}
+
+void Intro::setNetwork(ChainType chain, const QString& network_name)
+{
+    m_network_name = network_name.isEmpty() ? NetworkName(chain) : network_name;
+    UpdateStorageLabel();
+}
+
+QString Intro::NetworkName(ChainType chain)
+{
+    // The Network page's names for the three networks (doc/design/network-naming.md).
+    switch (chain) {
+    case ChainType::MAIN:
+        return tr("Quicksilver");
+    case ChainType::PUBLIC_TEST:
+        return tr("Quicksilver Public Test Network");
+    case ChainType::SANDBOX:
+        return tr("Quicksilver Sandbox");
+    }
+    assert(false);
+}
+
+void Intro::setFolderLocked(bool locked)
+{
+    m_folder_locked = locked;
+    ui->lblFolderLocked->setVisible(locked);
+    UpdateFolderControls();
+}
+
+void Intro::UpdateFolderControls()
+{
+    const bool custom = !m_folder_locked && ui->dataDirCustom->isChecked();
+    ui->dataDirDefault->setEnabled(!m_folder_locked);
+    ui->dataDirCustom->setEnabled(!m_folder_locked);
+    ui->dataDirectory->setEnabled(custom);
+    ui->ellipsisButton->setEnabled(custom);
+}
+
+void Intro::setConsensusOffered(bool offered)
+{
+    m_consensus_offered = offered;
+    ui->consensus->setVisible(offered);
+}
+
+std::optional<bool> Intro::getConsensusChoice() const
+{
+    if (!m_consensus_offered) return std::nullopt;
+    return ui->consensus->isChecked();
 }
 
 std::optional<int64_t> Intro::getPruneMiB() const
@@ -253,9 +314,16 @@ std::optional<int64_t> Intro::getPruneMiB() const
     }
 }
 
-bool Intro::IsNeeded(bool desktop_configured, bool datadir_exists)
+bool Intro::IsNeeded(bool desktop_configured, bool datadir_exists,
+                     ChainType chain, bool choice_made, bool consensus_enabled)
 {
-    return !desktop_configured || !datadir_exists;
+    if (!desktop_configured || !datadir_exists) return true;
+    return chain != ChainType::MAIN && ConsensusChoiceNeeded(choice_made, consensus_enabled);
+}
+
+bool Intro::ConsensusChoiceNeeded(bool choice_made, bool consensus_enabled)
+{
+    return !choice_made && !consensus_enabled;
 }
 
 bool Intro::DataDirHasChainData(const fs::path& datadir, const std::string& net_subdir)
@@ -308,9 +376,10 @@ ChainType Intro::ChainTypeForDataDir(const ArgsManager& args, const fs::path& da
     }
 }
 
-bool Intro::showIfNeeded(bool& did_show_intro, std::optional<int64_t>& prune_MiB)
+bool Intro::showIfNeeded(bool& did_show_intro, std::optional<int64_t>& prune_MiB, std::optional<bool>& consensus_choice)
 {
     did_show_intro = false;
+    consensus_choice.reset();
 
     QSettings settings;
     /* strDataDir is written only once this dialog has been completed, so its absence is
@@ -326,23 +395,54 @@ bool Intro::showIfNeeded(bool& did_show_intro, std::optional<int64_t>& prune_MiB
     dataDir = settings.value("strDataDir", dataDir).toString();
 
     std::error_code ec;  // a data directory the user cannot reach counts as absent
-    if(IsNeeded(desktop_configured, PathExists(GUIUtil::QStringToPath(dataDir), ec)) || gArgs.GetBoolArg("-choosedatadir", DEFAULT_CHOOSE_DATADIR) || settings.value("fReset", false).toBool() || gArgs.GetBoolArg("-resetguisettings", false))
+    const bool datadir_exists{PathExists(GUIUtil::QStringToPath(dataDir), ec)};
+
+    /* The network this run will use. The config file is not read until InitConfig,
+       after this dialog, so take a chain= set only there from the candidate directory's
+       config; otherwise the existing-chain probe would look in main's directory
+       (S0225-C-04). The probe follows the directory the dialog opens on; InitConfig
+       reads the chosen directory's config for everything after. A combination that
+       does not resolve is InitConfig's to report, so it adds no reason to show the
+       dialog here. */
+    std::optional<ChainType> chain;
+    try {
+        chain = ChainTypeForDataDir(gArgs, GUIUtil::QStringToPath(dataDir));
+    } catch (const std::exception&) {
+    }
+    /* That network's Consensus choice (F-720), from the file VaultFrame will use. */
+    bool choice_made{false};
+    bool consensus_enabled{false};
+    if (chain) {
+        const std::unique_ptr<QSettings> network_settings{NetworkSettings(*chain)};
+        choice_made = network_settings->value(QLatin1String(CONSENSUS_CHOICE_MADE_SETTING), false).toBool();
+        consensus_enabled = network_settings->value(QLatin1String(CONSENSUS_ENABLED_SETTING), false).toBool();
+    }
+
+    const bool choose_datadir{gArgs.GetBoolArg("-choosedatadir", DEFAULT_CHOOSE_DATADIR)};
+    const bool reset_gui_settings{gArgs.GetBoolArg("-resetguisettings", false)};
+    if (IsNeeded(desktop_configured, datadir_exists, chain.value_or(ChainType::MAIN), choice_made, consensus_enabled) ||
+        choose_datadir || settings.value("fReset", false).toBool() || reset_gui_settings)
     {
-        /* Use selectParams here to guarantee Params() can be used by node interface.
-           The config file is not read until InitConfig, after this dialog, so take a
-           chain= set only there from the candidate directory's config; otherwise the
-           existing-chain probe would look in main's directory (S0225-C-04). The probe
-           follows the directory the dialog opens on; InitConfig reads the chosen
-           directory's config for everything after. */
+        /* Use selectParams here to guarantee Params() can be used by node interface. */
+        if (!chain) return false;
         try {
-            SelectParams(ChainTypeForDataDir(gArgs, GUIUtil::QStringToPath(dataDir)));
+            SelectParams(*chain);
         } catch (const std::exception&) {
             return false;
         }
 
         /* If current default data directory does not exist, let the user choose one */
         Intro intro(nullptr, Params().AssumedBlockchainSize(), Params().AssumedChainStateSize(), BaseParams().DataDir());
+        intro.setNetwork(*chain, NetworkName(*chain));
         intro.setDataDirectory(dataDir);
+        /* The folder is shared by every network. Once this desktop has one, only an
+           explicit -choosedatadir moves it, so a developer network's dialog cannot move
+           main's data (F-720, C2). A saved folder that has gone is chosen again, as
+           before: there is nothing left there to protect. */
+        intro.setFolderLocked(desktop_configured && datadir_exists && !choose_datadir);
+        /* Ask about Consensus while this network's choice is not made. -resetguisettings
+           clears the network's settings, the choice with them, once this dialog closes. */
+        intro.setConsensusOffered(reset_gui_settings || ConsensusChoiceNeeded(choice_made, consensus_enabled));
         intro.setWindowIcon(QIcon(":icons/quicksilver"));
         did_show_intro = true;
 
@@ -375,6 +475,7 @@ bool Intro::showIfNeeded(bool& did_show_intro, std::optional<int64_t>& prune_MiB
 
         // Additional preferences:
         prune_MiB = intro.getPruneMiB();
+        consensus_choice = intro.getConsensusChoice();
 
         settings.setValue("strDataDir", dataDir);
         settings.setValue("fReset", false);
@@ -484,8 +585,7 @@ void Intro::on_dataDirDefault_clicked()
 
 void Intro::on_dataDirCustom_clicked()
 {
-    ui->dataDirectory->setEnabled(true);
-    ui->ellipsisButton->setEnabled(true);
+    UpdateFolderControls();
 }
 
 void Intro::startThread()
@@ -533,11 +633,9 @@ void Intro::UpdatePruneLabels(bool prune_checked)
 {
     m_required_space_gb = m_blockchain_size_gb + m_chain_state_size_gb;
     m_required_is_pruned = false;
-    QString storageRequiresMsg = tr("An estimated %1 GB of data will be stored in this directory, and it will grow over time.");
     if (prune_checked && m_prune_target_gb <= m_blockchain_size_gb) {
         m_required_space_gb = m_prune_target_gb + m_chain_state_size_gb;
         m_required_is_pruned = true;
-        storageRequiresMsg = tr("An estimated %1 GB of data will be stored in this directory.");
     }
     ui->lblExplanation3->setVisible(prune_checked);
     ui->lblExplanation3->setText(tr("With the %1 GB limit, the oldest blocks are deleted after validation once block data passes %1 GB. Expect about %2 GB on disk in all, including an estimated %3 GB of chain state.")
@@ -563,10 +661,29 @@ void Intro::UpdatePruneLabels(bool prune_checked)
                 //: Explanatory text on the capability of the current prune target.
                 : tr("(sufficient to restore backups %1 days old)").arg(expected_backup_days));
     }
-    ui->sizeWarningLabel->setText(
-        tr("When Consensus is running, %1 downloads and stores a copy of the Quicksilver block chain here.").arg(CLIENT_NAME) + " " +
-        storageRequiresMsg.arg(m_required_space_gb) + " " +
-        tr("The vault will also be stored in this directory.")
-    );
+    UpdateStorageLabel();
+}
+
+void Intro::UpdateStorageLabel()
+{
+    // F-720 (owner-signed 2026-11-30): one sentence for the folder, the vault and the
+    // chain, with that network's figures. They are first-year growth from the two
+    // chainparams values, the same sum Home's cost page quotes; with pruning ticked the
+    // line under the box gives the capped total. A network that publishes no estimate
+    // (sandbox: 0 + 0) gets no figure at all, never "0 GB".
+    if (m_blockchain_size_gb == 0) {
+        ui->sizeWarningLabel->setText(
+            tr("%1 keeps your vault in the folder below. If you enable Consensus, it also keeps a copy of the %2 blockchain there. This network has no published storage estimate.")
+                .arg(CLIENT_NAME)
+                .arg(m_network_name));
+    } else {
+        ui->sizeWarningLabel->setText(
+            tr("%1 keeps your vault in the folder below. If you enable Consensus, it also keeps a copy of the %2 blockchain there: about %3 GB in the first year (%4 GB of block data and %5 GB of chain state), growing after that.")
+                .arg(CLIENT_NAME)
+                .arg(m_network_name)
+                .arg(m_blockchain_size_gb + m_chain_state_size_gb)
+                .arg(m_blockchain_size_gb)
+                .arg(m_chain_state_size_gb));
+    }
     this->adjustSize();
 }

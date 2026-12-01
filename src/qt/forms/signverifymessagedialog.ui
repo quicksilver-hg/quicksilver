@@ -169,7 +169,7 @@
             <string>Reset all sign message fields</string>
            </property>
            <property name="text">
-            <string>Clear &amp;All</string>
+            <string>Clear All</string>
            </property>
            <property name="autoDefault">
             <bool>false</bool>
@@ -318,7 +318,7 @@
             <string>Reset all verify message fields</string>
            </property>
            <property name="text">
-            <string>Clear &amp;All</string>
+            <string>Clear All</string>
            </property>
            <property name="autoDefault">
             <bool>false</bool>

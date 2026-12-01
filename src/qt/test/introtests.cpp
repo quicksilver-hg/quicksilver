@@ -7,10 +7,12 @@
 #include <qt/guiconstants.h>
 #include <qt/guiutil.h>
 #include <qt/intro.h>
+#include <qt/vaultframe.h>
 
 #include <chainparams.h>
 #include <chainparamsbase.h>
 #include <common/args.h>
+#include <kernel/chainparams.h>
 #include <univalue.h>
 #include <util/chaintype.h>
 #include <util/fs.h>
@@ -22,6 +24,8 @@
 #include <QDialogButtonBox>
 #include <QPushButton>
 #include <QDir>
+#include <QLineEdit>
+#include <QRadioButton>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QLabel>
@@ -39,10 +43,14 @@
 #endif
 
 //! The first-run walk found both of these live on the first screen of a clean install.
+//!
+//! F-720 (owner-signed 2026-11-30): the explanation that carried these (A9) is replaced by
+//! the one storage sentence S1, so the checks now read that sentence. Its figure is the
+//! first-year growth, in place of A9's "estimated at up to about 1 GB a year".
 void IntroTests::explanationLeavesNoPlaceholderAndNoInheritedYear()
 {
     Intro intro(nullptr, /*blockchain_size_gb=*/1, /*chain_state_size_gb=*/1);
-    QLabel* explanation = intro.findChild<QLabel*>(QStringLiteral("lblExplanation1"));
+    QLabel* explanation = intro.findChild<QLabel*>(QStringLiteral("sizeWarningLabel"));
     QVERIFY(explanation);
     const QString text = explanation->text();
 
@@ -56,7 +64,7 @@ void IntroTests::explanationLeavesNoPlaceholderAndNoInheritedYear()
 
     // The figure that is claimed has to be the one passed in, presented as an estimate
     // (F-601, owner 2026-11-12).
-    QVERIFY(text.contains(QStringLiteral("The block data is estimated at up to about 1 GB a year.")));
+    QVERIFY(text.contains(QStringLiteral("about 2 GB in the first year (1 GB of block data and 1 GB of chain state), growing after that.")));
 }
 
 //! First-run walk: the first screen still described the initial block download of the
@@ -65,18 +73,25 @@ void IntroTests::explanationLeavesNoPlaceholderAndNoInheritedYear()
 //! The sentences around the figures were inherited, and they promised a download of
 //! history that did not exist on launch day. The replacement has to stay true once the
 //! chain has history, which it now does (F-601 dropped "This chain begins at height 0").
+//!
+//! F-720 (owner-signed 2026-11-30): S1 replaces A3-A6 and A9, and A10 (the hardware
+//! warning) is dropped, so these checks read S1 in sizeWarningLabel. Three assertions
+//! changed because the signed wording replaced their text: the growth figure is now
+//! "in the first year" (S1 says so deliberately: it is what makes the 1 + 1 figures
+//! true as written), the A10 hardware-warning label no longer exists, and the storage
+//! sentence opens "If you enable Consensus" in place of A4's "When Consensus is running".
 void IntroTests::explanationDoesNotPromiseADownloadOfHistoryThatMayNotExist()
 {
     Intro intro(nullptr, /*blockchain_size_gb=*/1, /*chain_state_size_gb=*/1);
 
-    QLabel* first_label = intro.findChild<QLabel*>(QStringLiteral("lblExplanation1"));
+    QLabel* first_label = intro.findChild<QLabel*>(QStringLiteral("sizeWarningLabel"));
     QVERIFY(first_label);
     const QString first = first_label->text();
     // The figure is an estimate of what the chain grows by, not the weight of a download
     // waiting to happen, and the launch-day framing is gone.
-    QVERIFY(first.contains(QStringLiteral("estimated at up to about 1 GB a year")));
+    QVERIFY(first.contains(QStringLiteral("about 2 GB in the first year")));
+    QVERIFY(first.contains(QStringLiteral("growing after that")));
     QVERIFY(!first.contains(QStringLiteral("height 0")));
-    QVERIFY(!first.contains(QStringLiteral("first year")));
     QVERIFY(!first.contains(QStringLiteral("download and process the full block chain")));
     // G12: clicking OK does not start a node. The desktop shows the main window with
     // consensus Optional and not running, and nothing downloads or validates until the
@@ -87,14 +102,9 @@ void IntroTests::explanationDoesNotPromiseADownloadOfHistoryThatMayNotExist()
     QVERIFY(first.contains(QStringLiteral("Consensus")));
     QVERIFY(!first.contains(QRegularExpression(QStringLiteral("%[0-9]"))));
 
-    QLabel* second_label = intro.findChild<QLabel*>(QStringLiteral("lblExplanation2"));
-    QVERIFY(second_label);
-    const QString second = second_label->text();
-    // There is no initial synchronisation on a chain nobody has mined yet.
-    QVERIFY(!second.contains(QStringLiteral("initial synchronisation")));
-    // The hardware warning is worth keeping -- validation is demanding whenever it happens.
-    QVERIFY(second.contains(QStringLiteral("hardware problems")));
-    QVERIFY(!second.contains(QRegularExpression(QStringLiteral("%[0-9]"))));
+    // A10, the inherited hardware warning, is dropped with the rest of the old text.
+    QVERIFY(!intro.findChild<QLabel*>(QStringLiteral("lblExplanation2")));
+    QVERIFY(!first.contains(QStringLiteral("initial synchronisation")));
 
     // The pruning texts below describe the ticked box. Since F-705 the box starts unticked
     // (a new desktop keeps the full chain), so tick it first; the texts are unchanged.
@@ -115,8 +125,7 @@ void IntroTests::explanationDoesNotPromiseADownloadOfHistoryThatMayNotExist()
     QLabel* size_warning = intro.findChild<QLabel*>(QStringLiteral("sizeWarningLabel"));
     QVERIFY(size_warning);
     QVERIFY(!size_warning->text().contains(QStringLiteral("will download and store")));
-    QVERIFY(size_warning->text().contains(QStringLiteral("When Consensus is running")));
-    QVERIFY(size_warning->text().contains(QStringLiteral("An estimated 2 GB of data will be stored in this directory, and it will grow over time.")));
+    QVERIFY(size_warning->text().contains(QStringLiteral("If you enable Consensus")));
 
     // A limit below a year of block data: the limit plus the chain state.
     Intro larger(nullptr, /*blockchain_size_gb=*/5, /*chain_state_size_gb=*/1);
@@ -125,7 +134,9 @@ void IntroTests::explanationDoesNotPromiseADownloadOfHistoryThatMayNotExist()
     larger_prune->setChecked(true);
     QCOMPARE(larger.findChild<QLabel*>(QStringLiteral("lblExplanation3"))->text(),
              QStringLiteral("With the 4 GB limit, the oldest blocks are deleted after validation once block data passes 4 GB. Expect about 5 GB on disk in all, including an estimated 1 GB of chain state."));
-    QVERIFY(larger.findChild<QLabel*>(QStringLiteral("sizeWarningLabel"))->text().contains(QStringLiteral("An estimated 5 GB of data will be stored in this directory.")));
+    // The storage sentence keeps the first-year figure of the full chain; A5's pruned
+    // variant is gone with A5 (S1), and the line above gives the capped total.
+    QVERIFY(larger.findChild<QLabel*>(QStringLiteral("sizeWarningLabel"))->text().contains(QStringLiteral("about 6 GB in the first year (5 GB of block data and 1 GB of chain state)")));
 }
 
 void IntroTests::pruneSuffixReadsGrammaticallyWithNoCatalogue()
@@ -456,7 +467,8 @@ void IntroTests::vaultFolderFailureDoesNotRejectNewDataDirectory()
     driver.start(10);
     bool shown{false};
     std::optional<int64_t> prune;
-    const bool accepted = Intro::showIfNeeded(shown, prune);
+    std::optional<bool> consensus_choice;
+    const bool accepted = Intro::showIfNeeded(shown, prune, consensus_choice);
     driver.stop();
     if (saved_umask) umask(*saved_umask);
     SelectParams(saved_chain);
@@ -670,7 +682,8 @@ void IntroTests::firstRunQuestionComesFromTheSavedDataDirSetting()
         });
         driver.start(10);
         std::optional<int64_t> prune;
-        const bool accepted = Intro::showIfNeeded(shown, prune);
+        std::optional<bool> consensus_choice;
+        const bool accepted = Intro::showIfNeeded(shown, prune, consensus_choice);
         driver.stop();
         return accepted;
     };
@@ -730,4 +743,249 @@ void IntroTests::pruneArgumentLocksTheChoiceAndNothingIsWritten()
     QVERIFY(prune->isChecked());
     QVERIFY(!prune->isEnabled());
     QVERIFY(!intro.getPruneMiB().has_value());
+}
+
+//! F-720: a network's Consensus question is answered once, either way. An opt-in saved
+//! by an older version, before the "choice made" key existed, counts as an answer.
+void IntroTests::consensusChoiceNeededTable()
+{
+    QVERIFY(Intro::ConsensusChoiceNeeded(/*choice_made=*/false, /*consensus_enabled=*/false));
+    QVERIFY(!Intro::ConsensusChoiceNeeded(/*choice_made=*/false, /*consensus_enabled=*/true));
+    QVERIFY(!Intro::ConsensusChoiceNeeded(/*choice_made=*/true, /*consensus_enabled=*/false));
+    QVERIFY(!Intro::ConsensusChoiceNeeded(/*choice_made=*/true, /*consensus_enabled=*/true));
+}
+
+//! F-720: a configured desktop's first visit to a developer network shows the dialog,
+//! for that network's Consensus choice. Main is asked only on the desktop's first run.
+void IntroTests::developerNetworkFirstVisitShowsIntro()
+{
+    // The rule.
+    QVERIFY(Intro::IsNeeded(/*desktop_configured=*/true, /*datadir_exists=*/true, ChainType::PUBLIC_TEST, /*choice_made=*/false, /*consensus_enabled=*/false));
+    QVERIFY(Intro::IsNeeded(/*desktop_configured=*/true, /*datadir_exists=*/true, ChainType::SANDBOX, /*choice_made=*/false, /*consensus_enabled=*/false));
+    QVERIFY(!Intro::IsNeeded(/*desktop_configured=*/true, /*datadir_exists=*/true, ChainType::MAIN, /*choice_made=*/false, /*consensus_enabled=*/false));
+    QVERIFY(!Intro::IsNeeded(/*desktop_configured=*/true, /*datadir_exists=*/true, ChainType::PUBLIC_TEST, /*choice_made=*/true, /*consensus_enabled=*/false));
+    QVERIFY(!Intro::IsNeeded(/*desktop_configured=*/true, /*datadir_exists=*/true, ChainType::PUBLIC_TEST, /*choice_made=*/false, /*consensus_enabled=*/true));
+
+    // The input showIfNeeded feeds it: publictest's own settings file, read before the
+    // application is renamed for that network.
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const fs::path configured{GUIUtil::QStringToPath(temp.path()) / "configured"};
+    fs::create_directories(configured);
+    QSettings settings;
+    const QVariant saved = settings.value("strDataDir");
+    const QVariant saved_reset = settings.value("fReset");
+    settings.remove("fReset");
+    settings.setValue("strDataDir", GUIUtil::PathToQString(configured));
+    settings.sync();
+    QSettings publictest{QSettings::defaultFormat(), QSettings::UserScope, QStringLiteral(QAPP_ORG_NAME), QStringLiteral(QAPP_APP_NAME_PUBLIC_TEST)};
+    publictest.clear();
+    publictest.sync();
+    QSettings main_network{QSettings::defaultFormat(), QSettings::UserScope, QStringLiteral(QAPP_ORG_NAME), QStringLiteral(QAPP_APP_NAME_DEFAULT)};
+    main_network.clear();
+    main_network.sync();
+    const auto saved_datadir = gArgs.GetArg("-datadir");
+    gArgs.ForceSetArg("-datadir", "");
+    const ChainType saved_chain = Params().GetChainType();
+
+    // Runs showIfNeeded and cancels any dialog it opens.
+    const auto show_if_needed = [&](bool& shown) {
+        QTimer driver;
+        connect(&driver, &QTimer::timeout, [&] {
+            if (auto* intro = qobject_cast<Intro*>(QApplication::activeModalWidget())) intro->reject();
+        });
+        driver.start(10);
+        std::optional<int64_t> prune;
+        std::optional<bool> consensus_choice;
+        const bool accepted = Intro::showIfNeeded(shown, prune, consensus_choice);
+        driver.stop();
+        return accepted;
+    };
+
+    bool shown_main{true};
+    const bool accepted_main = show_if_needed(shown_main);
+
+    gArgs.ForceSetArg("-chain", "publictest");
+    bool shown_publictest{false};
+    const bool accepted_publictest = show_if_needed(shown_publictest);
+    publictest.sync();
+    const bool cancel_wrote_choice{publictest.contains(QLatin1String(CONSENSUS_CHOICE_MADE_SETTING)) ||
+                                   publictest.contains(QLatin1String(CONSENSUS_ENABLED_SETTING))};
+
+    // Answered on publictest: no dialog.
+    publictest.setValue(QLatin1String(CONSENSUS_CHOICE_MADE_SETTING), true);
+    publictest.sync();
+    bool shown_answered{true};
+    const bool accepted_answered = show_if_needed(shown_answered);
+
+    gArgs.LockSettings([](common::Settings& s) { s.forced_settings.erase("chain"); });
+    SelectParams(saved_chain);
+    if (saved_datadir) gArgs.ForceSetArg("-datadir", *saved_datadir);
+    else gArgs.LockSettings([](common::Settings& s) { s.forced_settings.erase("datadir"); });
+    if (saved.isValid()) settings.setValue("strDataDir", saved);
+    else settings.remove("strDataDir");
+    if (saved_reset.isValid()) settings.setValue("fReset", saved_reset);
+    publictest.clear();
+
+    QVERIFY(!shown_main);
+    QVERIFY(accepted_main);
+    QVERIFY(shown_publictest);
+    // Cancelled: start-up ends, as on a first run, and nothing is recorded for publictest.
+    QVERIFY(!accepted_publictest);
+    QVERIFY(!cancel_wrote_choice);
+    QVERIFY(!shown_answered);
+    QVERIFY(accepted_answered);
+}
+
+//! F-720: vault-first opt-in. The box is offered unticked, and an untouched box is a
+//! decline. A dialog that does not offer it has no answer to give.
+void IntroTests::consensusBoxUntickedByDefault()
+{
+    {
+        Intro intro(nullptr, /*blockchain_size_gb=*/1, /*chain_state_size_gb=*/1);
+        intro.setConsensusOffered(true);
+        QCheckBox* box = intro.findChild<QCheckBox*>(QStringLiteral("consensus"));
+        QVERIFY(box);
+        QVERIFY(box->isVisibleTo(&intro));
+        QVERIFY(!box->isChecked());
+        QCOMPARE(intro.getConsensusChoice(), std::optional<bool>{false});
+        box->setChecked(true);
+        QCOMPARE(intro.getConsensusChoice(), std::optional<bool>{true});
+    }
+    {
+        Intro intro(nullptr, /*blockchain_size_gb=*/1, /*chain_state_size_gb=*/1);
+        QCheckBox* box = intro.findChild<QCheckBox*>(QStringLiteral("consensus"));
+        QVERIFY(box);
+        QVERIFY(!box->isVisibleTo(&intro));
+        QCOMPARE(intro.getConsensusChoice(), std::nullopt);
+        intro.setConsensusOffered(false);
+        QCOMPARE(intro.getConsensusChoice(), std::nullopt);
+    }
+}
+
+//! F-720, C2: the data folder is shared by every network, so a developer network's
+//! dialog shows it locked. -choosedatadir is an explicit request to move it.
+void IntroTests::folderLockedOnDeveloperNetwork()
+{
+    const auto folder_state = [](const Intro& intro) {
+        const auto* default_button = intro.findChild<QRadioButton*>(QStringLiteral("dataDirDefault"));
+        const auto* custom_button = intro.findChild<QRadioButton*>(QStringLiteral("dataDirCustom"));
+        const auto* path = intro.findChild<QLineEdit*>(QStringLiteral("dataDirectory"));
+        const auto* ellipsis = intro.findChild<QPushButton*>(QStringLiteral("ellipsisButton"));
+        const auto* locked_line = intro.findChild<QLabel*>(QStringLiteral("lblFolderLocked"));
+        if (!default_button || !custom_button || !path || !ellipsis || !locked_line) return QStringLiteral("missing widget");
+        return QStringLiteral("default=%1 custom=%2 path=%3 ellipsis=%4 line=%5")
+            .arg(default_button->isEnabled()).arg(custom_button->isEnabled()).arg(path->isEnabled())
+            .arg(ellipsis->isEnabled()).arg(locked_line->isVisibleTo(&intro));
+    };
+    const QString locked{QStringLiteral("default=0 custom=0 path=0 ellipsis=0 line=1")};
+
+    {
+        Intro intro(nullptr, /*blockchain_size_gb=*/1, /*chain_state_size_gb=*/1);
+        intro.setDataDirectory(QStringLiteral("/somewhere/custom"));
+        QCOMPARE(folder_state(intro), QStringLiteral("default=1 custom=1 path=1 ellipsis=1 line=0"));
+        intro.setFolderLocked(true);
+        QCOMPARE(folder_state(intro), locked);
+        QCOMPARE(intro.findChild<QLabel*>(QStringLiteral("lblFolderLocked"))->text(),
+                 QStringLiteral("This folder is shared by all networks and can only be changed on first run."));
+        // Setting the directory again (the default-folder radio does this) keeps it locked.
+        intro.setDataDirectory(QStringLiteral("/somewhere/else"));
+        QCOMPARE(folder_state(intro), locked);
+    }
+
+    // Through showIfNeeded: a configured desktop's publictest dialog, without and with
+    // -choosedatadir.
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const fs::path configured{GUIUtil::QStringToPath(temp.path()) / "configured"};
+    fs::create_directories(configured);
+    QSettings settings;
+    const QVariant saved = settings.value("strDataDir");
+    const QVariant saved_reset = settings.value("fReset");
+    settings.remove("fReset");
+    settings.setValue("strDataDir", GUIUtil::PathToQString(configured));
+    settings.sync();
+    QSettings publictest{QSettings::defaultFormat(), QSettings::UserScope, QStringLiteral(QAPP_ORG_NAME), QStringLiteral(QAPP_APP_NAME_PUBLIC_TEST)};
+    publictest.clear();
+    publictest.sync();
+    const auto saved_datadir = gArgs.GetArg("-datadir");
+    gArgs.ForceSetArg("-datadir", "");
+    gArgs.ForceSetArg("-chain", "publictest");
+    const ChainType saved_chain = Params().GetChainType();
+
+    const auto state_shown = [&] {
+        QString state{QStringLiteral("not shown")};
+        QTimer driver;
+        connect(&driver, &QTimer::timeout, [&] {
+            if (auto* intro = qobject_cast<Intro*>(QApplication::activeModalWidget())) {
+                state = folder_state(*intro);
+                intro->reject();
+            }
+        });
+        driver.start(10);
+        bool shown{false};
+        std::optional<int64_t> prune;
+        std::optional<bool> consensus_choice;
+        Intro::showIfNeeded(shown, prune, consensus_choice);
+        driver.stop();
+        return state;
+    };
+    const QString state_plain = state_shown();
+    gArgs.ForceSetArg("-choosedatadir", "1");
+    const QString state_choose = state_shown();
+
+    gArgs.LockSettings([](common::Settings& s) {
+        s.forced_settings.erase("chain");
+        s.forced_settings.erase("choosedatadir");
+    });
+    SelectParams(saved_chain);
+    if (saved_datadir) gArgs.ForceSetArg("-datadir", *saved_datadir);
+    else gArgs.LockSettings([](common::Settings& s) { s.forced_settings.erase("datadir"); });
+    if (saved.isValid()) settings.setValue("strDataDir", saved);
+    else settings.remove("strDataDir");
+    if (saved_reset.isValid()) settings.setValue("fReset", saved_reset);
+    publictest.clear();
+
+    QCOMPARE(state_plain, locked);
+    QCOMPARE(state_choose, QStringLiteral("default=1 custom=1 path=1 ellipsis=1 line=0"));
+}
+
+//! F-720: S1-S4 as the owner signed them on 2026-11-30, character for character, with
+//! each network's own figures. Written out, not computed, so a reworded string or a
+//! moved chainparams figure fails here and is read again.
+void IntroTests::signedStringsVerbatim()
+{
+    const auto storage_text = [](const CChainParams& params, ChainType chain) {
+        Intro intro(nullptr, params.AssumedBlockchainSize(), params.AssumedChainStateSize());
+        intro.setNetwork(chain, Intro::NetworkName(chain));
+        return intro.findChild<QLabel*>(QStringLiteral("sizeWarningLabel"))->text();
+    };
+    // S1, main and public test (1 + 1 GB).
+    QCOMPARE(storage_text(*CChainParams::Main(), ChainType::MAIN),
+             QStringLiteral("Quicksilver keeps your vault in the folder below. If you enable Consensus, it also keeps a copy of the Quicksilver blockchain there: about 2 GB in the first year (1 GB of block data and 1 GB of chain state), growing after that."));
+    QCOMPARE(storage_text(*CChainParams::PublicTest(), ChainType::PUBLIC_TEST),
+             QStringLiteral("Quicksilver keeps your vault in the folder below. If you enable Consensus, it also keeps a copy of the Quicksilver Public Test Network blockchain there: about 2 GB in the first year (1 GB of block data and 1 GB of chain state), growing after that."));
+    // S4, sandbox (0 + 0): no figure, never "0 GB".
+    const QString sandbox{storage_text(*CChainParams::Sandbox({}), ChainType::SANDBOX)};
+    QCOMPARE(sandbox,
+             QStringLiteral("Quicksilver keeps your vault in the folder below. If you enable Consensus, it also keeps a copy of the Quicksilver Sandbox blockchain there. This network has no published storage estimate."));
+    QVERIFY(!sandbox.contains(QStringLiteral("0 GB")));
+
+    // Distinct figures land in their own places: %3 the sum, %4 block data, %5 chain state.
+    {
+        Intro intro(nullptr, /*blockchain_size_gb=*/6, /*chain_state_size_gb=*/5);
+        QVERIFY(intro.findChild<QLabel*>(QStringLiteral("sizeWarningLabel"))->text().endsWith(
+            QStringLiteral("there: about 11 GB in the first year (6 GB of block data and 5 GB of chain state), growing after that.")));
+    }
+
+    // S2 and S3.
+    Intro intro(nullptr, /*blockchain_size_gb=*/1, /*chain_state_size_gb=*/1);
+    QCheckBox* box = intro.findChild<QCheckBox*>(QStringLiteral("consensus"));
+    QVERIFY(box);
+    QCOMPARE(box->text(), QStringLiteral("Enable Consensus"));
+    QCOMPARE(box->toolTip(), QStringLiteral("Consensus verifies the blockchain on this computer. The vault needs it to see incoming payments and to send. You can turn it on later from Home."));
+    QCOMPARE(intro.findChild<QLabel*>(QStringLiteral("lblFolderLocked"))->text(),
+             QStringLiteral("This folder is shared by all networks and can only be changed on first run."));
+    // S8: one term for the chain in the prune box.
+    QCOMPARE(intro.findChild<QCheckBox*>(QStringLiteral("prune"))->text(), QStringLiteral("Limit blockchain storage to"));
 }

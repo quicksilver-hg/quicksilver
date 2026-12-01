@@ -48,9 +48,10 @@ With no network option the desktop starts on `main`.
 This is the single most important thing to know about the desktop, because
 nothing fails and nothing warns:
 
-- The first-run screen asks where to store data and how much disk to use. It
-  says the ledger will be built from the genesis block onward when you press
-  OK. That describes what happens *after* the step below, not on OK.
+- The first-run screen asks where to store data and how much disk to use, and
+  offers an **Enable Consensus** box, unticked. Leave it unticked and no node
+  starts. Tick it and the desktop turns Consensus on once its window opens, the
+  same way the Home button below does.
 - The main window then opens with **Consensus** shown as *Optional* and not
   running. No node has started, no peer has been dialled, no Tor has been
   launched. Quicksilver writes its own log to `debug.log` in the network's
@@ -62,12 +63,15 @@ nothing fails and nothing warns:
 - **Mine / Mint** and the **Network** page both redirect to the opt-in page
   while it is off.
 
-To turn it on: **Home → Review cost → Enable consensus**.
+To turn it on later: **Home → Turn on Consensus… → Enable Consensus**.
 
 The opt-in page states the storage cost and what the vault cannot do without
-consensus, and highlights *Enable consensus*. The choice is remembered per network, in that network's Qt settings
-(`Desktop/ConsensusEnabled`) rather than in `quicksilver.conf`, so it is made
-once per network and not per launch.
+consensus, and highlights *Enable Consensus*. The choice is remembered per network, in that network's Qt settings
+(`Desktop/ConsensusEnabled`, and `Desktop/ConsensusChoiceMade` once it is answered)
+rather than in `quicksilver.conf`, so it is made once per network and not per launch.
+The first visit to the public test network or the sandbox shows the first-run screen
+again for that network's choice, with the data folder locked: the folder is shared by
+all networks.
 
 Consensus needs a `tor` executable. The Windows installer puts one beside
 `quicksilver.exe`, so an installed desktop needs nothing more. On Unix, install

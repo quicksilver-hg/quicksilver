@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <memory>
 #include <optional>
@@ -85,6 +86,23 @@ void AttemptRateWindow::Reset()
     m_buckets.fill(0);
     m_first.reset();
     m_last.reset();
+}
+
+namespace {
+//! The miner's clock for the attempt rate and the window cap. The steady clock,
+//! so a wall-clock step cannot stretch or shrink a window, and the mockable one,
+//! so unit tests can run a window on mock time.
+SteadySeconds MinerNow()
+{
+    return SteadySeconds{std::chrono::duration_cast<std::chrono::seconds>(MockableSteadyClock::now().time_since_epoch())};
+}
+} // namespace
+
+uint64_t MiningWindowBudget(std::optional<double> rate)
+{
+    if (!rate) return FIRST_WINDOW_GRAPHS;
+    const double graphs{std::round(*rate * double(WINDOW_TARGET_SECONDS))};
+    return static_cast<uint64_t>(std::clamp(graphs, 1.0, double(MAX_WINDOW_GRAPHS)));
 }
 
 bool CpuBlockFallbackEnabled(uint8_t edgebits)
@@ -188,7 +206,7 @@ MiningStatus MiningService::GetStatus() const
 
 std::optional<double> MiningService::RecentAttemptRate() const
 {
-    return m_rate.Rate(Now<SteadySeconds>());
+    return m_rate.Rate(MinerNow());
 }
 
 namespace {
@@ -312,11 +330,16 @@ void MiningService::Run(CScript payout_script)
                 }
             }
 
-            uint64_t budget = 4096;
+            // F-706: the time stamped above is only as current as this window is
+            // short, so size it to about WINDOW_TARGET_SECONDS at the measured rate.
+            // The rate spans template rebuilds and is reset only by Start(), so a
+            // new tip does not send the next window back to FIRST_WINDOW_GRAPHS.
+            const auto window_start{MockableSteadyClock::now()};
+            uint64_t budget = MiningWindowBudget(m_rate.Rate(MinerNow()));
             cuckatoo::GpuSolveStatus solver_status{cuckatoo::GpuSolveStatus::kNoCycle};
             std::vector<cuckatoo::GpuDeviceFault> gpu_faults;
             bool template_changed{false};
-            const std::function<bool()> abandon{[this, &parent, template_pool_updates, &template_changed] {
+            const std::function<bool()> abandon{[this, &parent, template_pool_updates, &template_changed, window_start] {
                 if (m_interrupt.load() || !m_active.load()) {
                     template_changed = true;
                     return true;
@@ -324,11 +347,15 @@ void MiningService::Run(CScript payout_script)
                 const auto t = m_mining.getTip();
                 template_changed = (t && t->hash != parent) ||
                     m_mining.getTransactionsUpdated() != template_pool_updates;
-                return template_changed;
+                if (template_changed) return true;
+                // The safety cap. template_changed stays false: a capped window is
+                // an ordinary unsolved one, and the loop below goes on to the next
+                // window on this template with a fresh time.
+                return MockableSteadyClock::now() - window_start >= std::chrono::seconds{WINDOW_CAP_SECONDS};
             }};
             const std::function<void()> on_attempt{[this] {
                 m_attempts.fetch_add(1, std::memory_order_relaxed);
-                m_rate.Record(Now<SteadySeconds>());
+                m_rate.Record(MinerNow());
             }};
             const bool solved = solve_for_testing
                 ? solve_for_testing(m_chainman, block, budget, cpu_fallback, abandon, on_attempt,
