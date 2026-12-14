@@ -77,7 +77,7 @@
           </font>
          </property>
          <property name="text">
-          <string>Sign Tx</string>
+          <string>Sign transaction</string>
          </property>
          <property name="autoDefault">
           <bool>true</bool>
@@ -93,7 +93,7 @@
        <item>
         <widget class="QPushButton" name="broadcastTransactionButton">
          <property name="text">
-          <string>Broadcast Tx</string>
+          <string>Broadcast transaction</string>
          </property>
         </widget>
        </item>

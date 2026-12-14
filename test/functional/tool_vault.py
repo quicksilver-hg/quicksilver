@@ -75,7 +75,7 @@ class ToolVaultTest(QuicksilverTestFramework):
 
     def get_expected_info_output(self, name="", transactions=0, keypool=2, address=0, imported_privs=0):
         vault_name = self.default_vault_name if name == "" else name
-        output_types = 3  # Base58, Bech32, Bech32m
+        output_types = 2  # Base58, Bech32; a new vault has no Taproot (Bech32m) descriptor (D5)
         return textwrap.dedent('''\
             Vault info
             ==========
@@ -274,8 +274,9 @@ class ToolVaultTest(QuicksilverTestFramework):
         self.log.debug('Vault file timestamp after calling getvaultinfo: {}'.format(timestamp_after))
 
         assert_equal(0, out['txcount'])
-        assert_equal(3000, out['keypoolsize'])
-        assert_equal(3000, out['keypoolsize_hd_internal'])
+        # 1000 keys for each of the two default address types (no Taproot, D5)
+        assert_equal(2000, out['keypoolsize'])
+        assert_equal(2000, out['keypoolsize_hd_internal'])
 
         self.log_vault_timestamp_comparison(timestamp_before, timestamp_after)
         assert_equal(timestamp_before, timestamp_after)
@@ -446,7 +447,7 @@ class ToolVaultTest(QuicksilverTestFramework):
             Descriptors: yes
             Encrypted: no
             HD (hd seed available): yes
-            Keypool Size: 6
+            Keypool Size: 4
             Transactions: 4
             Address Book: 4
         ''')

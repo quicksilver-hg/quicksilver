@@ -407,9 +407,8 @@ class ListSinceBlockTest(QuicksilverTestFramework):
         assert_equal(len(wo_vault.listsinceblock()["transactions"]), 0)
         addr_a = self.nodes[0].deriveaddresses(multi_a, 0)[0]
         addr_b = self.nodes[0].deriveaddresses(multi_b, 0)[0]
-        self.nodes[2].sendtoaddress(addr_a, 1)
-        self.nodes[2].sendtoaddress(addr_b, 2)
-        self.generate(self.nodes[2], 1)
+        # The vault pays no P2WSH address (F-677): the coins are mined directly.
+        self.mine_outpoints(self.nodes[2], outputs=[{addr_a: 1}, {addr_b: 2}])
 
         # We can identify on which descriptor each coin was received.
         coins = wo_vault.listsinceblock()["transactions"]
@@ -426,7 +425,9 @@ class ListSinceBlockTest(QuicksilverTestFramework):
         # Create a UTxO paying to one of our change addresses.
         block_hash = self.nodes[2].getbestblockhash()
         addr = self.nodes[2].getrawchangeaddress()
-        self.nodes[2].sendtoaddress(addr, 1)
+        # Not 1 Hg: the vault holds a 1-Hg coin (the P2WSH coins of test_desc are mined now, F-677,
+        # so no payment spends it), and an exact match would leave no change.
+        self.nodes[2].sendtoaddress(addr, 1.5)
 
         # If we don't list change, we won't have an entry for it.
         coins = self.nodes[2].listsinceblock(blockhash=block_hash)["transactions"]

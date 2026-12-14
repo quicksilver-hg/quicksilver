@@ -38,8 +38,10 @@
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <random.h>
+#include <script/interpreter.h>
 #include <script/script.h>
 #include <script/sigcache.h>
+#include <script/solver.h>
 #include <tinyformat.h>
 #include <txdb.h>
 #include <txrelaypool.h>
@@ -265,15 +267,51 @@ static void LimitRelayPoolSize(CTxRelayPool& pool, CCoinsViewCache& coins_cache)
         coins_cache.Uncache(removed);
 }
 
-void Chainstate::MaybeUpdateRelayPoolForReorg(
-    DisconnectedBlockTransactions& disconnectpool,
-    bool fAddToRelayPool)
+void Chainstate::RemoveRelayPoolTxsFailingNextBlockRules()
 {
     if (!m_relaypool) return;
 
     AssertLockHeld(cs_main);
     AssertLockHeld(m_relaypool->cs);
-    std::vector<uint256> vHashUpdate;
+    const int next_height{m_chain.Height() + 1};
+    const unsigned int flags{GetStandardScriptVerifyFlags(next_height, m_chainman.GetConsensus())};
+    const bool pq_active{IsPQActiveAt(next_height, m_chainman.GetConsensus())};
+    CCoinsViewRelayPool view_relaypool{&CoinsTip(), *m_relaypool};
+    m_relaypool->removeIf([&](CTxRelayPool::txiter it) EXCLUSIVE_LOCKS_REQUIRED(m_relaypool->cs, ::cs_main) {
+        AssertLockHeld(m_relaypool->cs);
+        AssertLockHeld(::cs_main);
+        const CTransaction& tx{it->GetTx()};
+        // D8: from the fork height a block may create only witness v2 and OP_RETURN outputs.
+        if (pq_active && !OutputsAllowedFromPQFork(tx)) return true;
+        if (!pq_active) {
+            for (const CTxOut& txout : tx.vout) {
+                int version;
+                std::vector<unsigned char> program;
+                if (txout.scriptPubKey.IsWitnessProgram(version, program) && version == 2 && program.size() == WITNESS_V2_SLHDSA_SIZE) return true;
+            }
+        }
+        CCoinsViewCache view{&view_relaypool};
+        for (const CTxIn& txin : tx.vin) {
+            // Mid-reorg a parent may be neither confirmed nor in the pool; the reorg handling decides.
+            if (!view.HaveCoin(txin.prevout)) return false;
+        }
+        TxValidationState state;
+        PrecomputedTransactionData txdata;
+        return !CheckInputScripts(tx, state, view, flags, /*cacheSigStore=*/true, /*cacheFullScriptStore=*/false, txdata, m_chainman.m_validation_cache);
+    }, RelayPoolRemovalReason::REORG);
+}
+
+void Chainstate::MaybeUpdateRelayPoolForReorg(
+    DisconnectedBlockTransactions& disconnectpool,
+    bool fAddToRelayPool,
+    int old_tip_height,
+    int fork_height)
+{
+    if (!m_relaypool) return;
+
+    AssertLockHeld(cs_main);
+    AssertLockHeld(m_relaypool->cs);
+    std::vector<Txid> vHashUpdate;
     {
         // disconnectpool is ordered so that the front is the most recently-confirmed
         // transaction (the last tx of the block at the tip) in the disconnected chain.
@@ -355,6 +393,22 @@ void Chainstate::MaybeUpdateRelayPoolForReorg(
 
     // We also need to remove any now-immature transactions
     m_relaypool->removeForReorg(m_chain, filter_final_and_mature);
+    // F-724: recheck the pool only when this reorg crossed a boundary. Crossing up through the sunset,
+    // ConnectTip has already rechecked, but it skipped transactions whose parents were then in
+    // disconnected blocks; crossing back below the fork, transactions accepted under the witness v2
+    // rules (32-byte v2 outputs and spends) are no longer standard.
+    const Consensus::Params& consensus{m_chainman.GetConsensus()};
+    const int next_height{m_chain.Height() + 1};
+    const bool crossed_sunset{!(GetStandardScriptVerifyFlags(fork_height + 1, consensus) & SCRIPT_VERIFY_NO_SECP) &&
+                              (GetStandardScriptVerifyFlags(next_height, consensus) & SCRIPT_VERIFY_NO_SECP)};
+    const bool left_fork{IsPQActiveAt(old_tip_height + 1, consensus) && !IsPQActiveAt(next_height, consensus)};
+    // D8: crossing up into the fork, transactions that create outputs other than witness v2 and
+    // OP_RETURN can no longer be mined. ConnectTip of the block before the fork already dropped them;
+    // this keeps the pool right whichever way the reorg reached the fork.
+    const bool entered_fork{!IsPQActiveAt(fork_height + 1, consensus) && IsPQActiveAt(next_height, consensus)};
+    if (crossed_sunset || left_fork || entered_fork) {
+        RemoveRelayPoolTxsFailingNextBlockRules();
+    }
     // Re-limit relaypool size, in case we added any transactions
     LimitRelayPoolSize(*m_relaypool, this->CoinsTip());
 }
@@ -751,8 +805,21 @@ bool RelayPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
 
     // Rather not work on nonstandard transactions unless the selected network permits it.
     std::string reason;
-    if (m_pool.m_opts.require_standard && !IsStandardTx(tx, m_pool.m_opts.max_datacarrier_bytes, m_pool.m_opts.permit_bare_multisig, reason)) {
+    // Witness v2 outputs become standard with the block that activates their rules (F-724).
+    const bool pq_active{IsPQActiveAt(m_active_chainstate.m_chain.Height() + 1, m_active_chainstate.m_chainman.GetConsensus())};
+    // F-677: before the fork height only P2PKH, P2WPKH and OP_RETURN outputs are relayed (and witness v2,
+    // which IsStandardTx refuses until the fork). From the fork the D8 rule below is stricter still.
+    if (m_pool.m_opts.require_standard && !pq_active && !OutputsAllowedBeforePQFork(tx)) {
+        return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "output-type-not-allowed");
+    }
+    if (m_pool.m_opts.require_standard && !IsStandardTx(tx, m_pool.m_opts.max_datacarrier_bytes, pq_active, reason)) {
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, reason);
+    }
+    // D8: from the fork height a block may create only witness v2 and OP_RETURN outputs. Checked even
+    // where non-standard transactions are accepted, so a template never carries one. TX_NOT_STANDARD: a
+    // peer a block behind the fork, or one without the rule, relays such a transaction in good faith.
+    if (pq_active && !OutputsAllowedFromPQFork(tx)) {
+        return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "output-not-pq");
     }
 
     // Transactions smaller than 65 non-witness bytes are not relayed to mitigate CVE-2017-12842.
@@ -848,7 +915,7 @@ bool RelayPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_WITNESS_MUTATED, "bad-witness-nonstandard");
     }
 
-    int64_t nSigOpsCost = GetTransactionSigOpCost(tx, m_view, STANDARD_SCRIPT_VERIFY_FLAGS);
+    int64_t nSigOpsCost = GetTransactionSigOpCost(tx, m_view, GetStandardScriptVerifyFlags(m_active_chainstate.m_chain.Height() + 1, m_active_chainstate.m_chainman.GetConsensus()));
 
     // Keep track of transactions that spend a coinbase, which we re-scan
     // during reorgs to ensure COINBASE_MATURITY is still met.
@@ -977,8 +1044,13 @@ bool RelayPoolAccept::ReplacementChecks(Workspace& ws)
     AssertLockHeld(m_pool.cs);
 
     const CTransaction& tx = *ws.m_ptx;
-    const uint256& hash = ws.m_hash;
+    const Txid& hash = ws.m_hash;
     TxValidationState& state = ws.m_state;
+
+    // F-623: a pure re-grind of a pooled transaction never replaces it, whatever its surplus work.
+    if (const auto err_string{DiffersOnlyInPowTail(ws.m_iters_conflicting, tx)}) {
+        return state.Invalid(TxValidationResult::TX_RELAYPOOL_POLICY, "replacement-pow-tail-only", *err_string);
+    }
 
     // #6: replace-by-surplus-work (BIP125 Rule 6 analog). The replacement must out-rank
     // every direct conflict in surplus-work rate (surplus/vsize) — the same 5c-2
@@ -1062,7 +1134,8 @@ bool RelayPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     const CTransaction& tx = *ws.m_ptx;
     TxValidationState& state = ws.m_state;
 
-    constexpr unsigned int scriptVerifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS;
+    // Policy flags for the next block, including the F-724 height rules (witness v2, secp256k1 sunset).
+    const unsigned int scriptVerifyFlags{GetStandardScriptVerifyFlags(m_active_chainstate.m_chain.Height() + 1, m_active_chainstate.m_chainman.GetConsensus())};
 
     // Check input scripts and signatures.
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
@@ -1077,6 +1150,20 @@ bool RelayPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
             state.Invalid(TxValidationResult::TX_WITNESS_STRIPPED,
                     state.GetRejectReason(), state.GetDebugMessage());
         }
+        // F-724: a failure that only the height-activated rules cause is non-standard here, never a
+        // consensus failure: a peer a block behind the boundary, or one that predates the rule, can
+        // relay it in good faith and must not be punished for it. Blocks still fail it as consensus.
+        if (state.GetResult() == TxValidationResult::TX_CONSENSUS && (scriptVerifyFlags & HEIGHT_ACTIVATED_SCRIPT_VERIFY_FLAGS)) {
+            TxValidationState state_before; // the rules a node without the height-activated flags enforces
+            if (CheckInputScripts(tx, state_before, m_view, scriptVerifyFlags & MANDATORY_SCRIPT_VERIFY_FLAGS, true, false, ws.m_precomputed_txdata, GetValidationCache())) {
+                const std::string& reason{state.GetRejectReason()};
+                const size_t detail{reason.find('(')};
+                const std::string debug{state.GetDebugMessage()};
+                const std::string non_mandatory{"non-mandatory-script-verify-flag " + (detail == std::string::npos ? reason : reason.substr(detail))};
+                state = TxValidationState{};
+                state.Invalid(TxValidationResult::TX_NOT_STANDARD, non_mandatory, debug);
+            }
+        }
         return false; // state filled in by CheckInputScripts
     }
 
@@ -1088,7 +1175,7 @@ bool RelayPoolAccept::ConsensusScriptChecks(const ATMPArgs& args, Workspace& ws)
     AssertLockHeld(cs_main);
     AssertLockHeld(m_pool.cs);
     const CTransaction& tx = *ws.m_ptx;
-    const uint256& hash = ws.m_hash;
+    const Txid& hash = ws.m_hash;
     TxValidationState& state = ws.m_state;
 
     // Check again against the current block tip's script verification
@@ -1133,7 +1220,7 @@ void RelayPoolAccept::FinalizeSubpackage(const ATMPArgs& args)
         const bool replaced_with_tx{m_subpackage.m_changeset->GetTxCount() == 1};
         if (replaced_with_tx) {
             const CTransaction& tx = m_subpackage.m_changeset->GetAddedTxn(0);
-            tx_or_package_hash = tx.GetHash();
+            tx_or_package_hash = tx.GetHash().ToUint256();
             log_string += strprintf("New tx %s (wtxid=%s, vsize=%s)",
                                     tx.GetHash().ToString(),
                                     tx.GetWitnessHash().ToString(),
@@ -1447,7 +1534,7 @@ PackageRelayPoolAcceptResult RelayPoolAccept::AcceptPackage(const Package& packa
         // The package must be 1 child with all of its unconfirmed parents. The package is expected to
         // be sorted, so the last transaction is the child.
         const auto& child = package.back();
-        std::unordered_set<uint256, SaltedTxidHasher> unconfirmed_parent_txids;
+        std::unordered_set<Txid, SaltedTxidHasher> unconfirmed_parent_txids;
         std::transform(package.cbegin(), package.cend() - 1,
                        std::inserter(unconfirmed_parent_txids, unconfirmed_parent_txids.end()),
                        [](const auto& tx) { return tx->GetHash(); });
@@ -1666,13 +1753,11 @@ PackageRelayPoolAcceptResult ProcessNewPackage(Chainstate& active_chainstate, CT
     return result;
 }
 
-CAmount GetBlockSubsidy(int nHeight, const Consensus::Params& consensusParams)
+namespace {
+//! The bootstrap ramp: linear from nInitialSubsidy at height 0 to nTailSubsidy at
+//! nBootstrapBlocks. Valid for nHeight < nBootstrapBlocks.
+CAmount RampSubsidy(int nHeight, const Consensus::Params& consensusParams)
 {
-    // QUICKSILVER TAIL EMISSION. Linear ramp from the genesis subsidy nInitialSubsidy
-    // (S0) down to the perpetual nTailSubsidy, reaching the tail exactly at nBootstrapBlocks
-    // (N). Shape and magnitudes are FINALIZED (S0=50, tail=1, N=1'051'920; calibration design
-    // 2026-07-09). No halving; MAX_MONEY intentionally untouched (no hard cap, economics §7).
-    if (nHeight >= consensusParams.nBootstrapBlocks) return consensusParams.nTailSubsidy;
     const CAmount drop = consensusParams.nInitialSubsidy - consensusParams.nTailSubsidy;
     const CAmount N = consensusParams.nBootstrapBlocks;
     // decrement = floor(drop * nHeight / N). The naive product drop*nHeight can exceed int64
@@ -1686,6 +1771,143 @@ CAmount GetBlockSubsidy(int nHeight, const Consensus::Params& consensusParams)
     const CAmount r = drop % N;
     const CAmount decrement = q * nHeight + (r * nHeight) / N;
     return consensusParams.nInitialSubsidy - decrement;
+}
+
+// Curve I fixed point: unsigned, 62 fractional bits. Every value it holds is below 4, so the
+// square of a number in [1, 2) still fits a uint64_t. Wide products and quotients are built from
+// 32-bit halves: integer-only and identical on every platform (MSVC has no __int128).
+constexpr int CURVE_I_FRAC_BITS{62};
+constexpr uint64_t CURVE_I_ONE{uint64_t{1} << CURVE_I_FRAC_BITS};
+constexpr uint64_t LOW32{0xffffffff};
+//! floor(ln(2) * 2^62), checked by contrib/devtools/curve-i-vectors.py.
+constexpr uint64_t CURVE_I_LN2{0x2c5c85fdf473de6aULL};
+
+//! The full 128-bit product a * b, as hi * 2^64 + lo.
+void MulWide(uint64_t a, uint64_t b, uint64_t& hi, uint64_t& lo)
+{
+    const uint64_t a0{a & LOW32}, a1{a >> 32};
+    const uint64_t b0{b & LOW32}, b1{b >> 32};
+    const uint64_t p00{a0 * b0}, p01{a0 * b1}, p10{a1 * b0}, p11{a1 * b1};
+    // Bits 32..95 of the product, gathered without overflow: each term is below 2^32.
+    const uint64_t mid{(p00 >> 32) + (p01 & LOW32) + (p10 & LOW32)};
+    lo = ((mid & LOW32) << 32) | (p00 & LOW32); // mid's bits above 32 go to hi below
+    hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+
+//! floor(a * b / 2^62). Callers keep the result below 2^64.
+uint64_t MulQ62(uint64_t a, uint64_t b)
+{
+    uint64_t hi, lo;
+    MulWide(a, b, hi, lo);
+    return (hi << (64 - CURVE_I_FRAC_BITS)) | (lo >> CURVE_I_FRAC_BITS);
+}
+
+//! Curve I for F < nHeight < N: floor(T * (S/T)^((N - h) / (N - F))), with S = nForkSubsidy,
+//! T = nTailSubsidy, N = nBootstrapBlocks, F = nPQForkHeight.
+//!
+//! Written as T * 2^y with y = log2(S/T) * (N - h) / (N - F):
+//!  1. log2(S/T) to 62 fractional bits: the integer part by shifting, the fraction by the
+//!     bit-by-bit squaring method (62 squarings of the mantissa).
+//!  2. y = floor(log2(S/T) * (N - h) / (N - F)), split into whole part n and fraction g.
+//!  3. 2^g = exp(g * ln 2) by its Taylor series, every term rounded down (about 20 terms).
+//!  4. floor(T * 2^n * 2^g), clamped to [T, S].
+//! Every step rounds down and is non-decreasing in its input, and the computed 2^g stays below 2,
+//! so the result never rises as h rises. The work is fixed, independent of h (about 85 64-bit
+//! fixed-point multiplications and two long divisions). Over every height of main's range with a
+//! sample F it equals floor(exact) (contrib/devtools/curve-i-vectors.py, subsidy_curve_i_tests).
+CAmount CurveISubsidy(int nHeight, const Consensus::Params& consensusParams)
+{
+    const CAmount S{consensusParams.nForkSubsidy};
+    const CAmount T{consensusParams.nTailSubsidy};
+    // Degenerate parameters (no fall to make): a flat S. Shipping params have S > T > 0.
+    if (T <= 0 || S <= T) return S;
+    const uint64_t s{static_cast<uint64_t>(S)};
+    const uint64_t t{static_cast<uint64_t>(T)};
+    // Both below 2^31: nPQForkHeight < nHeight < nBootstrapBlocks.
+    const uint64_t D{static_cast<uint64_t>(consensusParams.nBootstrapBlocks) - static_cast<uint64_t>(consensusParams.nPQForkHeight)};
+    const uint64_t k{static_cast<uint64_t>(consensusParams.nBootstrapBlocks) - static_cast<uint64_t>(nHeight)};
+
+    // 1. log2(S/T) = n0 + frac, with S >= T * 2^n0 and S < T * 2^(n0+1).
+    int n0{0};
+    while (n0 < 62 && (s >> (n0 + 1)) >= t) ++n0;
+    // Mantissa floor(S * 2^62 / (T * 2^n0)) in [1, 2), by binary long division (exact).
+    const uint64_t divisor{t << n0}; // <= S < 2^63
+    uint64_t m{s / divisor};          // 1
+    uint64_t rem{s % divisor};
+    for (int i = 0; i < CURVE_I_FRAC_BITS; ++i) {
+        rem <<= 1; // rem < divisor < 2^63
+        m <<= 1;
+        if (rem >= divisor) {
+            rem -= divisor;
+            m |= 1;
+        }
+    }
+    uint64_t frac{0};
+    for (int i = 1; i <= CURVE_I_FRAC_BITS; ++i) {
+        m = MulQ62(m, m); // in [1, 4)
+        if (m >= 2 * CURVE_I_ONE) {
+            m >>= 1;
+            frac |= uint64_t{1} << (CURVE_I_FRAC_BITS - i);
+        }
+    }
+
+    // 2. y = floor((n0 * 2^62 + frac) * k / D), in 32-bit digits (most significant first):
+    //    multiply by k < 2^31, then long division by D < 2^31.
+    const uint64_t log2_digits[3]{static_cast<uint64_t>(n0) >> 2,
+                                  (frac >> 32) | ((static_cast<uint64_t>(n0) & 3) << 30),
+                                  frac & LOW32};
+    uint64_t prod[4];
+    uint64_t carry{0};
+    for (int i = 2; i >= 0; --i) {
+        const uint64_t v{log2_digits[i] * k + carry};
+        prod[i + 1] = v & LOW32;
+        carry = v >> 32;
+    }
+    prod[0] = carry;
+    uint64_t y[4];
+    uint64_t r{0};
+    for (int i = 0; i < 4; ++i) {
+        const uint64_t cur{(r << 32) | prod[i]}; // r < D < 2^31
+        y[i] = cur / D;
+        r = cur % D;
+    }
+    // y <= log2(S/T) < 63, so y[0] is 0 and the whole part fits in y[1] and the top of y[2].
+    const int n{static_cast<int>((y[1] << 2) | (y[2] >> 30))};
+    const uint64_t g{((y[2] & 0x3fffffff) << 32) | y[3]};
+
+    // 3. e = exp(g * ln 2) = 2^g, in [1, 2).
+    const uint64_t z{MulQ62(g, CURVE_I_LN2)};
+    uint64_t e{CURVE_I_ONE};
+    uint64_t term{CURVE_I_ONE};
+    for (uint64_t i = 1; term != 0; ++i) {
+        term = MulQ62(term, z) / i;
+        e += term;
+    }
+
+    // 4. floor(T * e * 2^n / 2^62), rounded down to whole cinnabar. n <= n0 <= 62, and the
+    //    result is at most about S, so it fits.
+    uint64_t hi, lo;
+    MulWide(t, e, hi, lo);
+    const int shift{CURVE_I_FRAC_BITS - n};
+    const uint64_t value{shift == 0 ? lo : (hi << (64 - shift)) | (lo >> shift)};
+    return std::clamp(static_cast<CAmount>(value), T, S);
+}
+} // namespace
+
+CAmount GetBlockSubsidy(int nHeight, const Consensus::Params& consensusParams)
+{
+    // QUICKSILVER TAIL EMISSION. Linear ramp from the genesis subsidy nInitialSubsidy
+    // (S0) down to the perpetual nTailSubsidy, reaching the tail exactly at nBootstrapBlocks
+    // (N). Magnitudes: S0=50, tail=1, N=1'051'920 (calibration design 2026-07-09). No halving;
+    // MAX_MONEY intentionally untouched (no hard cap, economics §7).
+    if (nHeight >= consensusParams.nBootstrapBlocks) return consensusParams.nTailSubsidy;
+    const CAmount ramp{RampSubsidy(nHeight, consensusParams)};
+    // Curve I (F-724), a soft fork from the 1.0 fork height F = nPQForkHeight: for F <= h < N the
+    // subsidy is the lower of the ramp and a geometric fall from nForkSubsidy at F to the tail at
+    // N. If F >= N it changes nothing. See doc/design/tail-emission.md.
+    if (nHeight < consensusParams.nPQForkHeight) return ramp;
+    if (nHeight == consensusParams.nPQForkHeight) return std::min(ramp, consensusParams.nForkSubsidy);
+    return std::min(ramp, CurveISubsidy(nHeight, consensusParams));
 }
 
 CoinsViews::CoinsViews(DBParams db_params, CoinsViewOptions options)
@@ -2117,7 +2339,34 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
         flags |= SCRIPT_VERIFY_NULLDUMMY;
     }
 
+    // F-724: witness v2 (SLH-DSA) rules from the fork height, and the secp256k1 sunset after it.
+    const Consensus::Params& consensus{chainman.GetConsensus()};
+    if (block_index.nHeight >= consensus.nPQForkHeight) {
+        flags |= SCRIPT_VERIFY_PQ;
+    }
+    if (block_index.nHeight >= consensus.nSecpSunsetHeight) {
+        flags |= SCRIPT_VERIFY_NO_SECP;
+    }
+
     return flags;
+}
+
+/** D8 (F-724): from the post-quantum fork height every output of every transaction in a block, the
+ *  coinbase included, is a witness v2 SLH-DSA program or begins with OP_RETURN (see
+ *  IsAllowedOutputFromPQFork). A soft fork: it only restricts. Coins already locked by secp256k1 keys
+ *  stay spendable until the sunset; their spends must pay into the allowed kinds. */
+static bool CheckOutputsFromPQFork(const CBlock& block, const CBlockIndex& block_index, const Consensus::Params& consensus, BlockValidationState& state)
+{
+    if (block_index.nHeight < consensus.nPQForkHeight) return true;
+    for (const auto& tx : block.vtx) {
+        for (size_t o = 0; o < tx->vout.size(); ++o) {
+            if (!IsAllowedOutputFromPQFork(tx->vout[o].scriptPubKey)) {
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-output-not-pq",
+                                     strprintf("output %u of transaction %s is neither witness v2 nor OP_RETURN", o, tx->GetHash().ToString()));
+            }
+        }
+    }
+    return true;
 }
 
 
@@ -2260,6 +2509,9 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
     // Get the script flags for this block
     unsigned int flags{GetBlockScriptFlags(*pindex, m_chainman)};
+
+    // D8 (F-724): from the post-quantum fork height a block creates only witness v2 and OP_RETURN outputs.
+    if (state.IsValid()) CheckOutputsFromPQFork(block, *pindex, m_chainman.GetConsensus(), state);
 
     const auto time_2{SteadyClock::now()};
     m_chainman.time_forks += time_2 - time_1;
@@ -2890,6 +3142,14 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
     // Update m_chain & related variables.
     m_chain.SetTip(*pindexNew);
     UpdateTip(pindexNew);
+    // F-724: when the secp256k1 sunset, or the post-quantum fork's output rule (D8), starts applying to
+    // the next block, drop the relay pool transactions that no longer pass it, so block templates stay valid.
+    if (m_relaypool &&
+        (((GetStandardScriptVerifyFlags(pindexNew->nHeight + 1, m_chainman.GetConsensus()) & SCRIPT_VERIFY_NO_SECP) &&
+          !(GetStandardScriptVerifyFlags(pindexNew->nHeight, m_chainman.GetConsensus()) & SCRIPT_VERIFY_NO_SECP)) ||
+         (IsPQActiveAt(pindexNew->nHeight + 1, m_chainman.GetConsensus()) && !IsPQActiveAt(pindexNew->nHeight, m_chainman.GetConsensus())))) {
+        RemoveRelayPoolTxsFailingNextBlockRules();
+    }
 
     const auto time_6{SteadyClock::now()};
     m_chainman.time_post_connect += time_6 - time_5;
@@ -2995,6 +3255,9 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex*
 
     const CBlockIndex* pindexOldTip = m_chain.Tip();
     const CBlockIndex* pindexFork = m_chain.FindFork(pindexMostWork);
+    // For the F-724 relay pool rechecks after a reorg.
+    const int old_tip_height{m_chain.Height()};
+    const int fork_height{pindexFork ? pindexFork->nHeight : -1};
 
     // Disconnect active blocks which are no longer in the best chain.
     bool fBlocksDisconnected = false;
@@ -3003,7 +3266,7 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex*
         if (!DisconnectTip(state, &disconnectpool)) {
             // This is likely a fatal error, but keep the relaypool consistent,
             // just in case. Only remove from the relaypool in this case.
-            MaybeUpdateRelayPoolForReorg(disconnectpool, false);
+            MaybeUpdateRelayPoolForReorg(disconnectpool, false, old_tip_height, m_chain.Height());
 
             // If we're unable to disconnect a block during normal operation,
             // then that is a failure of our local system -- we should abort
@@ -3047,7 +3310,7 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex*
                     // A system error occurred (disk space, database error, ...).
                     // Make the relaypool consistent with the current tip, just in case
                     // any observers try to use it before shutdown.
-                    MaybeUpdateRelayPoolForReorg(disconnectpool, false);
+                    MaybeUpdateRelayPoolForReorg(disconnectpool, false, old_tip_height, fork_height);
                     return false;
                 }
             } else {
@@ -3064,7 +3327,7 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex*
     if (fBlocksDisconnected) {
         // If any blocks were disconnected, disconnectpool may be non empty.  Add
         // any disconnected transactions back to the relaypool.
-        MaybeUpdateRelayPoolForReorg(disconnectpool, true);
+        MaybeUpdateRelayPoolForReorg(disconnectpool, true, old_tip_height, fork_height);
     }
     if (m_relaypool) m_relaypool->check(this->CoinsTip(), this->m_chain.Height() + 1);
 
@@ -3337,7 +3600,8 @@ bool Chainstate::InvalidateBlock(BlockValidationState& state, CBlockIndex* pinde
         // transactions back to the relaypool if disconnecting was successful,
         // and we're not doing a very deep invalidation (in which case
         // keeping the relaypool up to date is probably futile anyway).
-        MaybeUpdateRelayPoolForReorg(disconnectpool, /* fAddToRelayPool = */ (++disconnected <= 10) && ret);
+        MaybeUpdateRelayPoolForReorg(disconnectpool, /* fAddToRelayPool = */ (++disconnected <= 10) && ret,
+                                     /*old_tip_height=*/invalid_walk_tip->nHeight, /*fork_height=*/m_chain.Height());
         if (!ret) return false;
         assert(invalid_walk_tip->pprev == m_chain.Tip());
 

@@ -86,85 +86,6 @@ static RPCHelpMan validateaddress()
     };
 }
 
-static RPCHelpMan createmultisig()
-{
-    return RPCHelpMan{"createmultisig",
-        "\nCreates a multi-signature address with n signature of m keys required.\n"
-        "It returns a json object with the address and redeem_script.\n",
-        {
-            {"nrequired", RPCArg::Type::NUM, RPCArg::Optional::NO, "The number of required signatures out of the n keys."},
-            {"keys", RPCArg::Type::ARR, RPCArg::Optional::NO, "The hex-encoded public keys.",
-                {
-                    {"key", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "The hex-encoded public key"},
-                }},
-            {"address_type", RPCArg::Type::STR, RPCArg::Default{"bech32"}, "The address type to use. Options are \"base58\" and \"bech32\"."},
-        },
-        RPCResult{
-            RPCResult::Type::OBJ, "", "",
-            {
-                {RPCResult::Type::STR, "address", "The value of the new multisig address."},
-                {RPCResult::Type::STR_HEX, "redeem_script", "The string value of the hex-encoded redemption script."},
-                {RPCResult::Type::STR, "descriptor", "The descriptor for this multisig"},
-                {RPCResult::Type::ARR, "warnings", /*optional=*/true, "Any warnings resulting from the creation of this multisig",
-                {
-                    {RPCResult::Type::STR, "", ""},
-                }},
-            }
-        },
-        RPCExamples{
-            "\nCreate a multisig address from 2 public keys\n"
-            + HelpExampleCli("createmultisig", "2 \"[\\\"03789ed0bb717d88f7d321a368d905e7430207ebbd82bd342cf11ae157a7ace5fd\\\",\\\"03dbc6764b8884a92e871274b87583e6d5c2a58819473e17e107ef3f6aa5a61626\\\"]\"") +
-            "\nAs a JSON-RPC call\n"
-            + HelpExampleRpc("createmultisig", "2, [\"03789ed0bb717d88f7d321a368d905e7430207ebbd82bd342cf11ae157a7ace5fd\",\"03dbc6764b8884a92e871274b87583e6d5c2a58819473e17e107ef3f6aa5a61626\"]")
-                },
-        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
-        {
-            int required = request.params[0].getInt<int>();
-
-            // Get the public keys
-            const UniValue& keys = request.params[1].get_array();
-            std::vector<CPubKey> pubkeys;
-            pubkeys.reserve(keys.size());
-            for (unsigned int i = 0; i < keys.size(); ++i) {
-                pubkeys.push_back(HexToPubKey(keys[i].get_str()));
-            }
-
-            // Get the output type
-            OutputType output_type = OutputType::BECH32;
-            if (!request.params[2].isNull()) {
-                std::optional<OutputType> parsed = ParseOutputType(request.params[2].get_str());
-                if (!parsed) {
-                    throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Unknown address type '%s'", request.params[2].get_str()));
-                } else if (parsed.value() == OutputType::BECH32M) {
-                    throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "createmultisig cannot create bech32m multisig addresses");
-                }
-                output_type = parsed.value();
-            }
-
-            FlatSigningProvider keystore;
-            CScript inner;
-            const CTxDestination dest = AddAndGetMultisigDestination(required, pubkeys, output_type, keystore, inner);
-
-            // Make the descriptor
-            std::unique_ptr<Descriptor> descriptor = InferDescriptor(GetScriptForDestination(dest), keystore);
-
-            UniValue result(UniValue::VOBJ);
-            result.pushKV("address", EncodeDestination(dest));
-            result.pushKV("redeem_script", HexStr(inner));
-            result.pushKV("descriptor", descriptor->ToString());
-
-            UniValue warnings(UniValue::VARR);
-            if (descriptor->GetOutputType() != output_type) {
-                // Only warns if the user has explicitly chosen an address type we cannot generate
-                warnings.push_back("Unable to make chosen address type, please ensure no uncompressed public keys are present.");
-            }
-            PushWarnings(warnings, result);
-
-            return result;
-        },
-    };
-}
-
 static RPCHelpMan getdescriptorinfo()
 {
     const std::string EXAMPLE_DESCRIPTOR = "wpkh([d34db33f/84h/9556h/0h]0279be667ef9dcbbac55a06295Ce870b07029Bfcdb2dce28d959f2815b16f81798)";
@@ -345,7 +266,6 @@ void RegisterOutputScriptRPCCommands(CRPCTable& t)
 {
     static const CRPCCommand commands[]{
         {"util", &validateaddress},
-        {"util", &createmultisig},
         {"util", &deriveaddresses},
         {"util", &getdescriptorinfo},
     };

@@ -4,10 +4,13 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <common/system.h>
+#include <support/allocators/secure.h>
 #include <support/lockedpool.h>
 
 #include <limits>
 #include <cstddef>
+#include <cstdint>
+#include <new>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -23,16 +26,10 @@ BOOST_AUTO_TEST_CASE(arena_tests)
     std::vector<std::byte> backing(synth_size);
     Arena b(backing.data(), synth_size, 16);
     void *chunk = b.alloc(1000);
-#ifdef ARENA_DEBUG
-    b.walk();
-#endif
     BOOST_CHECK(chunk != nullptr);
     BOOST_CHECK(b.stats().used == 1008); // Aligned to 16
     BOOST_CHECK(b.stats().total == synth_size); // Nothing has disappeared?
     b.free(chunk);
-#ifdef ARENA_DEBUG
-    b.walk();
-#endif
     BOOST_CHECK(b.stats().used == 0);
     BOOST_CHECK(b.stats().free == synth_size);
     try { // Test exception on double-free
@@ -47,20 +44,11 @@ BOOST_AUTO_TEST_CASE(arena_tests)
     void *a2 = b.alloc(512);
     BOOST_CHECK(b.stats().used == 896);
     BOOST_CHECK(b.stats().total == synth_size);
-#ifdef ARENA_DEBUG
-    b.walk();
-#endif
     b.free(a0);
-#ifdef ARENA_DEBUG
-    b.walk();
-#endif
     BOOST_CHECK(b.stats().used == 768);
     b.free(a1);
     BOOST_CHECK(b.stats().used == 512);
     void *a3 = b.alloc(128);
-#ifdef ARENA_DEBUG
-    b.walk();
-#endif
     BOOST_CHECK(b.stats().used == 640);
     b.free(a2);
     BOOST_CHECK(b.stats().used == 128);
@@ -73,9 +61,6 @@ BOOST_AUTO_TEST_CASE(arena_tests)
 
     std::vector<void*> addr;
     BOOST_CHECK(b.alloc(0) == nullptr); // allocating 0 always returns nullptr
-#ifdef ARENA_DEBUG
-    b.walk();
-#endif
     // Sweeping allocate all memory
     addr.reserve(2048);
     for (int x=0; x<1024; ++x)
@@ -211,6 +196,90 @@ BOOST_AUTO_TEST_CASE(lockedpool_tests_mock)
     BOOST_CHECK(pool.stats().used == 0);
 }
 
+// F-622: an arena the OS would not lock is kept, and the pool's notifier is told
+// about the first one, once. The notifier runs without the pool's mutex held, so
+// it may read the pool's stats (this would deadlock otherwise).
+BOOST_AUTO_TEST_CASE(lockedpool_locking_failure_notifies_once)
+{
+    // Three arenas: the first is locked, the second and third are not.
+    LockedPool pool(std::make_unique<TestLockedPageAllocator>(3, 1));
+    int calls{0};
+    size_t locked_at_notice{0};
+    pool.SetLockingFailedNotifier([&] {
+        ++calls;
+        locked_at_notice = pool.stats().locked;
+    });
+    BOOST_CHECK(!pool.LockingFailed());
+
+    void* a0 = pool.alloc(LockedPool::ARENA_SIZE);
+    BOOST_REQUIRE(a0);
+    BOOST_CHECK_EQUAL(calls, 0);
+    BOOST_CHECK(!pool.LockingFailed());
+
+    void* a1 = pool.alloc(LockedPool::ARENA_SIZE);
+    BOOST_REQUIRE(a1);
+    BOOST_CHECK_EQUAL(calls, 1);
+    BOOST_CHECK(pool.LockingFailed());
+    BOOST_CHECK_EQUAL(locked_at_notice, LockedPool::ARENA_SIZE);
+
+    void* a2 = pool.alloc(LockedPool::ARENA_SIZE);
+    BOOST_REQUIRE(a2);
+    BOOST_CHECK_EQUAL(calls, 1);
+
+    // A notifier installed after the failure is told at once, and only once.
+    int late{0};
+    pool.SetLockingFailedNotifier([&late] { ++late; });
+    BOOST_CHECK_EQUAL(late, 1);
+    pool.free(a0);
+    pool.free(a1);
+    pool.free(a2);
+    BOOST_CHECK_EQUAL(late, 1);
+    BOOST_CHECK_EQUAL(calls, 1);
+
+    // Removing the notifier is allowed and tells no one.
+    pool.SetLockingFailedNotifier(nullptr);
+    BOOST_CHECK(pool.LockingFailed());
+}
+
+// S0081-C-01: freeing the null pointer has no effect, as the header promises.
+BOOST_AUTO_TEST_CASE(lockedpool_free_null_is_a_no_op)
+{
+    LockedPool pool(std::make_unique<TestLockedPageAllocator>(1, 1));
+    BOOST_CHECK_NO_THROW(pool.free(nullptr));
+    void* a0 = pool.alloc(16);
+    BOOST_REQUIRE(a0);
+    BOOST_CHECK_NO_THROW(pool.free(nullptr));
+    BOOST_CHECK_EQUAL(pool.stats().used, 16U);
+    pool.free(a0);
+    BOOST_CHECK_EQUAL(pool.stats().used, 0U);
+}
+
+// S0082-B-01: a count whose byte size does not fit in size_t is refused, as
+// std::allocator refuses it, instead of wrapping to a small allocation.
+BOOST_AUTO_TEST_CASE(secure_allocator_refuses_overflowing_count)
+{
+    secure_allocator<uint64_t> alloc;
+    const size_t wraps_to_eight{std::numeric_limits<size_t>::max() / sizeof(uint64_t) + 2};
+    BOOST_CHECK_THROW(alloc.allocate(wraps_to_eight), std::bad_array_new_length);
+}
+
+// S0082-B-06: a secure_unique_ptr runs its object's destructor before freeing it.
+BOOST_AUTO_TEST_CASE(secure_unique_ptr_runs_the_destructor)
+{
+    static int destroyed{0};
+    struct Counted {
+        int value;
+        explicit Counted(int v) : value{v} {}
+        ~Counted() { ++destroyed; }
+    };
+    destroyed = 0;
+    {
+        auto p{make_secure_unique<Counted>(7)};
+        BOOST_CHECK_EQUAL(p->value, 7);
+    }
+    BOOST_CHECK_EQUAL(destroyed, 1);
+}
+
 // These tests used the live LockedPoolManager object, this is also used
 // by other tests so the conditions are somewhat less controllable and thus the
 // tests are somewhat more error-prone.
@@ -237,5 +306,24 @@ BOOST_AUTO_TEST_CASE(lockedpool_tests_live)
     // Usage must be back to where it started
     BOOST_CHECK(pool.stats().used == initial.used);
 }
+
+#ifdef WIN32
+// F-730: a stock Windows working-set minimum (about 200 KiB) is below what one
+// arena needs, so VirtualLock failed for every arena until the allocator grew
+// the working set on demand. A full-arena allocation from the live pool must
+// end up locked, as must every arena the pool holds.
+BOOST_AUTO_TEST_CASE(lockedpool_live_locks_on_windows)
+{
+    LockedPoolManager &pool = LockedPoolManager::Instance();
+
+    void *a0 = pool.alloc(LockedPool::ARENA_SIZE);
+    BOOST_REQUIRE(a0);
+    BOOST_CHECK(!pool.LockingFailed());
+    LockedPool::Stats stats = pool.stats();
+    BOOST_CHECK(stats.locked > 0);
+    BOOST_CHECK_EQUAL(stats.locked, stats.total);
+    pool.free(a0);
+}
+#endif
 
 BOOST_AUTO_TEST_SUITE_END()

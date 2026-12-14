@@ -6,10 +6,12 @@
 
 #include <quicksilver-build-config.h> // IWYU pragma: keep
 
+#include <consensus/amount.h>
 #include <core_io.h>
 #include <key_io.h>
 #include <rpc/server.h>
 #include <rpc/util.h>
+#include <util/overflow.h>
 #include <util/translation.h>
 #include <vault/context.h>
 #include <vault/receive.h>
@@ -482,6 +484,11 @@ RPCHelpMan simulaterawtransaction()
 
     const auto& txs = request.params[0].get_array();
     CAmount changes{0};
+    const auto add_amount = [](CAmount total, CAmount amount) {
+        const std::optional<CAmount> sum{CheckedAdd(total, amount)};
+        if (!sum) throw JSONRPCError(RPC_TYPE_ERROR, "Amount out of range");
+        return *sum;
+    };
     std::map<COutPoint, CAmount> new_utxos; // UTXO:s that were made available in transaction array
     std::set<COutPoint> spent;
 
@@ -505,15 +512,17 @@ RPCHelpMan simulaterawtransaction()
             if (spent.count(outpoint)) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Transaction(s) are spending the same output more than once");
             }
+            CAmount debit;
             if (new_utxos.count(outpoint)) {
-                changes -= new_utxos.at(outpoint);
+                debit = new_utxos.at(outpoint);
                 new_utxos.erase(outpoint);
             } else {
                 if (coins.at(outpoint).IsSpent()) {
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "One or more transaction inputs are missing or have been spent already");
                 }
-                changes -= vault.GetDebit(txin, filter);
+                debit = vault.GetDebit(txin, filter);
             }
+            changes = add_amount(changes, -debit);
             spent.insert(outpoint);
         }
 
@@ -526,7 +535,12 @@ RPCHelpMan simulaterawtransaction()
         for (size_t i = 0; i < mtx.vout.size(); ++i) {
             const auto& txout = mtx.vout[i];
             bool is_mine = 0 < (vault.IsMine(txout) & filter);
-            changes += new_utxos[COutPoint(hash, i)] = is_mine ? txout.nValue : 0;
+            // The hex is the caller's: an output amount outside the money range, or a sum
+            // of them, must not reach signed arithmetic unchecked (S0204-A-03).
+            if (is_mine && !MoneyRange(txout.nValue)) throw JSONRPCError(RPC_TYPE_ERROR, "Amount out of range");
+            const CAmount credit{is_mine ? txout.nValue : 0};
+            new_utxos[COutPoint(hash, i)] = credit;
+            changes = add_amount(changes, credit);
         }
     }
 
@@ -654,7 +668,7 @@ static RPCHelpMan createvaultdescriptor()
         "The address type must be one that the vault does not already have a descriptor for."
         + HELP_REQUIRING_PASSPHRASE,
         {
-            {"type", RPCArg::Type::STR, RPCArg::Optional::NO, "The address type the descriptor will produce. Options are \"base58\", \"bech32\", and \"bech32m\"."},
+            {"type", RPCArg::Type::STR, RPCArg::Optional::NO, "The address type the descriptor will produce. Options are \"base58\", \"bech32\" and \"slhdsa\"."},
             {"options", RPCArg::Type::OBJ_NAMED_PARAMS, RPCArg::Optional::OMITTED, "", {
                 {"internal", RPCArg::Type::BOOL, RPCArg::DefaultHint{"Both external and internal will be generated unless this parameter is specified"}, "Whether to only make one descriptor that is internal (if parameter is true) or external (if parameter is false)"},
                 {"hdkey", RPCArg::Type::STR, RPCArg::DefaultHint{"The HD key used by all other active descriptors"}, "The HD key that the vault knows the private key of, listed using 'gethdkeys', to use for this descriptor's key"},
@@ -669,8 +683,8 @@ static RPCHelpMan createvaultdescriptor()
             },
         },
         RPCExamples{
-            HelpExampleCli("createvaultdescriptor", "bech32m")
-            + HelpExampleRpc("createvaultdescriptor", "bech32m")
+            HelpExampleCli("createvaultdescriptor", "slhdsa")
+            + HelpExampleRpc("createvaultdescriptor", "slhdsa")
         },
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
         {
@@ -682,6 +696,14 @@ static RPCHelpMan createvaultdescriptor()
             std::optional<OutputType> output_type = ParseOutputType(request.params[0].get_str());
             if (!output_type) {
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Unknown address type '%s'", request.params[0].get_str()));
+            }
+            // D8: from the post-quantum fork height the vault makes only slhdsa addresses.
+            if (auto refusal{pvault->RefuseTypeFromFork(*output_type)}) {
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, refusal->original);
+            }
+            // F-677: the vault makes no Taproot descriptor.
+            if (auto refusal{pvault->RefuseBech32m(*output_type)}) {
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, refusal->original);
             }
 
             UniValue options{request.params[1].isNull() ? UniValue::VOBJ : request.params[1]};
@@ -792,6 +814,10 @@ RPCHelpMan vaultprocesspsqt();
 RPCHelpMan vaultcreatefundedpsqt();
 RPCHelpMan signrawtransactionwithvault();
 
+// migration (F-724, D4)
+RPCHelpMan migrationplan();
+RPCHelpMan migrateaddress();
+
 // signmessage
 RPCHelpMan signmessage();
 
@@ -843,6 +869,8 @@ Span<const CRPCCommand> GetVaultRPCCommands()
         {"vault", &listvaults},
         {"vault", &loadvault},
         {"vault", &lockunspent},
+        {"vault", &migrateaddress},
+        {"vault", &migrationplan},
         {"vault", &removeprunedfunds},
         {"vault", &rescanblockchain},
         {"vault", &send},

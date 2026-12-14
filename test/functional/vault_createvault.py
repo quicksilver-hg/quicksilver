@@ -142,7 +142,7 @@ class CreateVaultTest(QuicksilverTestFramework):
         with VaultUnlock(w6, "thisisapassphrase"):
             w6.keypoolrefill(1)
             vaultinfo = w6.getvaultinfo()
-            keys = 3
+            keys = 2  # one each for Base58 and Bech32; a new vault has no Taproot descriptor (D5)
             assert_equal(vaultinfo['keypoolsize'], keys)
             assert_equal(vaultinfo['keypoolsize_hd_internal'], keys)
         # Allow empty passphrase, but there should be a warning

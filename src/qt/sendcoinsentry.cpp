@@ -199,7 +199,7 @@ bool SendCoinsEntry::validate()
     // Check input validity
     bool retval = true;
 
-    if (!model->validateAddress(ui->payTo->text()))
+    if (!model->validateAddress(ui->payTo->text()) || model->addressRefusedFromFork(ui->payTo->text()))
     {
         ui->payTo->setValid(false);
         retval = false;

@@ -197,7 +197,7 @@ class SignRawTransactionWithVaultTest(QuicksilverTestFramework):
         address = script_to_p2wsh(script)
 
         # Fund that address and make the spend
-        utxo1 = self.create_outpoints(self.nodes[0], outputs=[{address: 1}])[0]
+        utxo1 = self.mine_outpoints(self.nodes[0], outputs=[{address: 1}])[0]  # the vault pays no P2WSH address (F-677)
         self.generate(self.nodes[0], 1)
         utxo2 = self.nodes[0].listunspent()[0]
         amt = Decimal(1) + utxo2["amount"]
@@ -231,7 +231,7 @@ class SignRawTransactionWithVaultTest(QuicksilverTestFramework):
         address = script_to_p2wsh(script)
 
         # Fund that address and make the spend
-        utxo1 = self.create_outpoints(self.nodes[0], outputs=[{address: 1}])[0]
+        utxo1 = self.mine_outpoints(self.nodes[0], outputs=[{address: 1}])[0]  # the vault pays no P2WSH address (F-677)
         self.generate(self.nodes[0], 1)
         utxo2 = self.nodes[0].listunspent()[0]
         amt = Decimal(1) + utxo2["amount"]

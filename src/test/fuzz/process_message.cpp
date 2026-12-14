@@ -57,7 +57,7 @@ FUZZ_TARGET(process_message, .init = initialize_process_message)
 
     ConnmanTestMsg& connman = *static_cast<ConnmanTestMsg*>(g_setup->m_node.connman.get());
     auto& chainman = static_cast<TestChainstateManager&>(*g_setup->m_node.chainman);
-    SetMockTime(1760000000); // after the sandbox genesis time (1750000000) plus the max tip age, so ResetIbd can succeed
+    SetMockTime(std::chrono::seconds{1760000000}); // after the sandbox genesis time (1750000000) plus the max tip age, so ResetIbd can succeed
     chainman.ResetIbd();
 
     LOCK(NetEventsInterface::g_msgproc_mutex);
@@ -72,7 +72,7 @@ FUZZ_TARGET(process_message, .init = initialize_process_message)
     FillNode(fuzzed_data_provider, connman, p2p_node);
 
     const auto mock_time = ConsumeTime(fuzzed_data_provider);
-    SetMockTime(mock_time);
+    SetMockTime(std::chrono::seconds{mock_time});
 
     CSerializedNetMsg net_msg;
     net_msg.m_type = random_message_type;

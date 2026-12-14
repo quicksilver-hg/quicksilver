@@ -856,6 +856,22 @@ def TaprootSignatureMsg(txTo, spent_utxos, hash_type, input_index=0, *, scriptpa
 def TaprootSignatureHash(*args, **kwargs):
     return TaggedHash("TapSighash", TaprootSignatureMsg(*args, **kwargs))
 
+def PQ_sha_powtail(txTo):
+    """SHA256 of the PoW tail: nAnchorHeight, nPowNonce, nCycle[0..41], each a little-endian uint32 (F-623)."""
+    return sha256(txTo._pow_tail())
+
+def PQSignatureMsg(txTo, spent_utxos, hash_type, input_index=0):
+    """Witness v2 (SLH-DSA, F-724) signature message: BIP341's key-path message (ext_flag 0, no annex),
+    then, for SIGHASH_DEFAULT and SIGHASH_ALL only, sha_powtail (F-623). So sign after proving."""
+    msg = TaprootSignatureMsg(txTo, spent_utxos, hash_type, input_index)
+    if hash_type in (SIGHASH_DEFAULT, SIGHASH_ALL):
+        msg += PQ_sha_powtail(txTo)
+    return msg
+
+def PQSignatureHash(txTo, spent_utxos, hash_type, input_index=0):
+    """Witness v2 sighash: the BIP341 key-path message under its own tag, so it never equals a Taproot sighash."""
+    return TaggedHash("QSPQ/SigHash", PQSignatureMsg(txTo, spent_utxos, hash_type, input_index))
+
 def taproot_tree_helper(scripts):
     if len(scripts) == 0:
         return ([], bytes())

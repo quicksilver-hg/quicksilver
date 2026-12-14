@@ -54,7 +54,7 @@ bool TestLockPointValidity(CChain& active_chain, const LockPoints& lp)
 }
 
 void CTxRelayPool::UpdateForDescendants(txiter updateIt, cacheMap& cachedDescendants,
-                                      const std::set<uint256>& setExclude, std::set<uint256>& descendants_to_remove)
+                                      const std::set<Txid>& setExclude, std::set<Txid>& descendants_to_remove)
 {
     CTxRelayPoolEntry::Children stageEntries, descendants;
     stageEntries = updateIt->GetRelayPoolChildrenConst();
@@ -102,7 +102,7 @@ void CTxRelayPool::UpdateForDescendants(txiter updateIt, cacheMap& cachedDescend
     mapTx.modify(updateIt, [=](CTxRelayPoolEntry& e) { e.UpdateDescendantState(modifySize, modifyCount); });
 }
 
-void CTxRelayPool::UpdateTransactionsFromBlock(const std::vector<uint256>& vHashesToUpdate)
+void CTxRelayPool::UpdateTransactionsFromBlock(const std::vector<Txid>& vHashesToUpdate)
 {
     AssertLockHeld(cs);
     // For each entry in vHashesToUpdate, store the set of in-relaypool, but not
@@ -112,29 +112,29 @@ void CTxRelayPool::UpdateTransactionsFromBlock(const std::vector<uint256>& vHash
 
     // Use a set for lookups into vHashesToUpdate (these entries are already
     // accounted for in the state of their ancestors)
-    std::set<uint256> setAlreadyIncluded(vHashesToUpdate.begin(), vHashesToUpdate.end());
+    std::set<Txid> setAlreadyIncluded(vHashesToUpdate.begin(), vHashesToUpdate.end());
 
-    std::set<uint256> descendants_to_remove;
+    std::set<Txid> descendants_to_remove;
 
     // Iterate in reverse, so that whenever we are looking at a transaction
     // we are sure that all in-relaypool descendants have already been processed.
     // This maximizes the benefit of the descendant cache and guarantees that
     // CTxRelayPoolEntry::m_children will be updated, an assumption made in
     // UpdateForDescendants.
-    for (const uint256& hash : vHashesToUpdate | std::views::reverse) {
+    for (const Txid& hash : vHashesToUpdate | std::views::reverse) {
         // calculate children from mapNextTx
         txiter it = mapTx.find(hash);
         if (it == mapTx.end()) {
             continue;
         }
-        auto iter = mapNextTx.lower_bound(COutPoint(Txid::FromUint256(hash), 0));
+        auto iter = mapNextTx.lower_bound(COutPoint(hash, 0));
         // First calculate the children, and update CTxRelayPoolEntry::m_children to
         // include them, and update their CTxRelayPoolEntry::m_parents to include this tx.
         // we cache the in-relaypool children to avoid duplicate updates
         {
             WITH_FRESH_EPOCH(m_epoch);
             for (; iter != mapNextTx.end() && iter->first->hash == hash; ++iter) {
-                const uint256 &childHash = iter->second->GetHash();
+                const Txid& childHash = iter->second->GetHash();
                 txiter childIter = mapTx.find(childHash);
                 assert(childIter != mapTx.end());
                 // We can skip updating entries we've encountered before or that
@@ -744,7 +744,7 @@ void CTxRelayPool::check(const CCoinsViewCache& active_coins_tip, int64_t spendh
         AddCoins(relaypoolDuplicate, tx, std::numeric_limits<int>::max());
     }
     for (auto it = mapNextTx.cbegin(); it != mapNextTx.cend(); it++) {
-        uint256 hash = it->second->GetHash();
+        const Txid& hash = it->second->GetHash();
         indexed_transaction_set::const_iterator it2 = mapTx.find(hash);
         const CTransaction& tx = it2->GetTx();
         assert(it2 != mapTx.end());
@@ -763,9 +763,9 @@ bool CTxRelayPool::CompareDepthAndScore(const uint256& hasha, const uint256& has
      *   both are in the relaypool and a has a higher score than b
      */
     LOCK(cs);
-    indexed_transaction_set::const_iterator j = wtxid ? get_iter_from_wtxid(hashb) : mapTx.find(hashb);
+    indexed_transaction_set::const_iterator j = wtxid ? get_iter_from_wtxid(Wtxid::FromUint256(hashb)) : mapTx.find(Txid::FromUint256(hashb));
     if (j == mapTx.end()) return false;
-    indexed_transaction_set::const_iterator i = wtxid ? get_iter_from_wtxid(hasha) : mapTx.find(hasha);
+    indexed_transaction_set::const_iterator i = wtxid ? get_iter_from_wtxid(Wtxid::FromUint256(hasha)) : mapTx.find(Txid::FromUint256(hasha));
     if (i == mapTx.end()) return true;
     uint64_t counta = i->GetCountWithAncestors();
     uint64_t countb = j->GetCountWithAncestors();
@@ -842,7 +842,7 @@ const CTxRelayPoolEntry* CTxRelayPool::GetEntry(const Txid& txid) const
     return i == mapTx.end() ? nullptr : &(*i);
 }
 
-CTransactionRef CTxRelayPool::get(const uint256& hash) const
+CTransactionRef CTxRelayPool::get(const Txid& hash) const
 {
     LOCK(cs);
     indexed_transaction_set::const_iterator i = mapTx.find(hash);
@@ -854,7 +854,7 @@ CTransactionRef CTxRelayPool::get(const uint256& hash) const
 TxRelayPoolInfo CTxRelayPool::info(const GenTxid& gtxid) const
 {
     LOCK(cs);
-    indexed_transaction_set::const_iterator i = (gtxid.IsWtxid() ? get_iter_from_wtxid(gtxid.GetHash()) : mapTx.find(gtxid.GetHash()));
+    indexed_transaction_set::const_iterator i = (gtxid.IsWtxid() ? get_iter_from_wtxid(Wtxid::FromUint256(gtxid.GetHash())) : mapTx.find(Txid::FromUint256(gtxid.GetHash())));
     if (i == mapTx.end())
         return TxRelayPoolInfo();
     return GetInfo(i);
@@ -863,7 +863,7 @@ TxRelayPoolInfo CTxRelayPool::info(const GenTxid& gtxid) const
 TxRelayPoolInfo CTxRelayPool::info_for_relay(const GenTxid& gtxid, uint64_t last_sequence) const
 {
     LOCK(cs);
-    indexed_transaction_set::const_iterator i = (gtxid.IsWtxid() ? get_iter_from_wtxid(gtxid.GetHash()) : mapTx.find(gtxid.GetHash()));
+    indexed_transaction_set::const_iterator i = (gtxid.IsWtxid() ? get_iter_from_wtxid(Wtxid::FromUint256(gtxid.GetHash())) : mapTx.find(Txid::FromUint256(gtxid.GetHash())));
     if (i != mapTx.end() && i->GetSequence() < last_sequence) {
         return GetInfo(i);
     } else {
@@ -877,7 +877,7 @@ const CTransaction* CTxRelayPool::GetConflictTx(const COutPoint& prevout) const
     return it == mapNextTx.end() ? nullptr : it->second;
 }
 
-std::optional<CTxRelayPool::txiter> CTxRelayPool::GetIter(const uint256& txid) const
+std::optional<CTxRelayPool::txiter> CTxRelayPool::GetIter(const Txid& txid) const
 {
     auto it = mapTx.find(txid);
     if (it != mapTx.end()) return it;
@@ -894,7 +894,7 @@ CTxRelayPool::setEntries CTxRelayPool::GetIterSet(const std::set<Txid>& hashes) 
     return ret;
 }
 
-std::vector<CTxRelayPool::txiter> CTxRelayPool::GetIterVec(const std::vector<uint256>& txids) const
+std::vector<CTxRelayPool::txiter> CTxRelayPool::GetIterVec(const std::vector<Txid>& txids) const
 {
     AssertLockHeld(cs);
     std::vector<txiter> ret;
@@ -951,7 +951,7 @@ size_t CTxRelayPool::DynamicMemoryUsage() const {
     return memusage::MallocUsage(sizeof(CTxRelayPoolEntry) + 15 * sizeof(void*)) * mapTx.size() + memusage::DynamicUsage(mapNextTx) + memusage::DynamicUsage(txns_randomized) + cachedInnerUsage;
 }
 
-void CTxRelayPool::RemoveUnbroadcastTx(const uint256& txid, const bool unchecked) {
+void CTxRelayPool::RemoveUnbroadcastTx(const Txid& txid, const bool unchecked) {
     LOCK(cs);
 
     if (m_unbroadcast_txids.erase(txid))
@@ -1002,6 +1002,19 @@ void CTxRelayPool::removeStaleAnchors(int tip_height, const Consensus::Params& p
     setEntries stage;
     for (txiter removeit : toremove) CalculateDescendants(removeit, stage);
     RemoveStaged(stage, false, RelayPoolRemovalReason::STALE_ANCHOR);
+}
+
+void CTxRelayPool::removeIf(const std::function<bool(txiter)>& filter, RelayPoolRemovalReason reason)
+{
+    AssertLockHeld(cs);
+    Assume(!m_have_changeset);
+    setEntries toremove;
+    for (txiter it = mapTx.begin(); it != mapTx.end(); ++it) {
+        if (filter(it)) toremove.insert(it);
+    }
+    setEntries stage;
+    for (txiter removeit : toremove) CalculateDescendants(removeit, stage);
+    RemoveStaged(stage, false, reason);
 }
 
 void CTxRelayPool::UpdateChild(txiter entry, txiter child, bool add)
@@ -1096,7 +1109,7 @@ uint64_t CTxRelayPool::CalculateDescendantMaximum(txiter entry) const {
     return maximum;
 }
 
-void CTxRelayPool::GetTransactionAncestry(const uint256& txid, size_t& ancestors, size_t& descendants, size_t* const ancestorsize) const {
+void CTxRelayPool::GetTransactionAncestry(const Txid& txid, size_t& ancestors, size_t& descendants, size_t* const ancestorsize) const {
     LOCK(cs);
     auto it = mapTx.find(txid);
     ancestors = descendants = 0;
@@ -1119,7 +1132,7 @@ void CTxRelayPool::SetLoadTried(bool load_tried)
     m_load_tried = load_tried;
 }
 
-std::vector<CTxRelayPool::txiter> CTxRelayPool::GatherClusters(const std::vector<uint256>& txids) const
+std::vector<CTxRelayPool::txiter> CTxRelayPool::GatherClusters(const std::vector<Txid>& txids) const
 {
     AssertLockHeld(cs);
     std::vector<txiter> clustered_txs{GetIterVec(txids)};

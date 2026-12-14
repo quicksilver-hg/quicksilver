@@ -8,7 +8,9 @@
 #include <util/strencodings.h>
 #include <vault/crypter.h>
 
+#include <chrono>
 #include <limits>
+#include <optional>
 #include <vector>
 
 #include <boost/test/unit_test.hpp>
@@ -162,6 +164,45 @@ BOOST_AUTO_TEST_CASE(decrypt) {
         uint256 hash(GetRandHash());
         TestCrypter::TestDecrypt(crypt, std::vector<unsigned char>(hash.begin(), hash.end()));
     }
+}
+
+// F-680 (owner ruling 4A, 2026-12-01): a newly set passphrase is calibrated to one
+// second of derivation on the machine that sets it, and never gets fewer than
+// 250,000 rounds: the old 100 ms target and its 25,000 floor, both raised tenfold.
+BOOST_AUTO_TEST_CASE(kdf_target_and_floor)
+{
+    BOOST_CHECK(VAULT_KDF_TARGET == std::chrono::seconds{1});
+    BOOST_CHECK_EQUAL(VAULT_KDF_MIN_ROUNDS, 250'000U);
+    BOOST_CHECK_EQUAL(CMasterKey{}.nDeriveIterations, VAULT_KDF_MIN_ROUNDS);
+}
+
+BOOST_AUTO_TEST_CASE(kdf_calibration_scales_to_the_target)
+{
+    using std::chrono::nanoseconds;
+    // A machine that derives one round per microsecond reaches one second at a million rounds.
+    std::vector<unsigned int> timed;
+    const auto one_us_per_round = [&](unsigned int rounds) -> std::optional<nanoseconds> {
+        timed.push_back(rounds);
+        return nanoseconds{1'000} * rounds;
+    };
+    BOOST_CHECK_EQUAL(CalibrateDeriveIterations(one_us_per_round), 1'000'000U);
+    // The first probe runs at the floor, the second at the first estimate.
+    BOOST_CHECK(timed == (std::vector<unsigned int>{VAULT_KDF_MIN_ROUNDS, 1'000'000U}));
+
+    // A machine too slow to reach the floor in the target time still gets the floor.
+    const auto one_ms_per_round = [](unsigned int rounds) -> std::optional<nanoseconds> {
+        return nanoseconds{1'000'000} * rounds;
+    };
+    BOOST_CHECK_EQUAL(CalibrateDeriveIterations(one_ms_per_round), VAULT_KDF_MIN_ROUNDS);
+
+    // A clock that reports no elapsed time is neither a division by zero nor an
+    // overflow: the count stops at the largest one SetKeyFromPassphrase accepts.
+    const auto no_time = [](unsigned int) -> std::optional<nanoseconds> { return nanoseconds{0}; };
+    BOOST_CHECK_EQUAL(CalibrateDeriveIterations(no_time), static_cast<unsigned int>(std::numeric_limits<int>::max()));
+
+    // A failed derivation fails the calibration.
+    const auto fails = [](unsigned int) -> std::optional<nanoseconds> { return std::nullopt; };
+    BOOST_CHECK_EQUAL(CalibrateDeriveIterations(fails), 0U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

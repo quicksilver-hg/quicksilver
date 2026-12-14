@@ -13,9 +13,11 @@ from random import randbytes
 from test_framework.blocktools import (
     MAX_STANDARD_TX_WEIGHT,
 )
+from test_framework.address import address_to_scriptpubkey
 from test_framework.descriptors import descsum_create
 from test_framework.key import H_POINT
 from test_framework.messages import (
+    COIN,
     COutPoint,
     CTransaction,
     CTxIn,
@@ -45,6 +47,7 @@ from test_framework.util import (
     assert_greater_than_or_equal,
     assert_raises_rpc_error,
 )
+from test_framework.vault import MiniVault
 from test_framework.vault_util import (
     calculate_input_weight,
     generate_keypair,
@@ -67,8 +70,10 @@ class PSQTTest(QuicksilverTestFramework):
             []
         ]
         # whitelist peers to speed up tx relay / relaypool sync
+        # MiniVault mines the P2WSH and Taproot coins with the trivial sandbox proof.
         for args in self.extra_args:
             args.append("-whitelist=noban@127.0.0.1")
+            args.append("-txpownocycle=1")
         self.supports_cli = False
 
     def skip_test_if_missing_module(self):
@@ -96,6 +101,13 @@ class PSQTTest(QuicksilverTestFramework):
         signed_psqt_incomplete = vault.vaultprocesspsqt(signed_psqt_obj.to_base64(), finalize=False)
         assert signed_psqt_incomplete["complete"] is False
 
+    def mine_to(self, address, amount):
+        """Mine a coin of amount (in Hg) at address. The vault pays no P2WSH or Taproot address and the
+        relay pool takes no such output (F-677), so such a coin is mined directly. Returns its outpoint."""
+        funding = self.minivault.create_to(scriptPubKey=address_to_scriptpubkey(address), amount=int(amount * COIN))
+        self.generateblock(self.nodes[0], self.nodes[0].getnewaddress(), [funding["hex"]])
+        return {"txid": funding["txid"], "vout": funding["sent_vout"]}
+
     def assert_change_type(self, psqtx, expected_type):
         """Assert that the given PSQT has a change output with the given type."""
 
@@ -105,6 +117,7 @@ class PSQTTest(QuicksilverTestFramework):
         assert_equal(decoded_psqt["tx"]["vout"][changepos]["output_script"]["type"], expected_type)
 
     def run_test(self):
+        self.minivault = MiniVault(self.nodes[0])
         # Create and fund a raw tx for sending 10 Hg
         psqtx1 = self.nodes[0].vaultcreatefundedpsqt([], [{self.nodes[2].getnewaddress():10}])['psqt']
         decoded_psqt = self.nodes[0].decodepsqt(psqtx1)
@@ -216,25 +229,30 @@ class PSQTTest(QuicksilverTestFramework):
         self.nodes[2].createvault(vault_name='wmulti', disable_private_keys=True)
         wmulti = self.nodes[2].get_vault_rpc('wmulti')
 
-        # Create all the addresses
-        p2wsh = wmulti.addmultisigaddress(2, [pubkey0, pubkey1, pubkey2], "", "bech32")['address']
+        # Create all the addresses. The multisig one is the tracking vault's imported descriptor
+        # (createmultisig and addmultisigaddress are gone, F-677).
+        multi_desc = descsum_create(f"wsh(multi(2,{pubkey0},{pubkey1},{pubkey2}))")
+        assert wmulti.importdescriptors([{"desc": multi_desc, "timestamp": "now"}])[0]["success"]
+        p2wsh = self.nodes[0].deriveaddresses(multi_desc)[0]
         p2wpkh = self.nodes[1].getnewaddress("", "bech32")
 
         # fund those addresses
-        rawtx = self.nodes[0].createrawtransaction([], [{p2wsh:10}, {p2wpkh:10}])
+        rawtx = self.nodes[0].createrawtransaction([], [{p2wpkh:10}])
         rawtx = self.nodes[0].fundrawtransaction(rawtx, {"change_position":1})
         signed_tx = self.nodes[0].signrawtransactionwithvault(rawtx['hex'])['hex']
         txid = self.nodes[0].sendrawtransaction(signed_tx)
+        # The vault pays no P2WSH address and the relay pool takes no such output (F-677): the multisig
+        # coin is mined directly.
+        p2wsh_outpoint = self.mine_to(p2wsh, 10)
+        p2wsh_txid = p2wsh_outpoint["txid"]
+        p2wsh_pos = p2wsh_outpoint["vout"]
         self.generate(self.nodes[0], 6)
 
         # Find the output pos
-        p2wsh_pos = -1
         p2wpkh_pos = -1
         decoded = self.nodes[0].decoderawtransaction(signed_tx)
         for out in decoded['vout']:
-            if out['output_script']['address'] == p2wsh:
-                p2wsh_pos = out['n']
-            elif out['output_script']['address'] == p2wpkh:
+            if out['output_script']['address'] == p2wpkh:
                 p2wpkh_pos = out['n']
 
         inputs = [{"txid": txid, "vout": p2wpkh_pos}]
@@ -259,7 +277,7 @@ class PSQTTest(QuicksilverTestFramework):
 
         self.log.info("Test various PSQT operations")
         # partially sign multisig things with node 1
-        psqtx = wmulti.vaultcreatefundedpsqt(inputs=[{"txid":txid,"vout":p2wsh_pos}], outputs=[{self.nodes[1].getnewaddress():9.99}], change_address=self.nodes[1].getrawchangeaddress())['psqt']
+        psqtx = wmulti.vaultcreatefundedpsqt(inputs=[{"txid":p2wsh_txid,"vout":p2wsh_pos}], outputs=[{self.nodes[1].getnewaddress():9.99}], change_address=self.nodes[1].getrawchangeaddress())['psqt']
         vaultprocesspsqt_out = self.nodes[1].vaultprocesspsqt(psqtx)
         psqtx = vaultprocesspsqt_out['psqt']
         assert_equal(vaultprocesspsqt_out['complete'], False)
@@ -559,7 +577,7 @@ class PSQTTest(QuicksilverTestFramework):
         addr = self.nodes[0].deriveaddresses(desc)[0]
         addr_info = self.nodes[0].getaddressinfo(addr)
 
-        self.nodes[0].sendtoaddress(addr, 10)
+        self.mine_to(addr, 10)
         self.nodes[0].sendtoaddress(vault.getnewaddress(), 10)
         self.generate(self.nodes[0], 6)
         ext_utxo = self.nodes[0].listunspent(addresses=[addr])[0]
@@ -656,8 +674,7 @@ class PSQTTest(QuicksilverTestFramework):
         res = tracking_vault.importdescriptors([{"desc": desc, "timestamp": "now"}])
         assert res[0]["success"]
         addr = self.nodes[0].deriveaddresses(desc)[0]
-        self.nodes[0].sendtoaddress(addr, 10)
-        self.generate(self.nodes[0], 1)
+        self.mine_to(addr, 10)
         self.nodes[0].importprivkey(privkey)
 
         psqt = tracking_vault.sendall([vault.getnewaddress()])["psqt"]
@@ -675,17 +692,22 @@ class PSQTTest(QuicksilverTestFramework):
         res = tracking_vault.importdescriptors([{"desc": desc, "timestamp": "now"}])
         assert res[0]["success"]
         addr = self.nodes[0].deriveaddresses(desc)[0]
-        self.nodes[0].sendtoaddress(addr, 10)
-        self.generate(self.nodes[0], 1)
+        self.mine_to(addr, 10)
         self.nodes[0].importdescriptors([{"desc": descsum_create("tr({})".format(privkey)), "timestamp":"now"}])
 
-        psqt = tracking_vault.sendall([vault.getnewaddress(), addr])["psqt"]
+        # The vault pays no Taproot output (F-677), so the Taproot coin goes to a P2WPKH address.
+        assert_raises_rpc_error(-5, f"Error: Only base58, bech32 and slhdsa addresses are accepted. {addr} is not one.", tracking_vault.sendall, [vault.getnewaddress(), addr])
+        psqt = tracking_vault.sendall([vault.getnewaddress()])["psqt"]
         processed_psqt = self.nodes[0].vaultprocesspsqt(psqt)
         assert processed_psqt["complete"]
         txid = self.nodes[0].sendrawtransaction(processed_psqt["hex"])
         assert_equal(txid, self.nodes[0].decoderawtransaction(processed_psqt["hex"])["txid"])
-        tx = self.nodes[0].decoderawtransaction(processed_psqt["hex"])
-        vout = next(i for i, txout in enumerate(tx["vout"]) if txout["output_script"].get("address") == addr)
+
+        # The tap tree of a Taproot output is checked on a PSQT made by createpsqt and updated by the
+        # vault that tracks the address.
+        psqt = self.nodes[0].createpsqt([{"txid": "00" * 32, "vout": 0}], [{addr: 1}])
+        psqt = tracking_vault.vaultprocesspsqt(psqt, sign=False)["psqt"]
+        vout = 0
 
         # Make sure tap tree is in psqt
         parsed_psqt = PSQT.from_base64(psqt)
@@ -696,8 +718,13 @@ class PSQTTest(QuicksilverTestFramework):
         assert_equal(comb_psqt, psqt)
 
         self.log.info("Test that vaultprocesspsqt both updates and signs a non-updated psqt containing Taproot inputs")
-        addr = self.nodes[0].getnewaddress("", "bech32m")
-        utxo = self.create_outpoints(self.nodes[0], outputs=[{addr: 1}])[0]
+        # A new vault has no tr() descriptor (D5) and the vault makes none (F-677); import a receiving
+        # one for the Taproot input, as a vault from an earlier release may hold, and mine the coin.
+        qprv = self.nodes[0].gethdkeys(private=True)[0]["qprv"]
+        tr_desc = descsum_create(f"tr({qprv}/86h/1h/0h/0/*)")
+        assert self.nodes[0].importdescriptors([{"desc": tr_desc, "timestamp": "now", "active": True}])[0]["success"]
+        addr = self.nodes[0].deriveaddresses(tr_desc, [0, 0])[0]
+        utxo = self.mine_to(addr, 1)
         psqt = self.nodes[0].createpsqt([utxo], [{self.nodes[0].getnewaddress(): 0.9999}])
         signed = self.nodes[0].vaultprocesspsqt(psqt)
         assert signed["complete"]
@@ -778,7 +805,7 @@ class PSQTTest(QuicksilverTestFramework):
         self.generate(self.nodes[2], 1)
 
         # Disable the vault for node 2 since `descriptorprocesspsqt` does not use the vault
-        self.restart_node(2, extra_args=["-disablevault"])
+        self.restart_node(2, extra_args=["-disablevault", "-txpownocycle=1"])  # the chain holds MiniVault blocks
         self.connect_nodes(0, 2)
         self.connect_nodes(1, 2)
 

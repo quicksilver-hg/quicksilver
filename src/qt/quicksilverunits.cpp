@@ -135,11 +135,12 @@ QString StripAmountSeparators(QString text)
 
 QString HtmlWithUnitSuffix(QuicksilverUnits::Unit unit, const QString& amount_text)
 {
-    QString suffix = QuicksilverUnits::displaySuffix(unit).toHtmlEscaped();
-    if (unit == QuicksilverUnits::Unit::HGS) {
-        const QString color = QuicksilverStyle::Color(QuicksilverStyle::Token::Vermilion).name();
-        suffix = QStringLiteral("<span style='color:%1;'>%2</span>").arg(color, suffix);
-    }
+    // The cinnabar sign takes the accent; "Hg" takes the secondary text colour,
+    // so the unit stands apart from the digits it follows (S0239-A-07).
+    const QuicksilverStyle::Token tone = unit == QuicksilverUnits::Unit::HGS ? QuicksilverStyle::Token::Vermilion
+                                                                             : QuicksilverStyle::Token::SilverMuted;
+    const QString color = QuicksilverStyle::Color(tone).name();
+    const QString suffix = QStringLiteral("<span style='color:%1;'>%2</span>").arg(color, QuicksilverUnits::displaySuffix(unit).toHtmlEscaped());
     return QStringLiteral("<span style='white-space: nowrap;'>%1%2</span>").arg(amount_text.toHtmlEscaped(), suffix);
 }
 } // namespace
@@ -306,6 +307,21 @@ bool QuicksilverUnits::parse(Unit unit, const QString& value, CAmount* val_out)
         *val_out = retvalue;
     }
     return ok;
+}
+
+QString QuicksilverUnits::formatForCopy(Unit unit, const CAmount& amount)
+{
+    return format(unit, amount, false, SeparatorStyle::NEVER) + QLatin1Char(' ') + shortName(unit);
+}
+
+bool QuicksilverUnits::parseWithUnit(Unit unit, const QString& value, CAmount* val_out)
+{
+    // Only this unit's own name is taken off. Another unit's name is left in
+    // place, so the parse fails instead of reading HgS as Hg (or the reverse).
+    QString number = StripAmountSpaces(value);
+    const QString name = shortName(unit);
+    if (number.endsWith(name)) number.chop(name.size());
+    return parse(unit, number, val_out);
 }
 
 QString QuicksilverUnits::getAmountColumnTitle(Unit unit)

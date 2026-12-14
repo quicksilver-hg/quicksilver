@@ -19,10 +19,6 @@
 #include <limits>
 #include <stdexcept>
 #include <utility>
-#ifdef ARENA_DEBUG
-#include <iomanip>
-#include <iostream>
-#endif
 
 LockedPoolManager* LockedPoolManager::_instance = nullptr;
 
@@ -134,24 +130,6 @@ Arena::Stats Arena::stats() const
     return r;
 }
 
-#ifdef ARENA_DEBUG
-static void printchunk(void* base, size_t sz, bool used) {
-    std::cout <<
-        "0x" << std::hex << std::setw(16) << std::setfill('0') << base <<
-        " 0x" << std::hex << std::setw(16) << std::setfill('0') << sz <<
-        " 0x" << used << std::endl;
-}
-void Arena::walk() const
-{
-    for (const auto& chunk: chunks_used)
-        printchunk(chunk.first, chunk.second, true);
-    std::cout << std::endl;
-    for (const auto& chunk: chunks_free)
-        printchunk(chunk.first, chunk.second->first, false);
-    std::cout << std::endl;
-}
-#endif
-
 /*******************************************************************************/
 // Implementation: Win32LockedPageAllocator
 
@@ -166,6 +144,8 @@ public:
     void FreeLocked(void* addr, size_t len) override;
     size_t GetLimit() override;
 private:
+    /** Raise the process working set so len more bytes can be locked. */
+    bool GrowWorkingSet(size_t len);
     size_t page_size;
 };
 
@@ -185,23 +165,53 @@ void *Win32LockedPageAllocator::AllocateLocked(size_t len, bool *lockingSuccess)
         // that it does not provide this as a guarantee, but, in practice, memory
         // that has been VirtualLock'd almost never gets written to the pagefile
         // except in rare circumstances where memory is extremely low.
-        *lockingSuccess = VirtualLock(const_cast<void*>(addr), len) != 0;
+        *lockingSuccess = VirtualLock(addr, len) != 0;
+        // VirtualLock can lock no more than the process's minimum working set
+        // minus a small system overhead, and fails with ERROR_WORKING_SET_QUOTA
+        // past that (MS docs, VirtualLock). The default minimum is about 200 KiB,
+        // less than one arena, so the first lock on a stock desktop fails (F-730).
+        // Grow the working set by this region plus a margin and retry once.
+        if (!*lockingSuccess && GetLastError() == ERROR_WORKING_SET_QUOTA && GrowWorkingSet(len)) {
+            *lockingSuccess = VirtualLock(addr, len) != 0;
+        }
     }
     return addr;
+}
+bool Win32LockedPageAllocator::GrowWorkingSet(size_t len)
+{
+    // Headroom for the system overhead VirtualLock reserves from the minimum.
+    constexpr SIZE_T margin{64 * 1024};
+    const HANDLE process{GetCurrentProcess()};
+    SIZE_T min_ws{0}, max_ws{0};
+    if (GetProcessWorkingSetSize(process, &min_ws, &max_ws) == 0) return false;
+    constexpr SIZE_T size_max{std::numeric_limits<SIZE_T>::max()};
+    if (len > size_max - margin) return false;
+    const SIZE_T grow{len + margin};
+    if (min_ws > size_max - grow) return false;
+    min_ws += grow;
+    // The maximum must stay at or above the minimum; saturate rather than wrap.
+    max_ws = max_ws > size_max - grow ? size_max : max_ws + grow;
+    // Raising the working set needs SE_INC_WORKING_SET_NAME, which Windows grants
+    // to ordinary users by default. The working set is not shrunk again in
+    // FreeLocked: shrinking can fail, would race other arenas' locks, and the
+    // pool is a few hundred KiB.
+    return SetProcessWorkingSetSize(process, min_ws, max_ws) != 0;
 }
 void Win32LockedPageAllocator::FreeLocked(void* addr, size_t len)
 {
     len = align_up(len, page_size);
     memory_cleanse(addr, len);
-    VirtualUnlock(const_cast<void*>(addr), len);
+    VirtualUnlock(addr, len);
+    // Release the pages too, as the interface promises and as the POSIX
+    // munmap does (S0081-C-02).
+    VirtualFree(addr, 0, MEM_RELEASE);
 }
 
 size_t Win32LockedPageAllocator::GetLimit()
 {
-    size_t min, max;
-    if(GetProcessWorkingSetSize(GetCurrentProcess(), &min, &max) != 0) {
-        return min;
-    }
+    // No fixed limit: AllocateLocked grows the working set on demand. Returning
+    // the minimum working set here capped the first arena at exactly the size
+    // VirtualLock can never lock (F-730).
     return std::numeric_limits<size_t>::max();
 }
 #endif
@@ -242,14 +252,12 @@ void *PosixLockedPageAllocator::AllocateLocked(size_t len, bool *lockingSuccess)
     if (addr == MAP_FAILED) {
         return nullptr;
     }
-    if (addr) {
-        *lockingSuccess = mlock(addr, len) == 0;
+    *lockingSuccess = mlock(addr, len) == 0;
 #if defined(MADV_DONTDUMP) // Linux
-        madvise(addr, len, MADV_DONTDUMP);
+    madvise(addr, len, MADV_DONTDUMP);
 #elif defined(MADV_NOCORE) // FreeBSD
-        madvise(addr, len, MADV_NOCORE);
+    madvise(addr, len, MADV_NOCORE);
 #endif
-    }
     return addr;
 }
 void PosixLockedPageAllocator::FreeLocked(void* addr, size_t len)
@@ -276,8 +284,8 @@ size_t PosixLockedPageAllocator::GetLimit()
 /*******************************************************************************/
 // Implementation: LockedPool
 
-LockedPool::LockedPool(std::unique_ptr<LockedPageAllocator> allocator_in, LockingFailed_Callback lf_cb_in)
-    : allocator(std::move(allocator_in)), lf_cb(lf_cb_in)
+LockedPool::LockedPool(std::unique_ptr<LockedPageAllocator> allocator_in)
+    : allocator(std::move(allocator_in))
 {
 }
 
@@ -285,28 +293,67 @@ LockedPool::~LockedPool() = default;
 
 void* LockedPool::alloc(size_t size)
 {
-    std::lock_guard<std::mutex> lock(mutex);
-
     // Don't handle impossible sizes
     if (size == 0 || size > ARENA_SIZE)
         return nullptr;
 
-    // Try allocating from each current arena
-    for (auto &arena: arenas) {
-        void *addr = arena.alloc(size);
-        if (addr) {
-            return addr;
+    void* addr{nullptr};
+    bool locking_failed{false};
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        // Try allocating from each current arena
+        for (auto &arena: arenas) {
+            addr = arena.alloc(size);
+            if (addr) {
+                return addr;
+            }
+        }
+        // If that fails, create a new one
+        if (new_arena(ARENA_SIZE, ARENA_ALIGN, locking_failed)) {
+            addr = arenas.back().alloc(size);
         }
     }
-    // If that fails, create a new one
-    if (new_arena(ARENA_SIZE, ARENA_ALIGN)) {
-        return arenas.back().alloc(size);
+    // Outside the pool lock, so the notifier may read stats() (F-622).
+    if (locking_failed) RecordLockingFailure();
+    return addr;
+}
+
+void LockedPool::RecordLockingFailure()
+{
+    LockingFailedNotifier notify;
+    {
+        std::lock_guard<std::mutex> lock(m_notify_mutex);
+        if (m_locking_failed) return;
+        m_locking_failed = true;
+        notify = m_notifier;
     }
-    return nullptr;
+    if (notify) notify();
+}
+
+void LockedPool::SetLockingFailedNotifier(LockingFailedNotifier notifier)
+{
+    LockingFailedNotifier notify;
+    {
+        std::lock_guard<std::mutex> lock(m_notify_mutex);
+        m_notifier = std::move(notifier);
+        // The failure, if any, was already reported to the notifier it found;
+        // this one has not heard of it yet. Deciding under the same lock as
+        // RecordLockingFailure() means each notifier is told exactly once.
+        if (m_locking_failed) notify = m_notifier;
+    }
+    if (notify) notify();
+}
+
+bool LockedPool::LockingFailed() const
+{
+    std::lock_guard<std::mutex> lock(m_notify_mutex);
+    return m_locking_failed;
 }
 
 void LockedPool::free(void *ptr)
 {
+    // Freeing the null pointer has no effect, as the header promises (S0081-C-01).
+    if (ptr == nullptr) return;
     std::lock_guard<std::mutex> lock(mutex);
     // TODO we can do better than this linear search by keeping a map of arena
     // extents to arena, and looking up the address.
@@ -334,7 +381,7 @@ LockedPool::Stats LockedPool::stats() const
     return r;
 }
 
-bool LockedPool::new_arena(size_t size, size_t align)
+bool LockedPool::new_arena(size_t size, size_t align, bool& locking_failed)
 {
     bool locked;
     // If this is the first arena, handle this specially: Cap the upper size
@@ -351,15 +398,18 @@ bool LockedPool::new_arena(size_t size, size_t align)
     if (!addr) {
         return false;
     }
+    try {
+        arenas.emplace_back(allocator.get(), addr, size, align);
+    } catch (...) {
+        // Without an arena nothing would ever cleanse and release these pages.
+        allocator->FreeLocked(addr, size);
+        throw;
+    }
     if (locked) {
         cumulative_bytes_locked += size;
-    } else if (lf_cb) { // Call the locking-failed callback if locking failed
-        if (!lf_cb()) { // If the callback returns false, free the memory and fail, otherwise consider the user warned and proceed.
-            allocator->FreeLocked(addr, size);
-            return false;
-        }
+    } else {
+        locking_failed = true;
     }
-    arenas.emplace_back(allocator.get(), addr, size, align);
     return true;
 }
 
@@ -376,23 +426,15 @@ LockedPool::LockedPageArena::~LockedPageArena()
 // Implementation: LockedPoolManager
 //
 LockedPoolManager::LockedPoolManager(std::unique_ptr<LockedPageAllocator> allocator_in):
-    LockedPool(std::move(allocator_in), &LockedPoolManager::LockingFailed)
+    LockedPool(std::move(allocator_in))
 {
-}
-
-bool LockedPoolManager::LockingFailed()
-{
-    // TODO: log something but how? without including util.h
-    return true;
 }
 
 void LockedPoolManager::CreateInstance()
 {
     // Using a local static instance guarantees that the object is initialized
     // when it's first needed and also deinitialized after all objects that use
-    // it are done with it.  I can think of one unlikely scenario where we may
-    // have a static deinitialization order/problem, but the check in
-    // LockedPoolManagerBase's destructor helps us detect if that ever happens.
+    // it are done with it.
 #ifdef WIN32
     std::unique_ptr<LockedPageAllocator> allocator(new Win32LockedPageAllocator());
 #else

@@ -35,6 +35,8 @@
 #     pre-segwit GBT/upgrade-test residue, CAddress V1 disk, coin-control and
 #     BIP70 merchant copy, bitcoin-era linearize height / bootstrap.dat, and
 #     leftover "agent wallet" product copy
+#   * the removed agent co-sign flow: signbundle/checkbundle, the vault's co-sign
+#     and Stop calls, and their desktop copy (F-724)
 #   * the dead fee-cluster linearizer island and caller-less serfloat (F-372, F-373)
 #
 # Negative feeless assertions stay valid. Internal BIP32/PSQT field names are
@@ -103,7 +105,7 @@ QT = re.compile(r"^src/qt/")
 DOC = re.compile(r"^doc/")
 FUNCTIONAL = re.compile(r"^test/functional/")
 NETBASE_OR_NET_TESTS = re.compile(r"^(?:src/netbase\.cpp|src/test/netbase_tests\.cpp)$")
-PUBLIC_QPUB_SCOPE = re.compile(r"^(?:doc/multisig-tutorial\.md|test/functional/vault_gethdkeys\.py)$")
+PUBLIC_QPUB_SCOPE = re.compile(r"^test/functional/vault_gethdkeys\.py$")
 RPC_QPUB_SCOPE = re.compile(r"^(?:src/rpc/rawtransaction\.cpp|test/functional/rpc_psqt\.py)$")
 SLIP44_EXAMPLE_SCOPE = re.compile(r"^(?:doc/descriptors\.md|src/rpc/output_script\.cpp|src/vault/test/vaultload_tests\.cpp|test/functional/rpc_getdescriptorinfo\.py)$")
 DEAD_INTERFACE_SCOPE = re.compile(r"^src/(?:interfaces/(?:chain|node|mining|vault)\.h|(?:node|vault)/interfaces\.cpp)$")
@@ -448,6 +450,17 @@ RULES = [
     # old spelling is the likely way back.
     Rule("dead fee-cluster FeeFrac", re.compile(r"\bFeeFrac\b")),
     Rule("upstream proposal number in desktop copy", re.compile(r"\bBIP ?(?:21|70)\b"), QT),
+    # F-724 (D7): the agent spends alone with slh(A). The co-sign flow, its agent
+    # commands and the vault's co-sign and Stop calls are gone. Old release notes
+    # and audit records still name them, so the rules cover code, tests and the
+    # man pages only.
+    Rule("removed co-sign agent command", re.compile(r"\b(?:signbundle|checkbundle)\b"), re.compile(r"^(?:src/|test/functional/|doc/man/|contrib/completions/)")),
+    Rule(
+        "removed co-sign vault surface",
+        re.compile(r"\b(?:CosignAgentAllotmentSpend|cosignAgentAllotmentSpend|canCosignAgentAllotmentSpend|CosignOutcome|AgentCosignResult|StopAgentAllotment|stopAgentAllotment|cosignAgentSpendRequest|reviewAgentSpendRequest)\b"),
+        SRC,
+    ),
+    Rule("co-signed allotment product copy", re.compile(r"co-signed agent allotments|Co-signed by this vault|Co-sign and broadcast", re.IGNORECASE), QT),
 ]
 
 ALLOWED = {
@@ -724,7 +737,16 @@ def self_test() -> int:
         ("src/qt/quicksilvergui.cpp", '    agentAllotmentAction->setStatusTip(tr("Fund and review shared-key agent wallets"));', "agent-wallet product copy"),
         ("src/qt/quicksilvergui.cpp", '    agentAllotmentAction->setStatusTip(tr("Fund and review shared-key agent vaults"));', "agent-vault product copy"),
         ("src/qt/quicksilvergui.cpp", '    agentAllotmentAction->setStatusTip(tr("Fund and review shared-key agent allotments"));', "shared-key allotment product copy"),
-        ("src/qt/quicksilvergui.cpp", '    agentAllotmentAction->setStatusTip(tr("Fund and review co-signed agent allotments"));', None),
+        ("src/qt/quicksilvergui.cpp", '    agentAllotmentAction->setStatusTip(tr("Fund and review co-signed agent allotments"));', "co-signed allotment product copy"),
+        ("src/qt/quicksilvergui.cpp", '    agentAllotmentAction->setStatusTip(tr("Create and fund agent allotments"));', None),
+        ("src/quicksilver-agent.cpp", '    argsman.AddCommand("signbundle", "Sign the agent half of an allotment PSQT request for the desktop to co-sign and broadcast");', "removed co-sign agent command"),
+        ("test/functional/feature_quicksilver_agent.py", '            [f"-policybundle={bundle}", f"-spendamount={SPEND_AMOUNT}", "checkbundle"],', "removed co-sign agent command"),
+        ("doc/release-notes.md", "  commands `signbundle` and `checkbundle`. `spend` replaces `signbundle`: it", None),
+        ("src/interfaces/vault.h", "    virtual util::Result<CosignOutcome> cosignAgentAllotmentSpend(const std::string& psqt_base64) = 0;", "removed co-sign vault surface"),
+        ("src/interfaces/vault.h", "    virtual bool stopAgentAllotment(const std::string& id) = 0;", "removed co-sign vault surface"),
+        ("src/vault/vault.h", "    util::Result<AgentCosignResult> CosignAgentAllotmentSpend(const std::string& psqt_base64) EXCLUSIVE_LOCKS_REQUIRED(!cs_vault);", "removed co-sign vault surface"),
+        ("src/qt/agentallotmentpage.cpp", '    m_cosign_button = new QPushButton(tr("Co-sign and broadcast"), cosign_panel);', "co-signed allotment product copy"),
+        ("src/qt/agentallotmentpage.cpp", '            auto* policy_state = new QLabel(stopped ? tr("Stopped") : tr("Co-signed by this vault"), row);', "co-signed allotment product copy"),
         ("src/vault/rpc/coins.cpp", '                {"minimumAmount", UniValueType()},', "camelCase fund option"),
         ("src/rpc/client.cpp", '    { "listunspent", 4, "minimumAmount"},', "camelCase fund option"),
         ("src/vault/rpc/coins.cpp", '        if (options.exists("minimumAmount")) {', None),
@@ -805,7 +827,6 @@ def self_test() -> int:
         ("src/common/settings.cpp", "// Weird behavior preserved for backwards compatibility: Apply negated", "settings compatibility quirk"),
         ("src/qt/optionsmodel.cpp", "    // Migrate and delete legacy GUI settings that have now moved to <datadir>/settings.json.", "legacy Qt settings migration"),
         ("test/functional/feature_minivault_utxo.py", "        # Regtest subsidy ramps every block, so the pre-mined MiniVault", "Regtest capitalization"),
-        ("doc/multisig-tutorial.md", "declare -A xpubs", "public xpub/xprv wording"),
         ("test/functional/vault_gethdkeys.py", "        xpub = xpub_info[0][\"qpub\"]", "public xpub/xprv wording"),
         ("src/qt/transactiondesc.cpp", "    else if (wtx.value_map.count(\"from\") && !wtx.value_map[\"from\"].empty())", "dead from-map value"),
         ("src/vault/vaultutil.h", "    //! encrypted. To support this behavior, descriptor vaults unlike legacy vaults", "legacy vault comment"),

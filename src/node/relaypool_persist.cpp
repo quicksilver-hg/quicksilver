@@ -110,7 +110,7 @@ bool LoadRelayPool(CTxRelayPool& pool, const fs::path& load_path, Chainstate& ac
                 return false;
         }
 
-        std::set<uint256> unbroadcast_txids;
+        std::set<Txid> unbroadcast_txids;
         file >> unbroadcast_txids;
         if (opts.apply_unbroadcast_set) {
             unbroadcast = unbroadcast_txids.size();
@@ -135,7 +135,7 @@ bool DumpRelayPool(const CTxRelayPool& pool, const fs::path& dump_path, FopenFn 
     auto start = SteadyClock::now();
 
     std::vector<TxRelayPoolInfo> vinfo;
-    std::set<uint256> unbroadcast_txids;
+    std::set<Txid> unbroadcast_txids;
 
     static Mutex dump_mutex;
     LOCK(dump_mutex);

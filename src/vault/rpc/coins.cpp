@@ -58,7 +58,7 @@ static CAmount GetReceived(const CVault& vault, const UniValue& params, bool by_
 
     // Tally
     CAmount amount = 0;
-    for (const std::pair<const uint256, CVaultTx>& wtx_pair : vault.mapVault) {
+    for (const std::pair<const Txid, CVaultTx>& wtx_pair : vault.mapVault) {
         const CVaultTx& wtx = wtx_pair.second;
         int depth{vault.GetTxDepthInMainChain(wtx)};
         if (depth < min_depth
@@ -167,7 +167,8 @@ RPCHelpMan getbalance()
     return RPCHelpMan{"getbalance",
                 "\nReturns the total available balance.\n"
                 "The available balance is what the vault considers currently spendable, and is\n"
-                "thus affected by options which limit spendability such as -spendzeroconfchange.\n",
+                "thus affected by options which limit spendability such as -spendzeroconfchange.\n"
+                "Coins delegated to an agent are not included; getbalances reports them as \"delegated\".\n",
                 {
                     {"minconf", RPCArg::Type::NUM, RPCArg::Default{0}, "Only include transactions confirmed at least this many times."},
                     {"avoid_reuse", RPCArg::Type::BOOL, RPCArg::Default{true}, "(only available if avoid_reuse vault flag is set) Do not include balance in dirty outputs; addresses are considered dirty if they have previously been used in a transaction."},
@@ -492,7 +493,7 @@ RPCHelpMan listunspent()
                         {
                             {"minimum_amount", RPCArg::Type::AMOUNT, RPCArg::Default{FormatMoney(0)}, "Minimum value of each UTXO in " + CURRENCY_UNIT + ""},
                             {"maximum_amount", RPCArg::Type::AMOUNT, RPCArg::DefaultHint{"unlimited"}, "Maximum value of each UTXO in " + CURRENCY_UNIT + ""},
-                            {"maximum_count", RPCArg::Type::NUM, RPCArg::DefaultHint{"unlimited"}, "Maximum number of UTXOs"},
+                            {"maximum_count", RPCArg::Type::NUM, RPCArg::DefaultHint{"unlimited"}, "Maximum number of UTXOs (0 for no limit)"},
                             {"minimum_sum_amount", RPCArg::Type::AMOUNT, RPCArg::DefaultHint{"unlimited"}, "Minimum sum value of all UTXOs in " + CURRENCY_UNIT + ""},
                             {"include_immature_coinbase", RPCArg::Type::BOOL, RPCArg::Default{false}, "Include immature coinbase UTXOs"}
                         },
@@ -510,10 +511,10 @@ RPCHelpMan listunspent()
                             {RPCResult::Type::STR, "output_script", "the output script"},
                             {RPCResult::Type::STR_AMOUNT, "amount", "the transaction output amount in " + CURRENCY_UNIT},
                             {RPCResult::Type::NUM, "confirmations", "The number of confirmations"},
-                            {RPCResult::Type::NUM, "ancestorcount", /*optional=*/true, "The number of in-relay-pool ancestor transactions, including this one (if transaction is in the relay pool)"},
-                            {RPCResult::Type::NUM, "ancestorsize", /*optional=*/true, "The virtual transaction size of in-relay-pool ancestors, including this one (if transaction is in the relay pool)"},
-                            {RPCResult::Type::STR_HEX, "redeem_script", /*optional=*/true, "The redeem script if the output script is P2SH"},
-                            {RPCResult::Type::STR, "witness_script", /*optional=*/true, "witness script if the output script is P2WSH"},
+                            {RPCResult::Type::NUM, "ancestorcount", /*optional=*/true, "The number of in-relay-pool ancestor transactions, counting this one (only while the transaction is in the relay pool)"},
+                            {RPCResult::Type::NUM, "ancestorsize", /*optional=*/true, "The sum of the sigops-adjusted virtual sizes (vsize) of this transaction and its in-relay-pool ancestors (only while the transaction is in the relay pool)"},
+                            {RPCResult::Type::STR_HEX, "redeem_script", /*optional=*/true, "The redeem script, if the output script is P2SH and the vault knows the script"},
+                            {RPCResult::Type::STR, "witness_script", /*optional=*/true, "The witness script, if the output script is P2WSH and the vault knows the script"},
                             {RPCResult::Type::BOOL, "solvable", "Whether we know how to spend this output, ignoring the lack of keys"},
                             {RPCResult::Type::BOOL, "reused", /*optional=*/true, "(only present if avoid_reuse is set) Whether this output is reused/dirty (sent to an address that was previously spent from)"},
                             {RPCResult::Type::STR, "desc", /*optional=*/true, "(only when solvable) A descriptor for spending this output"},
@@ -521,7 +522,7 @@ RPCHelpMan listunspent()
                                 {RPCResult::Type::STR, "desc", "The descriptor string."},
                             }},
                             {RPCResult::Type::BOOL, "safe", "Whether this output is considered safe to spend. Unconfirmed transactions\n"
-                                                            "from outside keys and unconfirmed replacement transactions are considered unsafe\n"
+                                                            "from outside keys are considered unsafe\n"
                                                             "and are not eligible for spending by fundrawtransaction and sendtoaddress."},
                         }},
                     }
@@ -607,7 +608,8 @@ RPCHelpMan listunspent()
             filter_coins.min_sum_amount = AmountFromValue(options["minimum_sum_amount"]);
 
         if (options.exists("maximum_count"))
-            filter_coins.max_count = options["maximum_count"].getInt<int64_t>();
+            // Read as unsigned so a negative count is refused instead of wrapping to a huge one (S0201-A-03).
+            filter_coins.max_count = options["maximum_count"].getInt<uint64_t>();
 
         if (options.exists("include_immature_coinbase")) {
             filter_coins.include_immature_coinbase = options["include_immature_coinbase"].get_bool();

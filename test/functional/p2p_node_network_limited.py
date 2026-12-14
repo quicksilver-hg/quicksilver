@@ -10,9 +10,7 @@ and that it responds to getdata requests for blocks correctly:
     - send a block within 2016 + 2 of the tip
     - disconnect peers who request blocks older than that.
 
-F-703 is staged: a limited node serves 2016 blocks deep, but a requester still asks a
-limited peer only for blocks within 288 of its tip, the window a base-version server
-keeps. A later release raises the request window too."""
+A requester asks a limited peer for blocks within the same 2016 of that peer's tip (F-703)."""
 from test_framework.messages import (
     CInv,
     MSG_BLOCK,
@@ -29,13 +27,15 @@ from test_framework.util import (
     try_rpc
 )
 
-# Depth a NODE_NETWORK_LIMITED node serves (net_processing.cpp NODE_NETWORK_LIMITED_SERVE_BLOCKS)
-NODE_NETWORK_LIMITED_SERVE_BLOCKS = 2016
-# Depth within which we request blocks from a limited peer (NODE_NETWORK_LIMITED_REQUEST_BLOCKS).
-# Unchanged at the base value until a later release (F-703).
-NODE_NETWORK_LIMITED_REQUEST_BLOCKS = 288
+# Depth a NODE_NETWORK_LIMITED node serves, and within which we request blocks from a limited
+# peer (net_processing.cpp NODE_NETWORK_LIMITED_MIN_BLOCKS, F-703).
+NODE_NETWORK_LIMITED_MIN_BLOCKS = 2016
 # Both sides allow two blocks for races.
 LIMIT_BUFFER = 2
+# How far past its last block in common with a peer a node downloads (net_processing.cpp).
+BLOCK_DOWNLOAD_WINDOW = 1024
+# Most headers in one headers message (net_processing.h).
+MAX_HEADERS_RESULTS = 2000
 
 class P2PIgnoreInv(P2PInterface):
     firstAddrnServices = 0
@@ -87,18 +87,20 @@ class NodeNetworkLimitedTest(QuicksilverTestFramework):
         self.wait_until(lambda: len(full_node.getpeerinfo()) == 0)
 
         # Mine blocks and sync the pruned node. Surpass the request threshold.
-        # Blocks deeper than the threshold are considered "historical blocks". The pruned
-        # node would serve them (they are within its 2016-block serving depth), so what is
-        # checked here is that the requester does not ask: the request window is unchanged
-        # (F-703, staged).
+        # Blocks deeper than the threshold are considered "historical blocks".
         num_historial_blocks = 12
-        self.generate(miner, NODE_NETWORK_LIMITED_REQUEST_BLOCKS + num_historial_blocks, sync_fun=self.no_op)
+        self.generate(miner, NODE_NETWORK_LIMITED_MIN_BLOCKS + num_historial_blocks, sync_fun=self.no_op)
         self.sync_blocks([miner, pruned_node])
+
+        # Give full_node every header first, as its other peers would. The case where it meets
+        # the limited peer with no headers is test_far_behind_meets_limited_peer_cold.
+        start_height_full_node = full_node.getblockcount()
+        for height in range(start_height_full_node + 1, pruned_node.getblockcount() + 1):
+            full_node.submitheader(pruned_node.getblockheader(pruned_node.getblockhash(height), False))
 
         # Connect full_node to prune_node and check peers don't disconnect right away.
         # (they would disconnect if full_node, which is chain-wise behind, requested blocks
-        # older than NODE_NETWORK_LIMITED_SERVE_BLOCKS)
-        start_height_full_node = full_node.getblockcount()
+        # older than NODE_NETWORK_LIMITED_MIN_BLOCKS)
         full_node.setnetworkactive(True)
         self.connect_nodes(2, 0)
         assert_equal(len(full_node.getpeerinfo()), 1)
@@ -111,19 +113,82 @@ class NodeNetworkLimitedTest(QuicksilverTestFramework):
         # Now, since the node aims to download a window of 1024 blocks,
         # ensure it requests the blocks below the threshold only (with a
         # 2-block buffer). And also, ensure it does not request any
-        # historical block.
+        # historical block. The 2016-block request depth is deeper than the
+        # download window, and the window cannot move past the historical
+        # blocks it never gets, so it fetches only what lies in both: the
+        # blocks above the threshold up to the window's end.
         tip_height = pruned_node.getblockcount()
-        # Prevent races by waiting for the tip to arrive first
-        self.wait_until(lambda: not try_rpc(-1, "Block not available (not fully downloaded)", full_node.getblock, pruned_node.getbestblockhash()))
+        window_end = start_height_full_node + BLOCK_DOWNLOAD_WINDOW
+        assert tip_height - (NODE_NETWORK_LIMITED_MIN_BLOCKS - LIMIT_BUFFER) < window_end < tip_height
+        # Prevent races by waiting for the last block of the window to arrive first
+        self.wait_until(lambda: not try_rpc(-1, "Block not available (not fully downloaded)", full_node.getblock, pruned_node.getblockhash(window_end)))
         for height in range(start_height_full_node + 1, tip_height + 1):
-            if height <= tip_height - (NODE_NETWORK_LIMITED_REQUEST_BLOCKS - LIMIT_BUFFER):
+            if height <= tip_height - (NODE_NETWORK_LIMITED_MIN_BLOCKS - LIMIT_BUFFER) or height > window_end:
                 assert_raises_rpc_error(-1, "Block not available (not fully downloaded)", full_node.getblock, pruned_node.getblockhash(height))
             else:
                 full_node.getblock(pruned_node.getblockhash(height))  # just assert it does not throw an exception
 
+        # The pruned node was never asked for a block it refuses, so it is still connected.
+        assert_equal(len(full_node.getpeerinfo()), 1)
+
         # Lastly, ensure the full_node is not sync and verify it can get synced by
         # establishing a connection with another full node capable of providing them.
         assert_equal(full_node.getblockcount(), start_height_full_node)
+        self.connect_nodes(2, 1)
+        self.sync_blocks([miner, full_node])
+
+    def test_far_behind_meets_limited_peer_cold(self):
+        self.log.info("Test a node more than one headers message behind, meeting only a limited peer, is not disconnected")
+        pruned_node = self.nodes[0]
+        miner = self.nodes[1]
+        full_node = self.nodes[2]
+
+        # full_node is out of IBD and will stay so (the IBD latch).
+        assert not full_node.getblockchaininfo()['initialblockdownload']
+        full_node.setnetworkactive(False)
+        self.wait_until(lambda: len(full_node.getpeerinfo()) == 0)
+
+        # Put full_node further behind than one headers message (2000) carries, and further
+        # than the depth the pruned node serves. No headers reach it beforehand: the pruned
+        # node is the first and only peer it meets (F-703).
+        gap = 2100
+        start_height_full_node = full_node.getblockcount()
+        self.generate(miner, gap, sync_fun=self.no_op)
+        self.sync_blocks([miner, pruned_node])
+        tip_height = pruned_node.getblockcount()
+        assert_equal(tip_height, start_height_full_node + gap)
+        # More headers than one message carries, and the first block it lacks is deeper than
+        # the pruned node serves.
+        assert gap > MAX_HEADERS_RESULTS
+        assert tip_height - (start_height_full_node + 1) > NODE_NETWORK_LIMITED_MIN_BLOCKS + LIMIT_BUFFER
+
+        full_node.setnetworkactive(True)
+        self.connect_nodes(2, 0)
+        assert_equal(len(full_node.getpeerinfo()), 1)
+
+        # Wait for the whole header chain, or for the pruned node to drop us.
+        best_block_hash = pruned_node.getbestblockhash()
+        default_value = {'status': ''}  # No status
+        self.wait_until(lambda: len(full_node.getpeerinfo()) == 0 or next(filter(lambda x: x['hash'] == best_block_hash, full_node.getchaintips()), default_value)['status'] == "headers-only")
+        # The first headers message left full_node's view of the pruned node's tip 2000 blocks
+        # high; asking for blocks from that view gets it disconnected.
+        assert_equal(len(full_node.getpeerinfo()), 1)
+
+        # Once the headers are complete, it fetches only blocks the pruned node serves.
+        window_end = start_height_full_node + BLOCK_DOWNLOAD_WINDOW
+        assert tip_height - (NODE_NETWORK_LIMITED_MIN_BLOCKS - LIMIT_BUFFER) < window_end < tip_height
+        self.wait_until(lambda: not try_rpc(-1, "Block not available (not fully downloaded)", full_node.getblock, pruned_node.getblockhash(window_end)))
+        for height in range(start_height_full_node + 1, tip_height + 1):
+            if height <= tip_height - (NODE_NETWORK_LIMITED_MIN_BLOCKS - LIMIT_BUFFER) or height > window_end:
+                assert_raises_rpc_error(-1, "Block not available (not fully downloaded)", full_node.getblock, pruned_node.getblockhash(height))
+            else:
+                full_node.getblock(pruned_node.getblockhash(height))
+
+        # With only the limited peer it stalls, still connected, rather than being dropped.
+        assert_equal(len(full_node.getpeerinfo()), 1)
+        assert_equal(full_node.getblockcount(), start_height_full_node)
+
+        # A full peer lets it finish.
         self.connect_nodes(2, 1)
         self.sync_blocks([miner, full_node])
 
@@ -143,7 +208,7 @@ class NodeNetworkLimitedTest(QuicksilverTestFramework):
         self.log.info("Mine enough blocks to reach the NODE_NETWORK_LIMITED range.")
         self.connect_nodes(0, 1)
         # blocks[i] is at height i + 1; the tip is at height len(blocks).
-        num_blocks = NODE_NETWORK_LIMITED_SERVE_BLOCKS + LIMIT_BUFFER + 2
+        num_blocks = NODE_NETWORK_LIMITED_MIN_BLOCKS + LIMIT_BUFFER + 2
         blocks = self.generate(self.nodes[1], num_blocks, sync_fun=lambda: self.sync_blocks([self.nodes[0], self.nodes[1]]))
         tip_height = len(blocks)
 
@@ -155,12 +220,12 @@ class NodeNetworkLimitedTest(QuicksilverTestFramework):
         node.wait_for_block(int(block_at_depth(290), 16), timeout=3)
 
         self.log.info("A block 2016 deep is served.")
-        node.send_getdata_for_block(block_at_depth(NODE_NETWORK_LIMITED_SERVE_BLOCKS))
-        node.wait_for_block(int(block_at_depth(NODE_NETWORK_LIMITED_SERVE_BLOCKS), 16), timeout=3)
+        node.send_getdata_for_block(block_at_depth(NODE_NETWORK_LIMITED_MIN_BLOCKS))
+        node.wait_for_block(int(block_at_depth(NODE_NETWORK_LIMITED_MIN_BLOCKS), 16), timeout=3)
 
         self.log.info("Make sure we can max retrieve block at tip-2018 (2016+2).")
         node.send_getdata_for_block(blocks[1])  # last block in valid range
-        assert_equal(blocks[1], block_at_depth(NODE_NETWORK_LIMITED_SERVE_BLOCKS + LIMIT_BUFFER))
+        assert_equal(blocks[1], block_at_depth(NODE_NETWORK_LIMITED_MIN_BLOCKS + LIMIT_BUFFER))
         node.wait_for_block(int(blocks[1], 16), timeout=3)
 
         self.log.info("Requesting block at height 1 (tip-2019) must fail (ignored).")
@@ -197,6 +262,7 @@ class NodeNetworkLimitedTest(QuicksilverTestFramework):
         self.sync_blocks([self.nodes[0], self.nodes[1]])
 
         self.test_avoid_requesting_historical_blocks()
+        self.test_far_behind_meets_limited_peer_cold()
 
 if __name__ == '__main__':
     NodeNetworkLimitedTest(__file__).main()

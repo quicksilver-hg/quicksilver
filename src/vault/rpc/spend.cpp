@@ -55,88 +55,23 @@ static UniValue FinishTransaction(const std::shared_ptr<CVault> pvault, const Un
         }
     }
 
-    // Make a blank psqt
-    PartiallySignedQuicksilverTransaction psqtx(rawTx);
-
-    // First fill transaction with our data without signing, then sign.
-    bool complete;
-    pvault->FillPSQT(psqtx, complete, SIGHASH_DEFAULT, /*sign=*/false, /*bip32derivs=*/true);
-    const auto err{pvault->FillPSQT(psqtx, complete, SIGHASH_DEFAULT, /*sign=*/true, /*bip32derivs=*/false)};
-    if (err) {
-        throw JSONRPCPSQTError(*err);
-    }
-
-    CMutableTransaction mtx;
-    complete = FinalizeAndExtractPSQT(psqtx, mtx);
-
-    // Quicksilver: a transaction that never went through CreateTransaction arrives
-    // here with no per-tx proof -- sendall builds its own body, so it produced
-    // transactions the node refused to broadcast ("bad-txns-pow-anchor", anchor=0)
-    // while this function happily reported {"txid": ..., "complete": true}.
-    //
-    // Grinding AFTER signing is deliberate and is what CreateTransaction's own
-    // regrind path relies on: the signature hash covers neither nAnchorHeight nor
-    // nCycle nor nPowNonce, and PowPreimage covers neither scriptSig nor witness, so
-    // the proof and the signatures cannot invalidate each other. It is also strictly
-    // better here -- the transaction is complete, so its serialized size is known
-    // exactly rather than estimated, and there is no regrind.
-    if (complete && mtx.nAnchorHeight == 0 &&
-        std::all_of(mtx.nCycle.begin(), mtx.nCycle.end(), [](uint32_t e) { return e == 0; })) {
-        // cs_vault covers the anchor lookup only, and is released before the grind.
-        // The grind runs for minutes at mainnet edge bits and needs nothing from the
-        // vault — it reads the chain and writes the proof fields on a local
-        // transaction — so holding the lock across it would stall every other vault
-        // operation, including this node's own RPC, for that whole time.
+    // Prove first, then sign (F-623). A witness v2 signature covers the proof-of-work
+    // tail, so it can only be made over a finished proof; the proof pre-image
+    // (PowPreimage) leaves out scriptSig and witness, so grinding the unsigned
+    // transaction is sound and nothing is circular. send arrives proved, ground by
+    // CreateTransaction against the maximum signed size. sendall builds its own body
+    // and arrives without a proof, so it is ground here against the same bound: the
+    // estimator is an upper bound by construction, so the proof stays valid when the
+    // real signatures are smaller, and an incomplete PSQT, signed elsewhere, carries
+    // a proof that holds for the bytes assembled there. cs_vault covers the estimate
+    // and the anchor lookup only, and is released before the grind: the grind runs for
+    // minutes at mainnet edge bits and needs nothing from the vault.
+    CMutableTransaction unsigned_tx{rawTx};
+    if (!HasTxPowCycle(unsigned_tx)) {
         int anchor_height{0};
         {
             LOCK(pvault->cs_vault);
-            const auto anchor_height_result{vault::TxPowAnchorHeight(*pvault)};
-            if (!anchor_height_result) {
-                throw JSONRPCError(RPC_VAULT_ERROR, util::ErrorString(anchor_height_result).original);
-            }
-            anchor_height = *anchor_height_result;
-        }
-        const uint64_t final_bytes{static_cast<uint64_t>(::GetSerializeSize(TX_WITH_WITNESS(CTransaction(mtx))))};
-        if (auto err{vault::GrindTransactionPow(*pvault, mtx, final_bytes, anchor_height)}) {
-            throw JSONRPCError(RPC_VAULT_ERROR, err->original);
-        }
-    }
-
-    if (complete) {
-        const CTransaction final_tx{mtx};
-        const vault::FinalTxPow final_pow{vault::GetFinalTxPow(*pvault, final_tx, mtx.nAnchorHeight)};
-        const uint256 proof_hash{cuckatoo::CuckatooProofHash(mtx.nCycle)};
-        // send carries the size its existing proof was ground against. If signing
-        // made that proof too weak, keep its original anchor and regrind against
-        // the exact bytes. The transaction is local, so no vault lock is needed or
-        // held during the potentially long grind.
-        if (estimated_pow_bytes && UintToArith256(proof_hash) > UintToArith256(final_pow.target)) {
-            pvault->VaultLogPrintf("tx-pow: size estimate ran low (%u estimated, %u actual); regrinding\n",
-                                  static_cast<unsigned>(*estimated_pow_bytes),
-                                  static_cast<unsigned>(final_pow.bytes));
-            if (auto err{vault::GrindTransactionPow(*pvault, mtx, final_pow.bytes, mtx.nAnchorHeight)}) {
-                throw JSONRPCError(RPC_VAULT_ERROR, err->original);
-            }
-        }
-        vault::LogFinalTxPow(*pvault, CTransaction{mtx}, mtx.nAnchorHeight);
-    }
-
-    // An incomplete PSQT is signed somewhere else, so the exact signed size is
-    // not known here. Grind into the PSQT against the maximum signed size, then
-    // return that. The final-bytes check the complete path runs cannot run on
-    // this one: the signed bytes are assembled elsewhere, the same limit as
-    // CreateTransaction's external PSQT flow. The estimator is an upper bound
-    // by construction, so a proof ground on it stays valid when the real
-    // signatures are smaller. cs_vault covers the estimate and the anchor
-    // lookup only, and is released before the grind.
-    if (!complete && psqtx.tx &&
-        psqtx.tx->nAnchorHeight == 0 &&
-        std::all_of(psqtx.tx->nCycle.begin(), psqtx.tx->nCycle.end(), [](uint32_t e) { return e == 0; })) {
-        int anchor_height{0};
-        uint64_t estimated_bytes{0};
-        {
-            LOCK(pvault->cs_vault);
-            const TxSize tx_size{CalculateMaximumSignedTxSize(CTransaction(*psqtx.tx), pvault.get())};
+            const TxSize tx_size{CalculateMaximumSignedTxSize(CTransaction(unsigned_tx), pvault.get())};
             if (tx_size.bytes < 0) {
                 throw JSONRPCError(RPC_VAULT_ERROR, "Missing solving data for estimating transaction size");
             }
@@ -145,27 +80,69 @@ static UniValue FinishTransaction(const std::shared_ptr<CVault> pvault, const Un
                 throw JSONRPCError(RPC_VAULT_ERROR, util::ErrorString(anchor_height_result).original);
             }
             anchor_height = *anchor_height_result;
-            estimated_bytes = static_cast<uint64_t>(tx_size.bytes);
+            estimated_pow_bytes = static_cast<uint64_t>(tx_size.bytes);
+            // The vault signs below, once the grind is done: a timed unlock must outlast it.
+            if (auto err{vault::CheckUnlockOutlastsProof(*pvault, unsigned_tx, *estimated_pow_bytes, anchor_height)}) {
+                throw JSONRPCError(RPC_VAULT_ERROR, err->original);
+            }
         }
-        if (auto err{vault::GrindTransactionPow(*pvault, *psqtx.tx, estimated_bytes, anchor_height)}) {
+        if (auto err{vault::GrindTransactionPow(*pvault, unsigned_tx, *estimated_pow_bytes, anchor_height)}) {
             throw JSONRPCError(RPC_VAULT_ERROR, err->original);
         }
+    }
+
+    // Fill the PSQT with our data without signing, then sign, then finalize.
+    PartiallySignedQuicksilverTransaction psqtx;
+    CMutableTransaction mtx;
+    bool complete{false};
+    const auto sign_proved = [&] {
+        psqtx = PartiallySignedQuicksilverTransaction(unsigned_tx);
+        pvault->FillPSQT(psqtx, complete, SIGHASH_DEFAULT, /*sign=*/false, /*bip32derivs=*/true);
+        const auto err{pvault->FillPSQT(psqtx, complete, SIGHASH_DEFAULT, /*sign=*/true, /*bip32derivs=*/false)};
+        if (err) {
+            throw JSONRPCPSQTError(*err);
+        }
+        mtx = CMutableTransaction{};
+        complete = FinalizeAndExtractPSQT(psqtx, mtx);
+    };
+    sign_proved();
+
+    if (complete) {
+        // The proof was ground against an upper bound on the signed size; check it
+        // against the exact bytes. If it falls short, keep the anchor, regrind the
+        // unsigned transaction against the exact bytes and sign again: a v2 signature
+        // covers the old proof, so it cannot be kept. Signing is deterministic, so the
+        // second signing gives the same size.
+        const vault::FinalTxPow final_pow{vault::GetFinalTxPow(*pvault, CTransaction{mtx}, mtx.nAnchorHeight)};
+        if (UintToArith256(cuckatoo::CuckatooProofHash(mtx.nCycle)) > UintToArith256(final_pow.target)) {
+            pvault->VaultLogPrintf("tx-pow: size estimate ran low (%u estimated, %u actual); regrinding, then signing again\n",
+                                   static_cast<unsigned>(estimated_pow_bytes.value_or(0)),
+                                   static_cast<unsigned>(final_pow.bytes));
+            if (auto err{WITH_LOCK(pvault->cs_vault, return vault::CheckUnlockOutlastsProof(*pvault, unsigned_tx, final_pow.bytes, unsigned_tx.nAnchorHeight))}) {
+                throw JSONRPCError(RPC_VAULT_ERROR, err->original);
+            }
+            if (auto err{vault::GrindTransactionPow(*pvault, unsigned_tx, final_pow.bytes, unsigned_tx.nAnchorHeight)}) {
+                throw JSONRPCError(RPC_VAULT_ERROR, err->original);
+            }
+            sign_proved();
+            CHECK_NONFATAL(complete); // the same keys signed it a moment ago
+            const vault::FinalTxPow resigned_pow{vault::GetFinalTxPow(*pvault, CTransaction{mtx}, mtx.nAnchorHeight)};
+            if (UintToArith256(cuckatoo::CuckatooProofHash(mtx.nCycle)) > UintToArith256(resigned_pow.target)) {
+                throw JSONRPCError(RPC_VAULT_ERROR, "Could not produce per-tx proof-of-work");
+            }
+        }
+        vault::LogFinalTxPow(*pvault, CTransaction{mtx}, mtx.nAnchorHeight);
     }
 
     UniValue result(UniValue::VOBJ);
 
     const bool psqt_opt_in{options.exists("psqt") && options["psqt"].get_bool()};
     bool add_to_vault{options.exists("add_to_vault") ? options["add_to_vault"].get_bool() : true};
-    // The proof was ground into mtx. Copy it onto the PSQT before a complete one
-    // is serialized. The signature hash covers none of these fields, so this
-    // does not re-sign and does not take cs_vault. The PSQT's unsigned
-    // transaction keeps an empty scriptSig, so its txid is not the committed
-    // txid when the signature is legacy. The check is that finalizing the PSQT
-    // reproduces the committed transaction.
+    // The PSQT was made from the proved transaction, so it carries the proof the
+    // signatures cover. Its unsigned transaction keeps an empty scriptSig, so its
+    // txid is not the committed txid when the signature is legacy. The check is
+    // that finalizing the PSQT reproduces the committed transaction.
     if (complete && (psqt_opt_in || !add_to_vault)) {
-        psqtx.tx->nAnchorHeight = mtx.nAnchorHeight;
-        psqtx.tx->nCycle = mtx.nCycle;
-        psqtx.tx->nPowNonce = mtx.nPowNonce;
         CMutableTransaction finalized{*psqtx.tx};
         for (unsigned int i = 0; i < finalized.vin.size(); ++i) {
             finalized.vin[i].scriptSig = psqtx.inputs[i].final_script_sig;
@@ -224,6 +201,18 @@ static void PreventOutdatedOptions(const UniValue& options)
     if (options.exists("lockUnspents")) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Use lock_unspents instead of lockUnspents");
     }
+}
+
+// S0202-A-02: send and sendall grind the transfer's proof-of-work before they sign. A vault
+// that holds private keys but is locked cannot sign, so the grind would end in an incomplete
+// PSQT nobody asked for: refuse first. A caller that asks for a PSQT (psqt=true) may still
+// have one built in a locked vault and signed later; a vault without private keys always
+// returns a PSQT.
+static void EnsureUnlockedUnlessPsqt(const CVault& vault, const UniValue& options)
+{
+    if (vault.IsVaultFlagSet(VAULT_FLAG_DISABLE_PRIVATE_KEYS)) return;
+    if (options.exists("psqt") && options["psqt"].get_bool()) return;
+    EnsureVaultIsUnlocked(vault);
 }
 
 std::string SendMoney(CVault& vault, const CCoinControl &coin_control, std::vector<CRecipient> &recipients, mapValue_t map_value)
@@ -608,21 +597,22 @@ RPCHelpMan fundrawtransaction()
                 "or be in the UTXO set. Solving data must be provided for non-vault inputs.\n"
                 "Note that all inputs selected must be of standard form and P2SH scripts must be\n"
                 "available through vault descriptors or the solving_data option.\n"
-                "You can see whether this is the case by checking the \"solvable\" field in the listunspent output.\n",
+                "You can see whether this is the case by checking the \"solvable\" field in the listunspent output.\n"
+                "Funding also solves the transaction's proof-of-work before this call returns.\n",
                 {
                     {"hexstring", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The hex string of the raw transaction"},
                     {"options", RPCArg::Type::OBJ_NAMED_PARAMS, RPCArg::Optional::OMITTED, "",
                         Cat<std::vector<RPCArg>>(
                         {
                             {"add_inputs", RPCArg::Type::BOOL, RPCArg::Default{true}, "For a transaction with existing inputs, automatically include more if they are not enough."},
-                            {"include_unsafe", RPCArg::Type::BOOL, RPCArg::Default{false}, "Include inputs that are not safe to spend (unconfirmed transactions from outside keys and unconfirmed replacement transactions).\n"
+                            {"include_unsafe", RPCArg::Type::BOOL, RPCArg::Default{false}, "Include inputs that are not safe to spend (unconfirmed transactions from outside keys).\n"
                                                           "Warning: the resulting transaction may become invalid if one of the unsafe inputs disappears.\n"
                                                           "If that happens, you will need to fund the transaction with different inputs and republish it."},
                             {"minconf", RPCArg::Type::NUM, RPCArg::Default{0}, "If add_inputs is specified, require inputs with at least this many confirmations."},
                             {"maxconf", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "If add_inputs is specified, require inputs with at most this many confirmations."},
                             {"change_address", RPCArg::Type::STR, RPCArg::DefaultHint{"automatic"}, "The Quicksilver address to receive the change"},
                             {"change_position", RPCArg::Type::NUM, RPCArg::DefaultHint{"random"}, "The index of the change output"},
-                            {"change_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The output type to use. Only valid if change_address is not specified. Options are \"base58\", \"bech32\", and \"bech32m\"."},
+                            {"change_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The output type to use. Only valid if change_address is not specified. Options are \"base58\", \"bech32\" and \"slhdsa\"."},
                             {"lock_unspents", RPCArg::Type::BOOL, RPCArg::Default{false}, "Lock selected unspent outputs"},
                             {"input_weights", RPCArg::Type::ARR, RPCArg::Optional::OMITTED, "Inputs and their corresponding weights",
                                 {
@@ -838,7 +828,7 @@ RPCHelpMan send()
                 Cat<std::vector<RPCArg>>(
                 {
                     {"add_inputs", RPCArg::Type::BOOL, RPCArg::DefaultHint{"false when \"inputs\" are specified, true otherwise"},"Automatically include coins from the vault to cover the target amount.\n"},
-                    {"include_unsafe", RPCArg::Type::BOOL, RPCArg::Default{false}, "Include inputs that are not safe to spend (unconfirmed transactions from outside keys and unconfirmed replacement transactions).\n"
+                    {"include_unsafe", RPCArg::Type::BOOL, RPCArg::Default{false}, "Include inputs that are not safe to spend (unconfirmed transactions from outside keys).\n"
                                                           "Warning: the resulting transaction may become invalid if one of the unsafe inputs disappears.\n"
                                                           "If that happens, you will need to fund the transaction with different inputs and republish it."},
                     {"minconf", RPCArg::Type::NUM, RPCArg::Default{0}, "If add_inputs is specified, require inputs with at least this many confirmations."},
@@ -846,7 +836,7 @@ RPCHelpMan send()
                     {"add_to_vault", RPCArg::Type::BOOL, RPCArg::Default{true}, "When false, returns a serialized transaction which will not be added to the vault or broadcast"},
                     {"change_address", RPCArg::Type::STR, RPCArg::DefaultHint{"automatic"}, "The Quicksilver address to receive the change"},
                     {"change_position", RPCArg::Type::NUM, RPCArg::DefaultHint{"random"}, "The index of the change output"},
-                    {"change_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The output type to use. Only valid if change_address is not specified. Options are \"base58\", \"bech32\" and \"bech32m\"."},
+                    {"change_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The output type to use. Only valid if change_address is not specified. Options are \"base58\", \"bech32\" and \"slhdsa\"."},
                     {"inputs", RPCArg::Type::ARR, RPCArg::Default{UniValue::VARR}, "Specify inputs instead of adding them automatically.",
                         {
                           {"", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "", {
@@ -896,7 +886,7 @@ RPCHelpMan send()
 
             UniValue options{request.params[1].isNull() ? UniValue::VOBJ : request.params[1]};
             PreventOutdatedOptions(options);
-
+            EnsureUnlockedUnlessPsqt(*pvault, options);
 
             UniValue outputs(UniValue::VOBJ);
             outputs = NormalizeOutputs(request.params[0]);
@@ -914,6 +904,8 @@ RPCHelpMan send()
             // Clear tx.vout since it is not meant to be used now that we are passing outputs directly.
             // This sets us up for a future PR to completely remove tx from the function signature in favor of passing inputs directly
             rawTx.vout.clear();
+            // FinishTransaction signs what FundTransaction proves (F-623).
+            coin_control.m_signs_after_proof = true;
             auto txr = FundTransaction(*pvault, rawTx, recipients, options, coin_control);
 
             return FinishTransaction(pvault, options, CMutableTransaction(*txr.tx), txr.pow_bytes);
@@ -941,28 +933,25 @@ RPCHelpMan sendall()
             },
             {
                 "options", RPCArg::Type::OBJ_NAMED_PARAMS, RPCArg::Optional::OMITTED, "",
-                Cat<std::vector<RPCArg>>(
-                    {
-                        {"add_to_vault", RPCArg::Type::BOOL, RPCArg::Default{true}, "When false, returns the serialized transaction without broadcasting or adding it to the vault"},
-                        {"inputs", RPCArg::Type::ARR, RPCArg::Default{UniValue::VARR}, "Use exactly the specified inputs to build the transaction. Specifying inputs is incompatible with the minconf and maxconf options.",
-                            {
-                                {"", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "",
-                                    {
-                                        {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The transaction id"},
-                                        {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The output number"},
-                                        {"sequence", RPCArg::Type::NUM, RPCArg::DefaultHint{"depends on the value of the 'locktime' argument"}, "The sequence number"},
-                                    },
+                {
+                    {"add_to_vault", RPCArg::Type::BOOL, RPCArg::Default{true}, "When false, returns the serialized transaction without broadcasting or adding it to the vault"},
+                    {"inputs", RPCArg::Type::ARR, RPCArg::Default{UniValue::VARR}, "Use exactly the specified inputs to build the transaction. Specifying inputs is incompatible with the minconf and maxconf options.",
+                        {
+                            {"", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "",
+                                {
+                                    {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The transaction id"},
+                                    {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The output number"},
+                                    {"sequence", RPCArg::Type::NUM, RPCArg::DefaultHint{"depends on the value of the 'locktime' argument"}, "The sequence number"},
                                 },
                             },
                         },
-                        {"locktime", RPCArg::Type::NUM, RPCArg::Default{0}, "Raw locktime. Non-0 value also locktime-activates inputs"},
-                        {"lock_unspents", RPCArg::Type::BOOL, RPCArg::Default{false}, "Lock selected unspent outputs"},
-                        {"psqt", RPCArg::Type::BOOL,  RPCArg::DefaultHint{"automatic"}, "Always return a PSQT, implies add_to_vault=false. A returned PSQT, complete or not, already carries its proof-of-work, ground against an estimate of the signed size when this vault could not sign."},
-                        {"minconf", RPCArg::Type::NUM, RPCArg::Default{0}, "Require inputs with at least this many confirmations."},
-                        {"maxconf", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "Require inputs with at most this many confirmations."},
                     },
-                    FundTxDoc()
-                ),
+                    {"locktime", RPCArg::Type::NUM, RPCArg::Default{0}, "Raw locktime. Non-0 value also locktime-activates inputs"},
+                    {"lock_unspents", RPCArg::Type::BOOL, RPCArg::Default{false}, "Lock selected unspent outputs"},
+                    {"psqt", RPCArg::Type::BOOL,  RPCArg::DefaultHint{"automatic"}, "Always return a PSQT, implies add_to_vault=false. A returned PSQT, complete or not, already carries its proof-of-work, ground against an estimate of the signed size when this vault could not sign."},
+                    {"minconf", RPCArg::Type::NUM, RPCArg::Default{0}, "Require inputs with at least this many confirmations."},
+                    {"maxconf", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "Require inputs with at most this many confirmations."},
+                },
                 RPCArgOptions{.oneline_description="options"}
             },
         },
@@ -997,7 +986,19 @@ RPCHelpMan sendall()
 
             UniValue options{request.params[1].isNull() ? UniValue::VOBJ : request.params[1]};
             PreventOutdatedOptions(options);
-
+            // S0202-A-04: only the options sendall reads; anything else is refused, as send does.
+            RPCTypeCheckObj(options,
+                {
+                    {"add_to_vault", UniValueType(UniValue::VBOOL)},
+                    {"inputs", UniValueType(UniValue::VARR)},
+                    {"locktime", UniValueType(UniValue::VNUM)},
+                    {"lock_unspents", UniValueType(UniValue::VBOOL)},
+                    {"psqt", UniValueType(UniValue::VBOOL)},
+                    {"minconf", UniValueType(UniValue::VNUM)},
+                    {"maxconf", UniValueType(UniValue::VNUM)},
+                },
+                true, true);
+            EnsureUnlockedUnlessPsqt(*pvault, options);
 
             std::set<std::string> addresses_without_amount;
             UniValue recipient_key_value_pairs(UniValue::VARR);
@@ -1046,6 +1047,24 @@ RPCHelpMan sendall()
             {
             LOCK(pvault->cs_vault);
 
+            // F-724: no witness v2 output before the post-quantum fork height (see BuildTransactionForProof).
+            if (auto refusal{pvault->RefuseSLHDSABeforeFork()}) {
+                for (const CTxOut& out : rawTx.vout) {
+                    CTxDestination dest;
+                    if (ExtractDestination(out.scriptPubKey, dest) && std::holds_alternative<WitnessV2SLHDSA>(dest)) {
+                        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, refusal->original);
+                    }
+                }
+            }
+            // D8 and F-677: only the outputs the next block may carry and the relay pool takes (see BuildTransactionForProof).
+            for (const CTxOut& out : rawTx.vout) {
+                if (auto refusal{pvault->RefuseOutput(out.scriptPubKey)}) {
+                    throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, refusal->original);
+                }
+            }
+            // F-724: from the secp256k1 sunset height only witness v2 coins can be spent.
+            const bool secp_sunset{pvault->IsSecpSunsetActive()};
+
             CAmount total_input_value(0);
             if (options.exists("inputs") && (options.exists("minconf") || options.exists("maxconf"))) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Cannot combine minconf or maxconf with specific inputs.");
@@ -1058,16 +1077,27 @@ RPCHelpMan sendall()
                     if (!tx || input.prevout.n >= tx->tx->vout.size() || !(pvault->IsMine(tx->tx->vout[input.prevout.n]) & ISMINE_SPENDABLE)) {
                         throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Input not found. UTXO (%s:%d) is not part of vault.", input.prevout.hash.ToString(), input.prevout.n));
                     }
+                    if (secp_sunset && !IsSpendableAfterSecpSunset(tx->tx->vout[input.prevout.n].scriptPubKey)) {
+                        throw JSONRPCError(RPC_VAULT_INSUFFICIENT_FUNDS, SecpSunsetError().original);
+                    }
                     total_input_value += tx->tx->vout[input.prevout.n].nValue;
                 }
             } else {
                 CoinFilterParams coins_params;
                 coins_params.min_amount = 0;
+                bool skipped_secp{false};
                 for (const COutput& output : AvailableCoins(*pvault, &coin_control, coins_params).All()) {
+                    if (secp_sunset && !IsSpendableAfterSecpSunset(output.txout.scriptPubKey)) {
+                        skipped_secp = true;
+                        continue;
+                    }
                     CHECK_NONFATAL(output.input_bytes > 0);
                     CTxIn input(output.outpoint.hash, output.outpoint.n, CScript(), CTxIn::MAX_SEQUENCE_NONFINAL);
                     rawTx.vin.push_back(input);
                     total_input_value += output.txout.nValue;
+                }
+                if (skipped_secp && rawTx.vin.empty()) {
+                    throw JSONRPCError(RPC_VAULT_INSUFFICIENT_FUNDS, SecpSunsetError().original);
                 }
             }
 
@@ -1227,7 +1257,8 @@ RPCHelpMan vaultcreatefundedpsqt()
                 "\nCreates and funds a transaction in the Partially Signed Quicksilver Transaction (PSQT) format.\n"
                 "Implements the Creator and Updater roles.\n"
                 "All existing inputs must either have their previous output transaction be in the vault\n"
-                "or be in the UTXO set. Solving data must be provided for non-vault inputs.\n",
+                "or be in the UTXO set. Solving data must be provided for non-vault inputs.\n"
+                "Funding also solves the transaction's proof-of-work before this call returns.\n",
                 {
                     {"inputs", RPCArg::Type::ARR, RPCArg::Optional::OMITTED, "Leave empty to add inputs automatically. See add_inputs option.",
                         {
@@ -1254,14 +1285,14 @@ RPCHelpMan vaultcreatefundedpsqt()
                         Cat<std::vector<RPCArg>>(
                         {
                             {"add_inputs", RPCArg::Type::BOOL, RPCArg::DefaultHint{"false when \"inputs\" are specified, true otherwise"}, "Automatically include coins from the vault to cover the target amount.\n"},
-                            {"include_unsafe", RPCArg::Type::BOOL, RPCArg::Default{false}, "Include inputs that are not safe to spend (unconfirmed transactions from outside keys and unconfirmed replacement transactions).\n"
+                            {"include_unsafe", RPCArg::Type::BOOL, RPCArg::Default{false}, "Include inputs that are not safe to spend (unconfirmed transactions from outside keys).\n"
                                                           "Warning: the resulting transaction may become invalid if one of the unsafe inputs disappears.\n"
                                                           "If that happens, you will need to fund the transaction with different inputs and republish it."},
                             {"minconf", RPCArg::Type::NUM, RPCArg::Default{0}, "If add_inputs is specified, require inputs with at least this many confirmations."},
                             {"maxconf", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "If add_inputs is specified, require inputs with at most this many confirmations."},
                             {"change_address", RPCArg::Type::STR, RPCArg::DefaultHint{"automatic"}, "The Quicksilver address to receive the change"},
                             {"change_position", RPCArg::Type::NUM, RPCArg::DefaultHint{"random"}, "The index of the change output"},
-                            {"change_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The output type to use. Only valid if change_address is not specified. Options are \"base58\", \"bech32\", and \"bech32m\"."},
+                            {"change_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The output type to use. Only valid if change_address is not specified. Options are \"base58\", \"bech32\" and \"slhdsa\"."},
                             {"lock_unspents", RPCArg::Type::BOOL, RPCArg::Default{false}, "Lock selected unspent outputs"},
                             {"max_tx_weight", RPCArg::Type::NUM, RPCArg::Default{MAX_STANDARD_TX_WEIGHT}, "The maximum acceptable transaction weight.\n"
                                                           "Transaction building will fail if this can not be satisfied."},

@@ -44,11 +44,11 @@ static constexpr std::array<int, TransactionTableModel::Amount + 1> column_align
 // Comparison operator for sort/binary search of model tx list
 struct TxLessThan
 {
-    bool operator()(const TransactionRecord &a, const uint256 &b) const
+    bool operator()(const TransactionRecord &a, const Txid &b) const
     {
         return a.hash < b;
     }
-    bool operator()(const uint256 &a, const TransactionRecord &b) const
+    bool operator()(const Txid &a, const TransactionRecord &b) const
     {
         return a < b.hash;
     }
@@ -58,7 +58,7 @@ struct TxLessThan
 struct TransactionNotification
 {
 public:
-    TransactionNotification(const uint256& hash, ChangeType status) : hash(hash), status(status) {}
+    TransactionNotification(const Txid& hash, ChangeType status) : hash(hash), status(status) {}
 
     void invoke(QObject *ttm)
     {
@@ -69,7 +69,7 @@ public:
         assert(invoked);
     }
 private:
-    uint256 hash;
+    Txid hash;
     ChangeType status;
 };
 
@@ -95,7 +95,7 @@ public:
     bool m_stopping GUARDED_BY(m_notification_mutex){false};
     std::vector<TransactionNotification> vQueueNotifications GUARDED_BY(m_notification_mutex);
 
-    void NotifyTransactionChanged(const uint256& hash, ChangeType status) EXCLUSIVE_LOCKS_REQUIRED(!m_notification_mutex);
+    void NotifyTransactionChanged(const Txid& hash, ChangeType status) EXCLUSIVE_LOCKS_REQUIRED(!m_notification_mutex);
     void DispatchNotifications() EXCLUSIVE_LOCKS_REQUIRED(m_notification_mutex);
     void SetProgress(int progress) EXCLUSIVE_LOCKS_REQUIRED(!m_notification_mutex)
     {
@@ -129,7 +129,7 @@ public:
 
        Call with transaction that was added, removed or changed.
      */
-    void updateVault(interfaces::Vault& vault, const uint256 &hash, int status)
+    void updateVault(interfaces::Vault& vault, const Txid &hash, int status)
     {
         qDebug() << "TransactionTablePriv::updateVault: " + QString::fromStdString(hash.ToString()) + " " + QString::number(status);
 
@@ -289,7 +289,7 @@ void TransactionTableModel::updateAmountColumnTitle()
 
 void TransactionTableModel::updateTransaction(const QString &hash, int status)
 {
-    const auto updated = uint256::FromHex(hash.toStdString());
+    const auto updated = Txid::FromHex(hash.toStdString());
     if (!updated) return;
     priv->updateVault(vaultModel->vault(), *updated, status);
 }
@@ -412,7 +412,14 @@ QString TransactionTableModel::signedAmount(QuicksilverUnit unit, qint64 net, bo
 {
     const CAmount magnitude = net < 0 ? -net : net;
     const QString value = QuicksilverUnits::formatInlineValueWithPrivacy(unit, magnitude, QuicksilverUnits::SeparatorStyle::ALWAYS, privacy);
-    return (net < 0 ? QStringLiteral("− ") : QStringLiteral("+ ")) + value + QuicksilverUnits::displaySuffix(unit);
+    // Hidden, the sign is masked like the digits: it would say which way the amount went (S0226-A-05).
+    const QString sign = privacy ? QStringLiteral("# ") : net < 0 ? QStringLiteral("− ") : QStringLiteral("+ ");
+    return sign + value + QuicksilverUnits::displaySuffix(unit);
+}
+
+QString TransactionTableModel::maskedTypeWord()
+{
+    return QStringLiteral("####");
 }
 
 QString TransactionTableModel::formatTxType(const TransactionRecord *wtx) const
@@ -587,7 +594,7 @@ QVariant TransactionTableModel::data(const QModelIndex &index, int role) const
                 details.append(QString::fromStdString(rec->address));
                 details.append(" ");
             }
-            details.append(formatTxAmount(rec));
+            details.append(QuicksilverUnits::formatForCopy(vaultModel->getOptionsModel()->getDisplayUnit(), rec->credit + rec->debit));
             return details;
         }
     case ConfirmedRole:
@@ -648,7 +655,7 @@ void TransactionTableModel::updateDisplayUnit()
     Q_EMIT dataChanged(index(0, Amount), index(priv->size()-1, Amount));
 }
 
-void TransactionTablePriv::NotifyTransactionChanged(const uint256 &hash, ChangeType status)
+void TransactionTablePriv::NotifyTransactionChanged(const Txid &hash, ChangeType status)
 {
     TransactionNotification notification(hash, status);
 
@@ -687,7 +694,7 @@ void TransactionTablePriv::DispatchNotifications()
 void TransactionTableModel::subscribeToCoreSignals()
 {
     // Connect signals to vault
-    m_handler_transaction_changed = vaultModel->vault().handleTransactionChanged([model = priv](const uint256& hash, ChangeType status) {
+    m_handler_transaction_changed = vaultModel->vault().handleTransactionChanged([model = priv](const Txid& hash, ChangeType status) {
         model->NotifyTransactionChanged(hash, status);
     });
     m_handler_show_progress = vaultModel->vault().handleShowProgress([model = priv](const std::string&, int progress) {

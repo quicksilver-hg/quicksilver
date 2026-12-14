@@ -42,7 +42,7 @@ FUZZ_TARGET(validation_load_relaypool, .init = initialize_validation_load_relayp
 {
     SeedRandomStateForTest(SeedRand::ZEROS);
     FuzzedDataProvider fuzzed_data_provider{buffer.data(), buffer.size()};
-    SetMockTime(ConsumeTime(fuzzed_data_provider));
+    SetMockTime(std::chrono::seconds{ConsumeTime(fuzzed_data_provider)});
     FuzzedFileProvider fuzzed_file_provider{fuzzed_data_provider};
 
     bilingual_str error;

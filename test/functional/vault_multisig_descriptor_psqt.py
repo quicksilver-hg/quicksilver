@@ -6,13 +6,21 @@
 """Test a basic M-of-N multisig setup between multiple people using vaults and PSQTs, as well as a signing flow.
 
 This is meant to be documentation as much as functional tests, so it is kept as simple and readable as possible.
+
+F-677: the vault pays no P2WSH address and the relay pool takes no P2WSH output, so a multisig vault only
+spends coins it already holds (mined directly here, as coins made by an earlier release would be), and it
+spends each one whole, with no change.
 """
 
+from test_framework.address import address_to_scriptpubkey
+from test_framework.messages import COIN
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.util import (
     assert_approx,
     assert_equal,
+    assert_raises_rpc_error,
 )
+from test_framework.vault import MiniVault
 
 
 class VaultMultisigDescriptorPSQTTest(QuicksilverTestFramework):
@@ -23,7 +31,8 @@ class VaultMultisigDescriptorPSQTTest(QuicksilverTestFramework):
         self.num_nodes = 3
         self.setup_clean_chain = True
         self.vault_names = []
-        self.extra_args = [["-keypool=100"]] * self.num_nodes
+        # MiniVault mines the multisig coins with the trivial sandbox proof.
+        self.extra_args = [["-keypool=100", "-txpownocycle=1"]] * self.num_nodes
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_vault()
@@ -48,6 +57,12 @@ class VaultMultisigDescriptorPSQTTest(QuicksilverTestFramework):
             if address == to:
                 amount += vout["value"]
         assert_approx(amount, float(value), vspan=0.001)
+
+    @staticmethod
+    def _derive(multisig, *, internal):
+        """The first 10 addresses of the multisig's active receiving (or change) descriptor."""
+        desc = next(d["desc"] for d in multisig.listdescriptors()["descriptors"] if d["active"] and d["internal"] == internal)
+        return multisig.deriveaddresses(desc, [0, 9])
 
     def participants_create_multisigs(self, external_qpubs, internal_qpubs):
         """The multisig is created by importing the following descriptors. The resulting vault only tracks the scripts, and every participant can do this."""
@@ -94,30 +109,44 @@ class VaultMultisigDescriptorPSQTTest(QuicksilverTestFramework):
         self.log.info("Every participant imports the following descriptors to create the tracking-only multisig...")
         participants["multisigs"] = list(self.participants_create_multisigs(external_qpubs, internal_qpubs))
 
-        self.log.info("Check that every participant's multisig generates the same addresses...")
-        for _ in range(10):  # we check that the first 10 generated addresses are the same for all participant's multisigs
-            receive_addresses = [multisig.getnewaddress() for multisig in participants["multisigs"]]
-            all(address == receive_addresses[0] for address in receive_addresses)
-            change_addresses = [multisig.getrawchangeaddress() for multisig in participants["multisigs"]]
-            all(address == change_addresses[0] for address in change_addresses)
+        self.log.info("Check that every participant's multisig derives the same addresses...")
+        # F-677: a vault hands out no address or change from a P2WSH descriptor, so the addresses are derived.
+        # we check that the first 10 addresses are the same for all participant's multisigs
+        receive_addresses = [self._derive(multisig, internal=False) for multisig in participants["multisigs"]]
+        assert all(addresses == receive_addresses[0] for addresses in receive_addresses)
+        change_addresses = [self._derive(multisig, internal=True) for multisig in participants["multisigs"]]
+        assert all(addresses == change_addresses[0] for addresses in change_addresses)
 
-        self.log.info("Get a mature utxo to send to the multisig...")
+        self.log.info("The multisig hands out no receiving or change address (F-677)...")
+        for multisig in participants["multisigs"]:
+            assert_raises_rpc_error(-12, f"Error: Only base58, bech32 and slhdsa addresses are accepted. {receive_addresses[0][0]} is not one.", multisig.getnewaddress)
+            assert_raises_rpc_error(-12, f"Error: Only base58, bech32 and slhdsa addresses are accepted. {change_addresses[0][0]} is not one.", multisig.getrawchangeaddress)
+
+        self.log.info("Get mature coins...")
         coordinator_vault = participants["signers"][0]
-        self.generatetoaddress(self.nodes[0], 101, coordinator_vault.getnewaddress())
+        minivault = MiniVault(self.nodes[0])
+        self.generate(minivault, 101)
 
-        deposit_amount = 6.15
-        multisig_receiving_address = participants["multisigs"][0].getnewaddress()
-        self.log.info("Send funds to the resulting multisig receiving address...")
-        coordinator_vault.sendtoaddress(multisig_receiving_address, deposit_amount)
-        self.generate(self.nodes[0], 1)
+        value = 1
+        deposit_amount = 2 * value
+        multisig_receiving_address = receive_addresses[0][0]
+        self.log.info("The vault refuses to pay the multisig receiving address (F-677)...")
+        assert_raises_rpc_error(-6, f"Error: Only base58, bech32 and slhdsa addresses are accepted. {multisig_receiving_address} is not one.",
+                                coordinator_vault.sendtoaddress, multisig_receiving_address, deposit_amount)
+        self.log.info("Mine two coins to the multisig receiving address...")
+        coins = []
+        for _ in range(2):
+            funding = minivault.create_to(scriptPubKey=address_to_scriptpubkey(multisig_receiving_address), amount=value * COIN)
+            self.generateblock(self.nodes[0], coordinator_vault.getnewaddress(), [funding["hex"]])
+            coins.append({"txid": funding["txid"], "vout": funding["sent_vout"]})
         for participant in participants["multisigs"]:
             assert_approx(participant.getbalance(), deposit_amount, vspan=0.001)
 
         self.log.info("Send a transaction from the multisig!")
         to = participants["signers"][self.N - 1].getnewaddress()
-        value = 1
         self.log.info("First, make a sending transaction, created using `vaultcreatefundedpsqt` (anyone can initiate this)...")
-        psqt = participants["multisigs"][0].vaultcreatefundedpsqt(inputs=[], outputs=[{to: value}])
+        # One whole coin, so the transaction has no change output.
+        psqt = participants["multisigs"][0].vaultcreatefundedpsqt(inputs=[coins[0]], outputs=[{to: value}], options={"add_inputs": False})
 
         psqts = []
         self.log.info("Now at least M users check the psqt with decodepsqt and (if OK) signs it with vaultprocesspsqt...")
@@ -139,7 +168,7 @@ class VaultMultisigDescriptorPSQTTest(QuicksilverTestFramework):
         assert_equal(participants["signers"][self.N - 1].getbalance(), value)
 
         self.log.info("Send another transaction from the multisig, this time with a daisy chained signing flow (one after another in series)!")
-        psqt = participants["multisigs"][0].vaultcreatefundedpsqt(inputs=[], outputs=[{to: value}])
+        psqt = participants["multisigs"][0].vaultcreatefundedpsqt(inputs=[coins[1]], outputs=[{to: value}], options={"add_inputs": False})
         for m in range(self.M):
             signers_multisig = participants["multisigs"][m]
             self._check_psqt(psqt["psqt"], to, value, signers_multisig)

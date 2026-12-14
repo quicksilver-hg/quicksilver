@@ -17,11 +17,12 @@ private Q_SLOTS:
     void formatNeverStaysSeparatorFree();
     void parseAcceptsWholeThousandsGroupsAndSpaces();
     void amountFieldKeepsAnIncompleteGroup();
+    void copiedAmountCarriesTheUnitAndPastesBack();
     void commaKeyTypesAComma();
     void formatRoundTripsThroughParse();
     void htmlAmountKeepsNowrapWithoutAThinSpace();
     void displaySuffixFollowsTheValueWithNoSpace();
-    void htmlColoursOnlyTheCinnabarSuffix();
+    void htmlColoursTheUnitApartFromTheDigits();
     void namesStayTheCodes();
     void cinnabarGlyphUsesTheBundledFace();
     void unitGlyphCmapHasWindowsBmpEncoding();

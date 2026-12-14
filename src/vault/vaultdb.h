@@ -9,6 +9,7 @@
 
 #include <script/sign.h>
 #include <support/cleanse.h>
+#include <vault/crypter.h>
 #include <vault/db.h>
 #include <vault/types.h>
 #include <vault/vaultutil.h>
@@ -108,6 +109,8 @@ extern const std::string VERSION;
 extern const std::string VAULTDESCRIPTOR;
 extern const std::string VAULTDESCRIPTORCKEY;
 extern const std::string VAULTDESCRIPTORKEY;
+extern const std::string VAULTDESCRIPTORSLHCKEY;
+extern const std::string VAULTDESCRIPTORSLHKEY;
 } // namespace DBKeys
 
 class CKeyMetadata
@@ -182,7 +185,7 @@ public:
     bool ErasePurpose(const std::string& strAddress);
 
     bool WriteTx(const CVaultTx& wtx);
-    bool EraseTx(uint256 hash);
+    bool EraseTx(Txid hash);
 
     bool WriteMasterKey(unsigned int nID, const CMasterKey& kMasterKey);
 
@@ -211,10 +214,15 @@ public:
 
     bool WriteDescriptorKey(const uint256& desc_id, const CPubKey& pubkey, const CPrivKey& privkey);
     bool WriteCryptedDescriptorKey(const uint256& desc_id, const CPubKey& pubkey, const std::vector<unsigned char>& secret);
+    //! F-724: a single SLH-DSA key (its 48-byte seed), unencrypted or encrypted. Writing the encrypted
+    //! record erases the unencrypted one.
+    bool WriteSLHDSADescriptorKey(const uint256& desc_id, const uint256& pubkey, const CKeyingMaterial& seed);
+    bool WriteCryptedSLHDSADescriptorKey(const uint256& desc_id, const uint256& pubkey, const std::vector<unsigned char>& crypted_seed);
     bool WriteDescriptor(const uint256& desc_id, const VaultDescriptor& descriptor);
     bool WriteDescriptorDerivedCache(const CExtPubKey& xpub, const uint256& desc_id, uint32_t key_exp_index, uint32_t der_index);
     bool WriteDescriptorParentCache(const CExtPubKey& xpub, const uint256& desc_id, uint32_t key_exp_index);
     bool WriteDescriptorLastHardenedCache(const CExtPubKey& xpub, const uint256& desc_id, uint32_t key_exp_index);
+    bool WriteDescriptorSLHDSACache(const uint256& pubkey, const uint256& desc_id, uint32_t key_exp_index, uint32_t der_index);
     bool WriteDescriptorCacheItems(const uint256& desc_id, const DescriptorCache& cache);
 
     bool WriteLockedUTXO(const COutPoint& output);

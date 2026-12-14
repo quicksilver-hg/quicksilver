@@ -38,9 +38,9 @@ QuicksilverUnit CopyDisplayUnit(VaultModel* model)
     return QuicksilverUnit::HGS;
 }
 
-void CopyBareAmount(VaultModel* model, CAmount amount)
+void CopyAmountWithUnit(VaultModel* model, CAmount amount)
 {
-    GUIUtil::setClipboard(QuicksilverUnits::format(CopyDisplayUnit(model), amount, false, QuicksilverUnits::SeparatorStyle::NEVER));
+    GUIUtil::setClipboard(QuicksilverUnits::formatForCopy(CopyDisplayUnit(model), amount));
 }
 
 void StoreRawAmount(QLabel* label, CAmount amount)
@@ -71,7 +71,7 @@ CoinControlDialog::CoinControlDialog(CCoinControl& coin_control, VaultModel* _mo
     contextMenu = new QMenu(this);
     contextMenu->addAction(tr("&Copy address"), this, &CoinControlDialog::copyAddress);
     contextMenu->addAction(tr("Copy &label"), this, &CoinControlDialog::copyLabel);
-    contextMenu->addAction(tr("Copy &amount"), this, &CoinControlDialog::copyAmount);
+    m_copy_amount_actions.append(contextMenu->addAction(tr("Copy &amount"), this, &CoinControlDialog::copyAmount));
     m_copy_transaction_outpoint_action = contextMenu->addAction(tr("Copy transaction &ID and output index"), this, &CoinControlDialog::copyTransactionOutpoint);
     contextMenu->addSeparator();
     lockAction = contextMenu->addAction(tr("L&ock unspent"), this, &CoinControlDialog::lockCoin);
@@ -90,6 +90,12 @@ CoinControlDialog::CoinControlDialog(CCoinControl& coin_control, VaultModel* _mo
     ui->labelCoinControlQuantity->addAction(clipboardQuantityAction);
     ui->labelCoinControlAmount->addAction(clipboardAmountAction);
     ui->labelCoinControlChange->addAction(clipboardChangeAction);
+    m_copy_amount_actions.append(clipboardAmountAction);
+    m_copy_amount_actions.append(clipboardChangeAction);
+    applyHiddenValues();
+    if (model && model->getOptionsModel()) {
+        connect(model->getOptionsModel(), &OptionsModel::maskValuesChanged, this, &CoinControlDialog::applyHiddenValues);
+    }
 
     // toggle tree/list mode
     connect(ui->radioTreeMode, &QRadioButton::toggled, this, &CoinControlDialog::radioTreeMode);
@@ -204,6 +210,16 @@ void CoinControlDialog::showMenu(const QPoint &point)
     }
 }
 
+bool CoinControlDialog::valuesHidden() const
+{
+    return model && model->getOptionsModel() && model->getOptionsModel()->getMaskValues();
+}
+
+void CoinControlDialog::applyHiddenValues()
+{
+    for (QAction* action : m_copy_amount_actions) action->setEnabled(!valuesHidden());
+}
+
 void CoinControlDialog::copyContextAmountForTesting(QTreeWidgetItem* item)
 {
     contextMenuItem = item;
@@ -213,8 +229,9 @@ void CoinControlDialog::copyContextAmountForTesting(QTreeWidgetItem* item)
 // context menu action: copy amount
 void CoinControlDialog::copyAmount()
 {
+    if (valuesHidden()) return;
     const CAmount amount = static_cast<CAmount>(contextMenuItem->data(COLUMN_AMOUNT, Qt::UserRole).toLongLong());
-    CopyBareAmount(model, amount);
+    CopyAmountWithUnit(model, amount);
 }
 
 // context menu action: copy label
@@ -277,15 +294,17 @@ void CoinControlDialog::clipboardQuantity()
 // copy label "Amount" to clipboard
 void CoinControlDialog::clipboardAmount()
 {
+    if (valuesHidden()) return;
     const CAmount amount = static_cast<CAmount>(ui->labelCoinControlAmount->property(kRawAmountProperty).toLongLong());
-    CopyBareAmount(model, amount);
+    CopyAmountWithUnit(model, amount);
 }
 
 // copy label "Change" to clipboard
 void CoinControlDialog::clipboardChange()
 {
+    if (valuesHidden()) return;
     const CAmount amount = static_cast<CAmount>(ui->labelCoinControlChange->property(kRawAmountProperty).toLongLong());
-    CopyBareAmount(model, amount);
+    CopyAmountWithUnit(model, amount);
 }
 
 // treeview: sort

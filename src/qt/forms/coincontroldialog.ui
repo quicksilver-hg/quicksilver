@@ -308,7 +308,7 @@
        <string>Confirmations</string>
       </property>
       <property name="toolTip">
-       <string>Confirmed</string>
+       <string>Number of confirmations</string>
       </property>
      </column>
     </widget>

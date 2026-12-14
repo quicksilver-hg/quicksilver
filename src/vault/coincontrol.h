@@ -104,6 +104,10 @@ public:
     std::optional<uint32_t> m_version;
     //! Caps weight of resulting tx
     std::optional<int> m_max_tx_weight{std::nullopt};
+    //! The caller signs the proved transaction right after CreateTransaction returns it, as the
+    //! send RPC does, so CreateTransaction checks a timed unlock outlasts the grind (F-623).
+    //! CreateTransaction with sign == true checks it whatever this says.
+    bool m_signs_after_proof{false};
 
     CCoinControl();
 

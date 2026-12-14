@@ -17,6 +17,9 @@
 
 class CCoinsViewCache;
 class CScript;
+namespace Consensus {
+struct Params;
+} // namespace Consensus
 
 /** Default for -blockmaxweight, which controls the range of block weights the mining code will create **/
 static constexpr unsigned int DEFAULT_BLOCK_MAX_WEIGHT{MAX_BLOCK_WEIGHT};
@@ -39,8 +42,6 @@ static constexpr unsigned int MAX_STANDARD_TX_SIGOPS_COST{MAX_BLOCK_SIGOPS_COST/
 static constexpr unsigned int MAX_TX_LEGACY_SIGOPS{2'500};
 /** Default for -bytespersigop */
 static constexpr unsigned int DEFAULT_BYTES_PER_SIGOP{20};
-/** Default for -permitbaremultisig */
-static constexpr bool DEFAULT_PERMIT_BAREMULTISIG{true};
 /** The maximum number of witness stack items in a standard P2WSH script */
 static constexpr unsigned int MAX_STANDARD_P2WSH_STACK_ITEMS{100};
 /** The maximum size in bytes of each witness stack item in a standard P2WSH script */
@@ -110,13 +111,50 @@ static constexpr unsigned int STANDARD_SCRIPT_VERIFY_FLAGS{MANDATORY_SCRIPT_VERI
                                                              SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS |
                                                              SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE};
 
+/**
+ * Script verification flags that consensus applies from a height (F-724: the witness v2 rules and the
+ * secp256k1 sunset). They are not in MANDATORY_SCRIPT_VERIFY_FLAGS: around the boundary, and for nodes
+ * that do not know the rule, a peer can relay in good faith a transaction that fails them, so the
+ * relay pool refuses such a transaction as non-standard and does not punish the peer.
+ */
+static constexpr unsigned int HEIGHT_ACTIVATED_SCRIPT_VERIFY_FLAGS{SCRIPT_VERIFY_PQ | SCRIPT_VERIFY_NO_SECP};
+
 /** For convenience, standard but not mandatory verify flags. */
 static constexpr unsigned int STANDARD_NOT_MANDATORY_VERIFY_FLAGS{STANDARD_SCRIPT_VERIFY_FLAGS & ~MANDATORY_SCRIPT_VERIFY_FLAGS};
+
+/**
+ * Script verification flags for relaying a transaction that would be mined in a block at next_height:
+ * STANDARD_SCRIPT_VERIFY_FLAGS plus the height-activated rules of F-724 (SCRIPT_VERIFY_PQ from
+ * nPQForkHeight, SCRIPT_VERIFY_NO_SECP from nSecpSunsetHeight).
+ */
+unsigned int GetStandardScriptVerifyFlags(int next_height, const Consensus::Params& params);
+
+/** Whether witness v2 (SLH-DSA) rules apply to a block at next_height (F-724). Before that, creating
+ *  a 32-byte witness v2 output is non-standard: anyone could take it until the rules activate. */
+bool IsPQActiveAt(int next_height, const Consensus::Params& params);
+
+/** D8: whether every output of tx may be created from the post-quantum fork height (witness v2 or
+ *  OP_RETURN; see IsAllowedOutputFromPQFork). The relay pool refuses a transaction that fails this
+ *  once IsPQActiveAt(next_height), with the reject reason "output-not-pq". */
+bool OutputsAllowedFromPQFork(const CTransaction& tx);
+
+/** F-677: whether a transaction relayed before the post-quantum fork height may create an output with
+ *  this script: P2PKH, P2WPKH, a witness v2 32-byte program or a script that begins with OP_RETURN.
+ *  Every other kind (P2SH, P2WSH, Taproot, P2PK, bare multisig, other witness programs, other scripts)
+ *  is non-standard at every height. Witness v2 outputs stay non-standard until the fork (IsStandard),
+ *  and from the fork OutputsAllowedFromPQFork applies, which allows only witness v2 and OP_RETURN. */
+bool IsAllowedOutputBeforePQFork(const CScript& script);
+
+/** F-677: whether every output of tx passes IsAllowedOutputBeforePQFork. The relay pool refuses a
+ *  transaction that fails this while non-standard transactions are refused, before the fork height,
+ *  with the reject reason "output-type-not-allowed". */
+bool OutputsAllowedBeforePQFork(const CTransaction& tx);
 
 /** Used as the flags parameter to sequence and nLocktime checks in non-consensus code. */
 static constexpr unsigned int STANDARD_LOCKTIME_VERIFY_FLAGS{LOCKTIME_VERIFY_SEQUENCE};
 
-bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_datacarrier_bytes, TxoutType& whichType);
+/** pq_active: whether witness v2 (SLH-DSA) outputs are standard yet; see IsPQActiveAt. */
+bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_datacarrier_bytes, TxoutType& whichType, bool pq_active);
 
 // Relay accepts transaction versions 1 and 2; the vault builds version 2
 // (CTransaction::CURRENT_VERSION). Version 3 (TRUC, a fee-bumping relay policy)
@@ -127,7 +165,7 @@ static constexpr decltype(CTransaction::version) TX_MAX_STANDARD_VERSION{2};
 * Check for standard transaction types
 * @return True if all outputs (scriptPubKeys) use only standard transaction forms
 */
-bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, std::string& reason);
+bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool pq_active, std::string& reason);
 /**
 * Check for standard transaction types
 * @param[in] mapInputs       Map of previous transactions that have outputs we're spending
@@ -140,6 +178,9 @@ bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
 * These limits are adequate for multisignatures up to n-of-100 using OP_CHECKSIG, OP_ADD, and OP_EQUAL.
 *
 * Also enforce a maximum stack item size limit and no annexes for tapscript spends.
+*
+* A witness v2 (SLH-DSA) spend is standard only as one stack element: the 7,856-byte signature,
+* optionally followed by a defined, non-zero hash-type byte.
 */
 bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs);
 

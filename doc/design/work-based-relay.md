@@ -25,12 +25,17 @@ mine is not the first transaction it evicts.
 
 ## Replacement
 
-Replacement is the feeless equivalent of bumping a stuck transaction. A vault
-can re-mine the same spend with a rarer proof. The replacement conflicts with the
-old transaction and is accepted only when it carries strictly better work.
+Replacement is the feeless equivalent of bumping a stuck transaction. The
+replacement conflicts with the old transaction and is accepted only when it
+carries strictly better work.
 
 A replacement must:
 
+- differ from every direct conflict in more than the proof (F-623). The same
+  spend re-ground (same version, inputs with their scriptSigs and witnesses,
+  outputs and lock time) is refused whatever its work, so whoever sees a
+  transaction cannot evict it, and the descendants that spend its txid, by
+  grinding it again;
 - beat every direct conflict by surplus-work rate;
 - exceed the total surplus work of the replaced direct conflicts and descendants;
 - keep the work-agnostic bounds that prevent unbounded replacement chains.

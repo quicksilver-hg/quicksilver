@@ -33,7 +33,7 @@ static void VaultBalance(benchmark::Bench& bench, const bool set_dirty, const bo
 
     // Set clock to genesis block, so the descriptors/keys creation time don't interfere with the blocks scanning process.
     // The reason is 'generatetoaddress', which creates a chain with deterministic timestamps in the past.
-    SetMockTime(test_setup->m_node.chainman->GetParams().GenesisBlock().nTime);
+    SetMockTime(std::chrono::seconds{test_setup->m_node.chainman->GetParams().GenesisBlock().nTime});
     CVault vault{test_setup->m_node.chain.get(), "", CreateMockableVaultDatabase()};
     {
         LOCK(vault.cs_vault);

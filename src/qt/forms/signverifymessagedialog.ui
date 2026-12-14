@@ -48,7 +48,7 @@
          <item>
           <widget class="QValidatedLineEdit" name="addressIn_SM">
            <property name="toolTip">
-            <string>The Quicksilver address to sign the message with</string>
+            <string>The Base58 Quicksilver address to sign the message with</string>
            </property>
           </widget>
          </item>
@@ -153,7 +153,7 @@
          <item>
           <widget class="QPushButton" name="signMessageButton_SM">
            <property name="toolTip">
-            <string>Sign the message to prove you own this Quicksilver address</string>
+            <string>Sign the message to prove you own this Base58 Quicksilver address</string>
            </property>
            <property name="text">
             <string>Sign &amp;Message</string>
@@ -230,7 +230,7 @@
        <item>
         <widget class="QLabel" name="infoLabel_VM">
          <property name="text">
-          <string>Enter the receiver's address, message (ensure you copy line breaks, spaces, tabs, etc. exactly) and signature below to verify the message. Be careful not to read more into the signature than what is in the signed message itself, to avoid being tricked by a man-in-the-middle attack. Note that this only proves the signing party receives with the address, it cannot prove sendership of any transaction!</string>
+          <string>Enter the receiver's address, message (ensure you copy line breaks, spaces, tabs, etc. exactly) and signature below to verify the message. Be careful not to read more into the signature than what is in the signed message itself, to avoid being tricked by a man-in-the-middle attack. Note that this only proves the signer can receive with the address; it cannot prove who sent any transaction.</string>
          </property>
          <property name="textFormat">
           <enum>Qt::PlainText</enum>
@@ -251,7 +251,7 @@
          <item>
           <widget class="QValidatedLineEdit" name="addressIn_VM">
            <property name="toolTip">
-            <string>The Quicksilver address the message was signed with</string>
+            <string>The Base58 Quicksilver address the message was signed with</string>
            </property>
           </widget>
          </item>
@@ -302,7 +302,7 @@
          <item>
           <widget class="QPushButton" name="verifyMessageButton_VM">
            <property name="toolTip">
-            <string>Verify the message to ensure it was signed with the specified Quicksilver address</string>
+            <string>Verify the message to ensure it was signed with the specified Base58 Quicksilver address</string>
            </property>
            <property name="text">
             <string>Verify &amp;Message</string>

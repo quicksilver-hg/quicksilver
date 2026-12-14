@@ -59,10 +59,9 @@ FUZZ_TARGET(transaction, .init = initialize_transaction)
     }
 
     std::string reason;
-    const bool is_standard_with_permit_bare_multisig = IsStandardTx(tx, std::nullopt, /* permit_bare_multisig= */ true, reason);
-    const bool is_standard_without_permit_bare_multisig = IsStandardTx(tx, std::nullopt, /* permit_bare_multisig= */ false, reason);
-    if (is_standard_without_permit_bare_multisig) {
-        assert(is_standard_with_permit_bare_multisig);
+    // Activating witness v2 (F-724) only ever makes more transactions standard.
+    if (IsStandardTx(tx, std::nullopt, /*pq_active=*/false, reason)) {
+        assert(IsStandardTx(tx, std::nullopt, /*pq_active=*/true, reason));
     }
 
     (void)tx.GetHash();

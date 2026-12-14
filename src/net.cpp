@@ -390,11 +390,26 @@ bool CConnman::AlreadyConnectedToAddress(const CAddress& addr)
 bool CConnman::CheckIncomingNonce(uint64_t nonce)
 {
     LOCK(m_nodes_mutex);
-    for (const CNode* pnode : m_nodes) {
-        if (!pnode->fSuccessfullyConnected && !pnode->IsInboundConn() && pnode->GetLocalNonce() == nonce)
+    for (CNode* pnode : m_nodes) {
+        if (!pnode->fSuccessfullyConnected && !pnode->IsInboundConn() && pnode->GetLocalNonce() == nonce) {
+            // F-725: this outbound connection dialled ourselves. Its close is
+            // not a peer refusing the handshake, and the address is ours.
+            pnode->m_self_connection = true;
+            pnode->fDisconnect = true;
+            if (pnode->addr.IsValid()) {
+                LOCK(m_self_addrs_mutex);
+                m_self_addrs.insert(pnode->addr);
+            }
             return false;
+        }
     }
     return true;
+}
+
+bool CConnman::IsSelfAddress(const CService& addr) const
+{
+    LOCK(m_self_addrs_mutex);
+    return m_self_addrs.count(addr) > 0;
 }
 
 /** Get the bind address for a socket as CService. */
@@ -417,7 +432,7 @@ CNode* CConnman::ConnectNode(CAddress addrConnect, const char *pszDest, bool fCo
     assert(conn_type != ConnectionType::INBOUND);
 
     if (pszDest == nullptr) {
-        if (IsLocal(addrConnect))
+        if (IsLocal(addrConnect) || IsSelfAddress(addrConnect))
             return nullptr;
 
         // Look for an existing connection
@@ -451,6 +466,10 @@ CNode* CConnman::ConnectNode(CAddress addrConnect, const char *pszDest, bool fCo
                 if (!addrConnect.IsValid()) {
                     LogDebug(HgLog::MESH, "Resolver returned invalid address %s for %s\n", addrConnect.ToStringAddrPort(), pszDest);
                     return nullptr;
+                }
+                if (IsSelfAddress(addrConnect)) {
+                    LogInfo(HgLog::MESH, "rejected reason=connected-to-self dest=%s peer_addr=%s\n", pszDest, addrConnect.ToStringAddrPort());
+                    continue;
                 }
                 // It is possible that we already have a connection to the IP/port pszDest resolved to.
                 // In that case, drop the connection that was just created.
@@ -2826,6 +2845,11 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, Spa
             // if we selected an invalid or local address, restart
             if (!addr.IsValid() || IsLocal(addr)) {
                 break;
+            }
+
+            // An address that reached this node itself when dialled (F-725).
+            if (IsSelfAddress(addr)) {
+                continue;
             }
 
             if (!g_reachable_nets.Contains(addr)) {

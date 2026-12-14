@@ -27,7 +27,7 @@ QList<TransactionRecord> TransactionRecord::decomposeTransaction(const interface
     CAmount nCredit = wtx.credit;
     CAmount nDebit = wtx.debit;
     CAmount nNet = nCredit - nDebit;
-    uint256 hash = wtx.tx->GetHash();
+    const Txid& hash = wtx.tx->GetHash();
     const auto to = wtx.value_map.find("to");
 
     isminetype fAllFromMe = ISMINE_SPENDABLE;

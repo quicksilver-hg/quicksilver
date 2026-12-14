@@ -25,10 +25,10 @@ std::string GetTxnOutputType(TxoutType t)
     case TxoutType::SCRIPTHASH: return "scripthash";
     case TxoutType::MULTISIG: return "multisig";
     case TxoutType::NULL_DATA: return "nulldata";
-    case TxoutType::ANCHOR: return "anchor";
     case TxoutType::WITNESS_V0_KEYHASH: return "witness_v0_keyhash";
     case TxoutType::WITNESS_V0_SCRIPTHASH: return "witness_v0_scripthash";
     case TxoutType::WITNESS_V1_TAPROOT: return "witness_v1_taproot";
+    case TxoutType::WITNESS_V2_SLHDSA: return "witness_v2_slhdsa";
     case TxoutType::WITNESS_UNKNOWN: return "witness_unknown";
     } // no default case, so the compiler can warn about missing cases
     assert(false);
@@ -167,8 +167,9 @@ TxoutType Solver(const CScript& scriptPubKey, std::vector<std::vector<unsigned c
             vSolutionsRet.push_back(std::move(witnessprogram));
             return TxoutType::WITNESS_V1_TAPROOT;
         }
-        if (scriptPubKey.IsPayToAnchor()) {
-            return TxoutType::ANCHOR;
+        if (witnessversion == 2 && witnessprogram.size() == WITNESS_V2_SLHDSA_SIZE) {
+            vSolutionsRet.push_back(std::move(witnessprogram));
+            return TxoutType::WITNESS_V2_SLHDSA;
         }
         if (witnessversion != 0) {
             vSolutionsRet.push_back(std::vector<unsigned char>{(unsigned char)witnessversion});
@@ -209,6 +210,14 @@ TxoutType Solver(const CScript& scriptPubKey, std::vector<std::vector<unsigned c
 
     vSolutionsRet.clear();
     return TxoutType::NONSTANDARD;
+}
+
+bool IsAllowedOutputFromPQFork(const CScript& script)
+{
+    if (!script.empty() && script[0] == OP_RETURN) return true;
+    int version;
+    std::vector<unsigned char> program;
+    return script.IsWitnessProgram(version, program) && version == 2 && program.size() == WITNESS_V2_SLHDSA_SIZE;
 }
 
 CScript GetScriptForRawPubKey(const CPubKey& pubKey)

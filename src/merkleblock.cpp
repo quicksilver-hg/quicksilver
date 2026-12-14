@@ -44,7 +44,7 @@ CMerkleBlock::CMerkleBlock(const CBlock& block, const std::set<Txid>& txids)
     for (const auto& tx : block.vtx) {
         const Txid& hash{tx->GetHash()};
         vMatch.push_back(txids.count(hash) > 0);
-        vHashes.push_back(hash);
+        vHashes.push_back(hash.ToUint256());
     }
 
     txn = CPartialMerkleTree(vHashes, vMatch);

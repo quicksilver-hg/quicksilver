@@ -8,7 +8,7 @@
 import struct
 import time
 import unittest
-from decimal import Decimal
+from decimal import Decimal, ROUND_FLOOR, localcontext
 
 from .messages import (
     CBlock,
@@ -93,12 +93,27 @@ SANDBOX_TAIL_SUBSIDY = 1 * COIN
 SANDBOX_BOOTSTRAP_BLOCKS = 150
 
 
-def quicksilver_sandbox_subsidy_sats(height):
+SANDBOX_FORK_SUBSIDY = 5 * COIN
+
+
+def quicksilver_sandbox_subsidy_sats(height, pq_fork_height=None):
+    """Sandbox block subsidy. pq_fork_height is the -testactivationheight=pqfork@ height, if set:
+    from there the subsidy is the lower of the ramp and curve I (F-724), a geometric fall from
+    5 Hg at the fork height to the tail at the end of bootstrap, rounded down to whole cinnabar
+    (exact reference: contrib/devtools/curve-i-vectors.py)."""
     if height < 0:
         return 0
     if height >= SANDBOX_BOOTSTRAP_BLOCKS:
         return SANDBOX_TAIL_SUBSIDY
-    return SANDBOX_INITIAL_SUBSIDY - ((SANDBOX_INITIAL_SUBSIDY - SANDBOX_TAIL_SUBSIDY) * height) // SANDBOX_BOOTSTRAP_BLOCKS
+    ramp = SANDBOX_INITIAL_SUBSIDY - ((SANDBOX_INITIAL_SUBSIDY - SANDBOX_TAIL_SUBSIDY) * height) // SANDBOX_BOOTSTRAP_BLOCKS
+    if pq_fork_height is None or height < pq_fork_height:
+        return ramp
+    with localcontext() as ctx:
+        ctx.prec = 80
+        x = Decimal(SANDBOX_BOOTSTRAP_BLOCKS - height) / Decimal(SANDBOX_BOOTSTRAP_BLOCKS - pq_fork_height)
+        curve_i = Decimal(SANDBOX_TAIL_SUBSIDY) * (Decimal(SANDBOX_FORK_SUBSIDY) / Decimal(SANDBOX_TAIL_SUBSIDY)) ** x
+        curve_i = int(curve_i.to_integral_value(rounding=ROUND_FLOOR))
+    return min(ramp, curve_i)
 
 
 def quicksilver_sandbox_subsidy(height):

@@ -96,17 +96,23 @@ void dispatch_progress_lines(std::string& pending, const char* data, size_t len,
 // Built once, in the shared part of this file, so the two branches cannot drift
 // on what the solver is actually asked to do -- and so that neither of them has
 // to reassemble it into a string a shell would then take apart again.
+//
+// The pre-image is not in it. A transaction's pre-image grows with its inputs
+// and outputs, and on the command line it failed CreateProcess past Windows'
+// 32,767-character limit (about 16 KB of pre-image) and execve past Linux's
+// 128 KiB per argument, so every card was benched as faulted and the transfer
+// ground on the processor (F-727). It goes to the helper's stdin instead
+// (solver_stdin), where no such limit applies.
 std::string decimal(uint32_t value) { char out[16]; std::snprintf(out, sizeof(out), "%u", value); return out; }
 std::vector<std::string> solver_argv(const std::string& solver, const std::string& device, uint8_t edgebits,
-                                     const unsigned char* prepow, size_t len,
                                      uint32_t start_nonce, uint32_t max_attempts)
 {
     return {solver, "--device", device,
             decimal(edgebits),
-            to_hex(prepow, len),
             decimal(start_nonce),
             decimal(max_attempts)};
 }
+std::string solver_stdin(const unsigned char* prepow, size_t len) { return to_hex(prepow, len) + "\n"; }
 
 int no_progress_timeout_sec() {
     const char* t = std::getenv("CUCKATOO_GPU_TIMEOUT");
@@ -215,10 +221,13 @@ bool GpuSolveBytes(const unsigned char* prepow, size_t len, uint8_t edgebits,
                    Cycle& out, uint32_t& out_nonce,
                    const SolverProgressCallback& progress,
                    const SolverCancelCallback& cancel,
-                   GpuSolveStatus* status)
+                   GpuSolveStatus* status,
+                   std::string* detail)
 {
     const auto report = [status](GpuSolveStatus s) { if (status) *status = s; };
+    const auto explain = [detail](std::string text) { if (detail) *detail = std::move(text); };
     report(GpuSolveStatus::kNoCycle);
+    explain({});
 
     const std::optional<std::string> solver = GpuHelperFor(edgebits);
     if (!solver || len < 4) { report(GpuSolveStatus::kNoSolver); return false; }
@@ -230,10 +239,15 @@ bool GpuSolveBytes(const unsigned char* prepow, size_t len, uint8_t edgebits,
     // window. The difference is what SolverFault() needs to tell the operator
     // anything at all.
     auto child = util::ContainedChild::Spawn(
-        solver_argv(*solver, device, edgebits, prepow, len, start_nonce, max_attempts),
+        solver_argv(*solver, device, edgebits, start_nonce, max_attempts),
         util::ChildStdout::kPipe,
-        util::SpawnFaultFromEnv("CUCKATOO_GPU_FAULT"));
-    if (!child) { report(GpuSolveStatus::kSolverError); return false; }
+        util::SpawnFaultFromEnv("CUCKATOO_GPU_FAULT"),
+        solver_stdin(prepow, len));
+    if (!child) {
+        report(GpuSolveStatus::kSolverError);
+        explain("the helper " + *solver + " could not be started");
+        return false;
+    }
 
     const int timeout_ms = NoProgressTimeoutMs();
     // Wait in short slices rather than one long poll. The no-progress window is
@@ -293,9 +307,17 @@ bool GpuSolveBytes(const unsigned char* prepow, size_t len, uint8_t edgebits,
         // survives the kill: one we killed reads -1 (POSIX) or 1 (Windows), never
         // 4 or 5, so either of those is the helper's own report of a dead card.
         const int exit_code = child->Wait();
-        if (exit_code == qsgpu::kExitNoDevice) { report(GpuSolveStatus::kNoGpuDevice); return false; }
-        if (exit_code == qsgpu::kExitDeviceFault) { report(GpuSolveStatus::kDeviceFault); return false; }
-        report(cancel && cancel() ? GpuSolveStatus::kCancelled : GpuSolveStatus::kTimedOut);
+        if (exit_code == qsgpu::kExitNoDevice || exit_code == qsgpu::kExitDeviceFault) {
+            report(exit_code == qsgpu::kExitNoDevice ? GpuSolveStatus::kNoGpuDevice : GpuSolveStatus::kDeviceFault);
+            explain("the helper exited with code " + decimal(static_cast<uint32_t>(exit_code)));
+            return false;
+        }
+        if (cancel && cancel()) {
+            report(GpuSolveStatus::kCancelled);
+            return false;
+        }
+        report(GpuSolveStatus::kTimedOut);
+        explain("the helper wrote nothing for " + decimal(static_cast<uint32_t>(timeout_ms / 1000)) + " s and was killed");
         return false;
     }
     // The solver's own exit code, with no shell in between to reinterpret it. 4 is
@@ -307,9 +329,16 @@ bool GpuSolveBytes(const unsigned char* prepow, size_t len, uint8_t edgebits,
     // the child only closed its stdout, and one that keeps running after that would
     // hang this miner thread, and node shutdown with it, so the reap is bounded.
     const int exit_code = ReapClosedHelper(*child);
-    if (exit_code == qsgpu::kExitNoDevice) { report(GpuSolveStatus::kNoGpuDevice); return false; }
-    if (exit_code == qsgpu::kExitDeviceFault) { report(GpuSolveStatus::kDeviceFault); return false; }
-    if (exit_code != 0) { report(GpuSolveStatus::kSolverError); return false; }
+    if (exit_code != 0) {
+        report(exit_code == qsgpu::kExitNoDevice      ? GpuSolveStatus::kNoGpuDevice
+               : exit_code == qsgpu::kExitDeviceFault ? GpuSolveStatus::kDeviceFault
+                                                      : GpuSolveStatus::kSolverError);
+        // -1 is a helper that did not exit normally, or one that would not exit
+        // after closing its output; no code of its own is known for either.
+        explain(exit_code < 0 ? std::string{"the helper did not exit normally"}
+                              : "the helper exited with code " + decimal(static_cast<uint32_t>(exit_code)));
+        return false;
+    }
     if (!parse_solver_output(acc, out_nonce, out)) { report(GpuSolveStatus::kNoCycle); return false; }
     // The helper was given [start_nonce, start_nonce + max_attempts). A nonce
     // outside it is not one this call handed out: with several cards it may be
@@ -325,6 +354,7 @@ bool GpuSolveBytes(const unsigned char* prepow, size_t len, uint8_t edgebits,
         : (uint64_t{1} << 32) + out_nonce - start_nonce};
     if (distance >= max_attempts) {
         report(GpuSolveStatus::kSolverError);
+        explain("the helper reported nonce " + decimal(out_nonce) + ", outside the window it was given");
         return false;
     }
     report(GpuSolveStatus::kSolved);

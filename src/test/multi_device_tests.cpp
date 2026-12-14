@@ -151,8 +151,9 @@ std::vector<Launch> Launches(const std::string& path)
     std::vector<Launch> out;
     for (const auto& line : ReadLines(path)) {
         const auto fields = Fields(line);
-        if (fields.size() != 6 || fields[0] != "--device") continue;
-        out.push_back({fields[1], ParseNumber(fields[4]), ParseNumber(fields[5])});
+        // --device ID EDGEBITS START ATTEMPTS; the pre-image goes on stdin (F-727).
+        if (fields.size() != 5 || fields[0] != "--device") continue;
+        out.push_back({fields[1], ParseNumber(fields[3]), ParseNumber(fields[4])});
     }
     return out;
 }

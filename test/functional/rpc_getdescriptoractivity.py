@@ -44,7 +44,7 @@ class GetBlocksActivityTest(QuicksilverTestFramework):
         assert_equal(len(result['activity']), 0)
 
     def test_activity_in_block(self, node, vault):
-        _, spk_1, addr_1 = getnewdestination(address_type='bech32m')
+        _, spk_1, addr_1 = getnewdestination(address_type='bech32')
         txid = vault.send_to(from_node=node, scriptPubKey=spk_1, amount=1 * COIN)['txid']
         blockhash = self.generate(node, 1)[0]
 
@@ -65,11 +65,12 @@ class GetBlocksActivityTest(QuicksilverTestFramework):
 
         outspk = activity['output_spk']
 
-        assert_equal(outspk['asm'][:2], '1 ')
-        assert_equal(outspk['desc'].split('(')[0], 'rawtr')
+        # A P2WPKH output: the relay pool takes no Taproot output (F-677).
+        assert_equal(outspk['asm'][:2], '0 ')
+        assert_equal(outspk['desc'].split('(')[0], 'addr')
         assert_equal(outspk['hex'], spk_1.hex())
         assert_equal(outspk['address'], addr_1)
-        assert_equal(outspk['type'], 'witness_v1_taproot')
+        assert_equal(outspk['type'], 'witness_v0_keyhash')
 
 
     def test_no_relaypool_inclusion(self, node, vault):
@@ -201,13 +202,16 @@ class GetBlocksActivityTest(QuicksilverTestFramework):
             [blockhash_1, blockhash_2, blockhash_2], [vault.get_descriptor()], True))
 
     def test_no_address(self, node, vault):
-        raw_vault = MiniVault(self.nodes[0], mode=MiniVaultMode.RAW_P2PK)
+        # A bare OP_TRUE script has no address. The relay pool takes no such output (F-677), so the
+        # spend is mined directly.
+        raw_vault = MiniVault(self.nodes[0], mode=MiniVaultMode.RAW_OP_TRUE)
         self.generate(raw_vault, 100)
 
-        no_addr_tx = raw_vault.send_self_transfer(from_node=node)
+        no_addr_tx = raw_vault.create_self_transfer()
         raw_desc = raw_vault.get_descriptor()
 
-        blockhash = self.generate(node, 1)[0]
+        blockhash = self.generateblock(node, output=node.get_deterministic_priv_key().address, transactions=[no_addr_tx["hex"]])["hash"]
+        raw_vault.scan_tx(node.decoderawtransaction(no_addr_tx["hex"]))
 
         result = node.getdescriptoractivity([blockhash], [raw_desc], False)
 

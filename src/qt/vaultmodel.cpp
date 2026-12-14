@@ -24,6 +24,7 @@
 #include <node/interface_ui.h>
 #include <node/types.h>
 #include <psqt.h>
+#include <script/solver.h>
 #include <util/translation.h>
 #include <vault/coincontrol.h>
 #include <vault/spend.h>
@@ -60,11 +61,15 @@ VaultModel::VaultModel(std::unique_ptr<interfaces::Vault> vault, interfaces::Nod
                                                                                                                                                                              optionsModel(options_model),
                                                                                                                                                                              timer(new QTimer(this))
 {
+    // Subscribe before the address table takes its snapshot: a change made in between
+    // (an RPC on another thread) would otherwise be in neither (S0215-A-03). One that
+    // lands in both arrives as a repeat, which updateEntry ignores. The handlers queue
+    // across threads, so they run after this constructor has set the models up.
+    subscribeToCoreSignals();
     addressTableModel = new AddressTableModel(this);
     transactionTableModel = new TransactionTableModel(this);
     recentRequestsTableModel = new RecentRequestsTableModel(this);
 
-    subscribeToCoreSignals();
     cachedEncryptionStatus = getEncryptionStatus();
     // The startup resubmission runs before this model exists. Queued, so whoever
     // shows this model's messages has connected by then.
@@ -95,7 +100,6 @@ void VaultModel::startPollBalance()
 void VaultModel::setClientModel(ClientModel* client_model)
 {
     m_client_model = client_model;
-    Q_EMIT agentAllotmentConsensusChanged();
 }
 
 void VaultModel::updateStatus()
@@ -164,7 +168,7 @@ void VaultModel::announceExpiredTransfers()
 {
     // Taking them is what makes each one shown once: the queued call from the
     // constructor and the one from the vault's signal cannot both get it.
-    for ([[maybe_unused]] const uint256& txid : m_vault->takeExpiredTransfers()) {
+    for ([[maybe_unused]] const Txid& txid : m_vault->takeExpiredTransfers()) {
         // A desktop notice, not a dialog: nothing on screen waits on an answer.
         Q_EMIT message(QString(), tr("Transfer failed: its proof of work expired before this node accepted it. Nothing was spent; please try again."),
                        CClientUIInterface::ICON_WARNING);
@@ -181,6 +185,12 @@ void VaultModel::updateAddressBook(const QString& address, const QString& label,
 bool VaultModel::validateAddress(const QString& address) const
 {
     return IsValidDestinationString(address.toStdString());
+}
+
+bool VaultModel::addressRefusedFromFork(const QString& address) const
+{
+    const CTxDestination dest{DecodeDestination(address.toStdString())};
+    return IsValidDestination(dest) && !IsAllowedOutputFromPQFork(GetScriptForDestination(dest)) && m_vault->isPQActive();
 }
 
 VaultModel::SendCoinsReturn VaultModel::prepareTransaction(VaultModelTransaction& transaction, const CCoinControl& coinControl, const std::function<void(uint32_t nonce)>& tx_proof_progress, std::shared_ptr<ProofOfWorkAttempt> attempt)
@@ -202,6 +212,9 @@ VaultModel::SendCoinsReturn VaultModel::prepareTransaction(VaultModelTransaction
         { // User-entered Quicksilver address / amount:
             if (!validateAddress(rcp.address)) {
                 return InvalidAddress;
+            }
+            if (addressRefusedFromFork(rcp.address)) {
+                return AddressNotPostQuantum;
             }
             if (rcp.amount <= 0 || !MoneyRange(rcp.amount) || total > MAX_MONEY - rcp.amount) {
                 return InvalidAmount;
@@ -414,7 +427,7 @@ static void NotifyAddressBookChanged(VaultModel* vaultmodel,
     assert(invoked);
 }
 
-static void NotifyTransactionChanged(VaultModel* vaultmodel, const uint256& hash, ChangeType status)
+static void NotifyTransactionChanged(VaultModel* vaultmodel, const Txid& hash, ChangeType status)
 {
     Q_UNUSED(hash);
     Q_UNUSED(status);
@@ -629,24 +642,6 @@ CAmount VaultModel::agentAllotmentFundingAvailable(const vault::AgentAllotmentRe
     return available;
 }
 
-bool VaultModel::canCosignAgentAllotmentSpend() const
-{
-    return m_client_model && m_node.context() && m_node.context()->chainman;
-}
-
-util::Result<interfaces::CosignOutcome> VaultModel::cosignAgentAllotmentSpend(const QString& psqt)
-{
-    if (!canCosignAgentAllotmentSpend()) {
-        return util::Error{Untranslated("Turn on Consensus to co-sign: this desktop broadcasts the spend through its own node.")};
-    }
-    return m_vault->cosignAgentAllotmentSpend(psqt.toStdString());
-}
-
-bool VaultModel::stopAgentAllotment(const QString& id)
-{
-    return m_vault->stopAgentAllotment(id.toStdString());
-}
-
 bool VaultModel::tryListCoins(interfaces::Vault::CoinsList& coins) const
 {
     return m_vault->tryListCoins(coins);
@@ -687,7 +682,3 @@ std::optional<CAmount> VaultModel::tryGetAvailableBalance(const CCoinControl* co
     return vault().getAvailableBalance(*control);
 }
 
-CAmount VaultModel::getAvailableBalance(const CCoinControl* control)
-{
-    return tryGetAvailableBalance(control).value_or(0);
-}

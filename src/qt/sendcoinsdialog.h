@@ -12,6 +12,7 @@
 
 #include <QDialog>
 #include <QElapsedTimer>
+#include <QList>
 #include <QMessageBox>
 #include <QPointer>
 #include <QString>
@@ -22,7 +23,6 @@
 #include <optional>
 #include <string>
 
-class ClientModel;
 class PlatformStyle;
 class SendCoinsEntry;
 class SendCoinsRecipient;
@@ -33,6 +33,7 @@ namespace Ui {
 
 QT_BEGIN_NAMESPACE
 class QAbstractButton;
+class QAction;
 class QKeySequence;
 class QLabel;
 class QLineEdit;
@@ -48,7 +49,6 @@ public:
     explicit SendCoinsDialog(const PlatformStyle *platformStyle, QWidget *parent = nullptr);
     ~SendCoinsDialog();
 
-    void setClientModel(ClientModel *clientModel);
     void setModel(VaultModel *model);
 
     /** Set up the tab chain manually, as Qt messes up the tab chain by default in some cases (issue https://bugreports.qt-project.org/browse/QTBUG-10907).
@@ -100,7 +100,7 @@ public Q_SLOTS:
     void setBalance(const interfaces::VaultBalances& balances);
 
 Q_SIGNALS:
-    void coinsSent(const uint256& txid);
+    void coinsSent(const Txid& txid);
     void solverSettingsRequested();
     void prepareSendConfirmationReadyForTesting();
     void cpuFallbackCheckReachedForTesting();
@@ -115,8 +115,11 @@ private:
     //! The amounts of the visible recipient rows.
     QList<CAmount> payAmounts() const;
     Ui::SendCoinsDialog *ui;
-    ClientModel* clientModel{nullptr};
     VaultModel* model{nullptr};
+    //! Copy amount and Copy change on the coin-control labels. Off while balances are hidden (S0226-A-05).
+    QList<QAction*> m_copy_amount_actions;
+    bool valuesHidden() const;
+    void applyHiddenValues();
     std::unique_ptr<vault::CCoinControl> m_coin_control;
     std::unique_ptr<VaultModelTransaction> m_current_transaction;
     bool fNewRecipientAllowed{true};

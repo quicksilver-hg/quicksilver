@@ -619,7 +619,7 @@ class OrphanHandlingTest(QuicksilverTestFramework):
 
     def run_test(self):
         self.nodes[0].setmocktime(int(time.time()))
-        self.vault_nonsegwit = MiniVault(self.nodes[0], mode=MiniVaultMode.RAW_P2PK)
+        self.vault_nonsegwit = MiniVault(self.nodes[0], mode=MiniVaultMode.RAW_P2PKH)
         self.generate(self.vault_nonsegwit, 10)
         self.vault = MiniVault(self.nodes[0])
         self.generate(self.vault, 160)

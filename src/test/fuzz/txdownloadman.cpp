@@ -168,7 +168,7 @@ FUZZ_TARGET(txdownloadman, .init = initialize)
 {
     SeedRandomStateForTest(SeedRand::ZEROS);
     FuzzedDataProvider fuzzed_data_provider(buffer.data(), buffer.size());
-    SetMockTime(ConsumeTime(fuzzed_data_provider));
+    SetMockTime(std::chrono::seconds{ConsumeTime(fuzzed_data_provider)});
 
     // Initialize txdownloadman
     bilingual_str error;
@@ -247,7 +247,7 @@ FUZZ_TARGET(txdownloadman, .init = initialize)
                 if (maybe_package.has_value()) CheckPackageToValidate(*maybe_package, rand_peer);
             },
             [&] {
-                txdownloadman.ReceivedNotFound(rand_peer, {rand_tx->GetWitnessHash()});
+                txdownloadman.ReceivedNotFound(rand_peer, {rand_tx->GetWitnessHash().ToUint256()});
             },
             [&] {
                 const bool expect_work{txdownloadman.HaveMoreWork(rand_peer)};
@@ -306,7 +306,7 @@ FUZZ_TARGET(txdownloadman_impl, .init = initialize)
 {
     SeedRandomStateForTest(SeedRand::ZEROS);
     FuzzedDataProvider fuzzed_data_provider(buffer.data(), buffer.size());
-    SetMockTime(ConsumeTime(fuzzed_data_provider));
+    SetMockTime(std::chrono::seconds{ConsumeTime(fuzzed_data_provider)});
 
     // Initialize a TxDownloadManagerImpl
     bilingual_str error;
@@ -419,7 +419,7 @@ FUZZ_TARGET(txdownloadman_impl, .init = initialize)
                 }
             },
             [&] {
-                txdownload_impl.ReceivedNotFound(rand_peer, {rand_tx->GetWitnessHash()});
+                txdownload_impl.ReceivedNotFound(rand_peer, {rand_tx->GetWitnessHash().ToUint256()});
             },
             [&] {
                 const bool expect_work{txdownload_impl.HaveMoreWork(rand_peer)};

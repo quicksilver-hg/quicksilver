@@ -15,7 +15,7 @@
 //! brackets.
 class QAbstractItemView;
 
-//! Paint an amount cell so the cinnabar sign uses the accent and the value keeps its own colour.
+//! Paint an amount cell so the unit stands apart: the cinnabar sign in the accent, "Hg" in the secondary text colour.
 void ColorCinnabarAmountSuffix(QAbstractItemView* view);
 
 class LedgerRows : public QIdentityProxyModel

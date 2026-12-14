@@ -21,7 +21,7 @@ import time
 
 from .authproxy import JSONRPCException
 from . import coverage
-from .address import create_deterministic_address_shg1_p2tr_op_true
+from .address import create_deterministic_address_shg1_p2wpkh
 from .p2p import NetworkThread
 from .test_node import TestNode
 from .util import (
@@ -681,6 +681,28 @@ class QuicksilverTestFramework(metaclass=QuicksilverTestMetaClass):
         sync_fun() if sync_fun else self.sync_all()
         return blocks
 
+    def mine_outpoints(self, node, *, outputs, vault=None, sync_fun=None):
+        """Like create_outpoints, for targets the vault no longer pays and the relay pool no longer
+        takes (P2SH, P2WSH, Taproot and the like, F-677): the transaction is built from one of the
+        node vault's (or the given vault's) confirmed coins, signed, and mined directly in a new block.
+        The node needs -txpownocycle=1. Returns the outpoints as create_outpoints does."""
+        from decimal import Decimal
+        from .txpow import prove_raw_tx_pow
+        assert all(len(output.keys()) == 1 for output in outputs)
+        total = sum(Decimal(str(list(output.values())[0])) for output in outputs)
+        vault = vault or node
+        coin = max(vault.listunspent(), key=lambda u: u["amount"])
+        assert coin["amount"] > total
+        change = vault.getrawchangeaddress()
+        raw = node.createrawtransaction([{"txid": coin["txid"], "vout": coin["vout"]}],
+                                        outputs + [{change: coin["amount"] - total}])
+        signed = vault.signrawtransactionwithvault(raw)
+        assert signed["complete"]
+        tx_hex = prove_raw_tx_pow(signed["hex"], node)
+        txid = node.decoderawtransaction(tx_hex)["txid"]
+        self.generateblock(node, output=change, transactions=[tx_hex], sync_fun=sync_fun)
+        return [{"txid": txid, "vout": vout} for vout in range(len(outputs))]  # createrawtransaction keeps the order
+
     def create_outpoints(self, node, *, outputs):
         """Send funds to a given list of `{address: amount}` targets using the quicksilver-daemon
         vault and return the corresponding outpoints as a list of dictionaries
@@ -824,7 +846,7 @@ class QuicksilverTestFramework(metaclass=QuicksilverTestMetaClass):
             # block in the cache does not age too much (have an old tip age).
             # This is needed so that we are out of IBD when the test starts,
             # see the tip age check in IsInitialBlockDownload().
-            gen_addresses = [k.address for k in TestNode.PRIV_KEYS][:3] + [create_deterministic_address_shg1_p2tr_op_true()[0]]
+            gen_addresses = [k.address for k in TestNode.PRIV_KEYS][:3] + [create_deterministic_address_shg1_p2wpkh()[0]]
             assert_equal(len(gen_addresses), 4)
             for i in range(8):
                 self.generatetoaddress(

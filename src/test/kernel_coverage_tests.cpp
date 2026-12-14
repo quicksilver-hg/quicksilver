@@ -8,6 +8,7 @@
 #include <kernel/checks.h>
 #include <kernel/context.h>
 #include <kernel/relaypool_removal_reason.h>
+#include <random.h>
 #include <util/result.h>
 #include <test/util/setup_common.h>
 
@@ -18,13 +19,31 @@
 
 BOOST_FIXTURE_TEST_SUITE(kernel_coverage_tests, BasicTestingSetup)
 
-// S0075-A-03: SanityChecks succeeds on a working RNG. Its error branch needs Random_SanityCheck() to
-// fail, and there is no seam to force that, so only the success path is asserted here.
+// S0075-A-03: SanityChecks succeeds on a working RNG.
 BOOST_AUTO_TEST_CASE(sanity_checks_pass)
 {
     const kernel::Context context{};
     const auto result{kernel::SanityChecks(context)};
     BOOST_CHECK_MESSAGE(result, util::ErrorString(result).original);
+}
+
+// S0075-A-03: with an OS randomness source that never writes, Random_SanityCheck gives up after its
+// tries and SanityChecks refuses startup with its error. Restoring the OS source passes again.
+BOOST_AUTO_TEST_CASE(sanity_checks_fail_without_os_randomness)
+{
+    struct RestoreOsSource {
+        ~RestoreOsSource() { Random_SetSanityCheckSourceForTesting(nullptr); }
+    } restore;
+    Random_SetSanityCheckSourceForTesting([](unsigned char*) {});
+    BOOST_CHECK(!Random_SanityCheck());
+    const kernel::Context context{};
+    const auto result{kernel::SanityChecks(context)};
+    BOOST_REQUIRE(!result);
+    BOOST_CHECK_EQUAL(util::ErrorString(result).original, "OS cryptographic RNG sanity check failure. Aborting.");
+
+    Random_SetSanityCheckSourceForTesting(nullptr);
+    BOOST_CHECK(Random_SanityCheck());
+    BOOST_CHECK(kernel::SanityChecks(context));
 }
 
 // S0076-C-03: pin each chain's network magic and keep the three distinct. A changed main or publictest

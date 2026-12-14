@@ -257,7 +257,10 @@ util::Result<AllotmentPolicyBundleArtifact> DecodeAllotmentPolicyBundle(std::str
     if (*type == "quicksilver.agent_allotment_key_bundle") {
         return util::Error{Untranslated("This bundle was exported before 0.1.2. Its key can spend the funding outputs alone and cannot be revoked; this agent no longer uses that format. See \"Bundles exported before 0.1.2\" in doc/design/agent-client.md.")};
     }
-    if (*type != "quicksilver.agent_allotment_cosign_bundle") {
+    if (*type == "quicksilver.agent_allotment_cosign_bundle") {
+        return util::Error{Untranslated("This bundle was made for the co-sign flow, which is gone: its key cannot spend alone. Create a new allotment in the vault and use its bundle.")};
+    }
+    if (*type != "quicksilver.agent_allotment_bundle") {
         return util::Error{Untranslated("Agent allotment policy bundle has an unknown type.")};
     }
 
@@ -284,9 +287,8 @@ util::Result<AllotmentPolicyBundleArtifact> DecodeAllotmentPolicyBundle(std::str
         return util::Error{Untranslated("Agent allotment policy bundle funding address does not match the policy request.")};
     }
 
-    // The key name is part of the bundle format: every bundle a desktop has issued
-    // carries it, so it stays "agent_secret_wif" although it holds key A.
-    auto agent_secret{ReadPolicyStringField(bundle, "policy bundle", "agent_secret_wif")};
+    // Key A, the private form of slh(A): its 48-byte seed in hex.
+    auto agent_secret{ReadPolicyStringField(bundle, "policy bundle", "agent_secret_seed")};
     if (!agent_secret) return util::Error{util::ErrorString(agent_secret)};
     // This parsed copy is wiped on every exit; the artifact keeps its own (c04-21).
     struct WipeOnExit {

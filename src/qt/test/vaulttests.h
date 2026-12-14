@@ -32,18 +32,21 @@ private Q_SLOTS:
     void agentAllotmentPageScrollsWithinLaptopViewport();
     void agentsPageHasNoSideScrollAt1200();
     void pagesKeepTheirTextInsidePanels();
+    void narrowWindowKeepsHeaderTotalVisible();
+    void networkPageTextWrapsWhenNarrow();
+    void requestButtonsVisibleAt1200x800();
+    void networkPageFitsAt1200x800OnMain();
+    void homeVaultButtonsVisibleAt1200x800();
     void receivePageSaysTheLedgerIsPublic();
     void receiveOffersOnlyTypesWithAnActiveDescriptor();
     void receiveRebuildsTypesWhenDescriptorsChange();
     void agentAllotmentSetupAsksToUnlock();
     void agentAllotmentStatusNeverPromisesEnforcementLater();
-    void agentAllotmentStopAsksThenRefusesCosign();
-    void agentAllotmentCosignDisabledWithoutNode();
-    void agentAllotmentRiskTextNamesTheCosigner();
-    void agentAllotmentCosignReviewTracksPastedText();
-    void agentAllotmentCosignUnlockDiesWithItsReview();
-    void agentAllotmentStoppedAllotmentOffersNoFunding();
+    void agentAllotmentRiskTextSaysTheAgentSpendsAlone();
+    void agentAllotmentRetiredAllotmentOffersNoFunding();
     void vaultTests();
+    void consoleFollowsTheMainWindowVault();
+    void vaultSelectorSitsInTheHeader();
     void backupChecksTheSavedFile();
     void agentAllotmentMakesHomeBackupNeeded();
     void backupToANonAsciiFolder();
@@ -90,13 +93,16 @@ private Q_SLOTS:
     void networkPageHidesDeveloperNetworksOnMain();
     void networkPageDiagnosesBootstrapAndAddsPeers();
     void networkPageHidesTheManualTorRecipeWhenAProxyIsCarryingOnions();
+    void networkPagePointsToTorSetupOnlyWithoutAProxy();
+    void optionsNetworkTabHoldsTorSetup();
+    void networkPageOrdersStatusFirst();
     void nodeWindowSaysWhyEveryFieldReadsNotApplicable();
     void devBuildBannerUsesTheWarningTone();
     void genesisTipHasNoLastBlockAge();
     void homeLastBlockAgesBetweenTips();
     void panelsMenuWindowsUseTheBenchGrammar();
     void menuDialogsUseTheBenchGrammar();
-    void agentSpendRequestRefuseWaitsForARequest();
+    void agentAllotmentWaitingHintsArePlainText();
     void peerTableNamesTheConnectionInOneColumn();
     void noVaultPageIsOneBenchPanel();
     void launchPageSaysWhenConsensusHasNoPeers();
@@ -136,7 +142,7 @@ private Q_SLOTS:
     void transferCoinControlHasNoBytesRow();
     void coinControlDialogHasNoBytesRow();
     void coinControlIndicatorsMatchDialogCheckboxes();
-    void copyAmountActionsCopyTheBareNumber();
+    void copyAmountActionsCopyTheAmountWithUnit();
     void transferSolverTextNamesRealMenuAndSetting();
     void transferPrecheckRefusesOverBalanceBeforeUnlock();
     void transferPrecheckRefusesDuplicateBeforeUnlock();
@@ -146,6 +152,8 @@ private Q_SLOTS:
     void transferPrecheckDefersUncertainBalance_data();
     void transferPrecheckDefersUncertainBalance();
     void transferPreparationFailureWithoutGraphsHidesProgress();
+    void transferRefusesNonPostQuantumAddressFromFork();
+    void receivePageOffersOnlySlhdsaFromFork();
     void requestPageNamesFormatsAndShowsGeneratedFormat();
     void signVerifyMessageRejectsNonBase58WithoutBitcoinVocabulary();
     void sendEntryAddressBookFillsDestinationWithoutNestedEventLoop();
@@ -188,7 +196,6 @@ private Q_SLOTS:
     void transferSaysAFullPoolLeftItSavedNotSent();
     void transferSaysARefusalLeftItSavedNotSent();
     void transferThroughARefusingNodeSaysSavedNotSent();
-    void agentsPageSaysAKeptSpendIsSavedNotSent();
     // F-582 (slice FP)
     void expiredTransferNoticeSaysItFailed();
     void expiredTransferNoticeWaitsForTheVaultToOpen();
@@ -228,6 +235,7 @@ private Q_SLOTS:
     void vaultViewRescanProgressIsOwnedAndSingle();
     void transactionViewClosesDetailDialogsWhenDestroyed();
     void homeLedgerDetailsRespectMaskValues();
+    void hiddenLedgerMasksSignAndType();
     void networkPageShowsNetworkingOff();
     void networkPageAddPeerRejectsAnyWhitespace();
     void vaultFrameReportsInvalidPeerAndUnavailablePeerList();
@@ -239,6 +247,7 @@ private Q_SLOTS:
     void coinControlOffDropsTheCustomChange();
     void recentRequestsRemoveListsOnlyWhatWasDeleted();
     void receiveRequestMenuActsOnTheRowUnderTheCursor();
+    void hiddenBalanceBlocksReceiveRequestCopyURI();
     void thinHeaderSourceIgnoresARemovedStoreOnceATipIsApplied();
     void vaultControllerNoticesAThinHeaderRefusalOncePerChange();
     void vaultControllerLogsAThinHeaderRefusalThroughTheStartedLogger();
@@ -257,6 +266,10 @@ private Q_SLOTS:
     void recipientRowNumberHasAnAccessibleName();
     void qrCodeKeepsItsQuietZoneWithAndWithoutCaption();
     void licenceTextIsEscapedBeforeLinking();
+    // slice IE (F-692 remainder)
+    void addressBookWriteDuringModelStartIsNotLost();
+    void addressBookWriteFailuresAreReported();
+    void addressBookDialogsReportAFailedWrite();
 };
 
 #endif // QUICKSILVER_QT_TEST_VAULTTESTS_H

@@ -27,6 +27,11 @@ BOOST_AUTO_TEST_CASE(output_type_values_are_a_stored_format)
     BOOST_CHECK_EQUAL(static_cast<uint8_t>(OutputType::BECH32), 1);
     BOOST_CHECK_EQUAL(static_cast<uint8_t>(OutputType::BECH32M), 2);
     BOOST_CHECK_EQUAL(static_cast<uint8_t>(OutputType::UNKNOWN), 3);
+    BOOST_CHECK_EQUAL(static_cast<uint8_t>(OutputType::SLHDSA), 4);
+    BOOST_CHECK(OutputTypeFromStored(4) == OutputType::SLHDSA);
+    BOOST_CHECK(ParseOutputType("slhdsa") == OutputType::SLHDSA);
+    BOOST_CHECK_EQUAL(FormatOutputType(OutputType::SLHDSA), "slhdsa");
+    BOOST_CHECK(!OutputTypeFromStored(5));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

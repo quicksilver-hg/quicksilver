@@ -25,7 +25,7 @@ RPCHelpMan getnewaddress()
                 "so payments received with the address will be associated with 'label'.\n",
                 {
                     {"label", RPCArg::Type::STR, RPCArg::Default{""}, "The label name for the address to be linked to. It can also be set to the empty string \"\" to represent the default label. The label does not need to exist, it will be created if there is no label by the given name."},
-                    {"address_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -addresstype"}, "The address type to use. Options are \"base58\", \"bech32\", and \"bech32m\"."},
+                    {"address_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -addresstype"}, "The address type to use. Options are \"base58\", \"bech32\" and \"slhdsa\"."},
                 },
                 RPCResult{
                     RPCResult::Type::STR, "address", "The new Quicksilver address"
@@ -48,7 +48,7 @@ RPCHelpMan getnewaddress()
     // Parse the label first so we don't generate a key if there's an error
     const std::string label{LabelFromValue(request.params[0])};
 
-    OutputType output_type = pvault->m_default_address_type;
+    OutputType output_type = pvault->GetDefaultAddressType();
     if (!request.params[1].isNull()) {
         std::optional<OutputType> parsed = ParseOutputType(request.params[1].get_str());
         if (!parsed) {
@@ -73,7 +73,7 @@ RPCHelpMan getrawchangeaddress()
                 "\nReturns a new Quicksilver address, for receiving change.\n"
                 "This is for use with raw transactions, NOT normal use.\n",
                 {
-                    {"address_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The address type to use. Options are \"base58\", \"bech32\", and \"bech32m\"."},
+                    {"address_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The address type to use. Options are \"base58\", \"bech32\" and \"slhdsa\"."},
                 },
                 RPCResult{
                     RPCResult::Type::STR, "address", "The address"
@@ -93,7 +93,8 @@ RPCHelpMan getrawchangeaddress()
         throw JSONRPCError(RPC_VAULT_ERROR, "Error: This vault has no available keys");
     }
 
-    OutputType output_type = pvault->m_default_change_type.value_or(pvault->m_default_address_type);
+    // -changetype if set, else the vault's choice; from the post-quantum fork height always slhdsa (D8).
+    OutputType output_type = pvault->TransactionChangeType(pvault->m_default_change_type, {});
     if (!request.params[0].isNull()) {
         std::optional<OutputType> parsed = ParseOutputType(request.params[0].get_str());
         if (!parsed) {
@@ -342,7 +343,13 @@ public:
     }
 
     UniValue operator()(const WitnessV1Taproot& id) const { return UniValue(UniValue::VOBJ); }
-    UniValue operator()(const PayToAnchor& id) const { return UniValue(UniValue::VOBJ); }
+    UniValue operator()(const WitnessV2SLHDSA& id) const
+    {
+        // F-724: the witness v2 program is the SLH-DSA public key itself.
+        UniValue obj(UniValue::VOBJ);
+        obj.pushKV("pubkey", HexStr(id.GetPubKey()));
+        return obj;
+    }
     UniValue operator()(const WitnessUnknown& id) const { return UniValue(UniValue::VOBJ); }
 };
 
@@ -381,8 +388,8 @@ RPCHelpMan getaddressinfo()
                         {RPCResult::Type::NUM, "witness_version", /*optional=*/true, "The version number of the witness program."},
                         {RPCResult::Type::STR_HEX, "witness_program", /*optional=*/true, "The hex value of the witness program."},
                         {RPCResult::Type::STR, "script", /*optional=*/true, "The output script type. Only if isscript is true and the redeemscript is known. Possible\n"
-                                                                     "types: nonstandard, pubkey, pubkeyhash, scripthash, multisig, nulldata, witness_v0_keyhash,\n"
-                            "witness_v0_scripthash, witness_unknown."},
+                                                                     "types: nonstandard, pubkey, pubkeyhash, scripthash, multisig, nulldata, anchor, witness_v0_keyhash,\n"
+                            "witness_v0_scripthash, witness_v1_taproot, witness_unknown."},
                         {RPCResult::Type::STR_HEX, "hex", /*optional=*/true, "The redeemscript for the p2sh address."},
                         {RPCResult::Type::ARR, "pubkeys", /*optional=*/true, "Array of pubkeys associated with the known redeemscript (only if script is multisig).",
                         {

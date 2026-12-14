@@ -23,7 +23,6 @@ class CPubKey;
 enum class TxoutType {
     NONSTANDARD,
     // 'standard' transaction types:
-    ANCHOR, //!< anyone can spend script
     PUBKEY,
     PUBKEYHASH,
     SCRIPTHASH,
@@ -32,6 +31,7 @@ enum class TxoutType {
     WITNESS_V0_SCRIPTHASH,
     WITNESS_V0_KEYHASH,
     WITNESS_V1_TAPROOT,
+    WITNESS_V2_SLHDSA, //!< Witness v2, 32-byte program: an SLH-DSA-SHA2-128s public key (F-724)
     WITNESS_UNKNOWN, //!< Only for Witness versions not already defined above
 };
 
@@ -54,6 +54,14 @@ constexpr bool IsPushdataOp(opcodetype opcode)
  * @return                     The script type. TxoutType::NONSTANDARD represents a failed solve.
  */
 TxoutType Solver(const CScript& scriptPubKey, std::vector<std::vector<unsigned char>>& vSolutionsRet);
+
+/**
+ * D8 (F-724): whether a block at or above the post-quantum fork height may create an output with this
+ * script. Only two kinds are allowed: a witness v2 32-byte program (an SLH-DSA public key) and a script
+ * that begins with OP_RETURN (data only, provably unspendable: the coinbase witness commitment, a
+ * zero-claim payout, data outputs). Consensus refuses every other output from the fork height.
+ */
+bool IsAllowedOutputFromPQFork(const CScript& script);
 
 /** Generate a P2PK script for the given pubkey. */
 CScript GetScriptForRawPubKey(const CPubKey& pubkey);

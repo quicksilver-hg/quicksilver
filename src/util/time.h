@@ -86,14 +86,6 @@ using HoursDouble = std::chrono::duration<double, std::chrono::hours::period>;
 using SecondsDouble = std::chrono::duration<double, std::chrono::seconds::period>;
 using MillisecondsDouble = std::chrono::duration<double, std::chrono::milliseconds::period>;
 
-/**
- * DEPRECATED
- * Use SetMockTime with chrono type
- *
- * @param[in] nMockTimeIn Time in seconds.
- */
-void SetMockTime(int64_t nMockTimeIn);
-
 /** For testing. Set e.g. with the setmocktime rpc, or -mocktime argument */
 void SetMockTime(std::chrono::seconds mock_time_in);
 
@@ -110,9 +102,10 @@ T Now()
     return std::chrono::time_point_cast<typename T::duration>(T::clock::now());
 }
 /**
- * DEPRECATED
- * Use either ClockType::now() or Now<TimePointType>() if a cast is needed.
- * ClockType is
+ * Return the mockable system time (NodeClock, which SetMockTime controls) as a duration since
+ * the epoch, cast to T, e.g. GetTime<std::chrono::seconds>(). This is the accessor for code
+ * that keeps or compares durations since the epoch. Code that keeps a time point uses
+ * ClockType::now(), or Now<TimePointType>() if a cast is needed, where ClockType is
  * - SteadyClock/std::chrono::steady_clock for steady time
  * - SystemClock/std::chrono::system_clock for system time
  * - NodeClock                             for mockable system time

@@ -387,7 +387,7 @@ TestChain100Setup::TestChain100Setup(
     // Quicksilver: the sandbox genesis time is 1750000000 (set in #1); the test
     // mocktime must be >= it, or BlockAssembler-derived block times land >2h past
     // mocktime and CreateNewBlock fails "time-too-new".
-    SetMockTime(1750000000);
+    SetMockTime(std::chrono::seconds{1750000000});
     constexpr std::array<unsigned char, 32> vchKey = {
         {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}};
     coinbaseKey.Set(vchKey.begin(), vchKey.end(), true);

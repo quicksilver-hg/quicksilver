@@ -97,6 +97,7 @@
 #include <QString>
 #include <QStringList>
 #include <QStackedWidget>
+#include <QTabWidget>
 #include <QTest>
 #include <QTextEdit>
 #include <QToolBar>
@@ -2031,7 +2032,9 @@ QString ConsensusBoxProblem(QWidget* dialog, bool ticked)
     if (!natpmp) return QStringLiteral("missing mapPortNatpmp");
     auto* network = dialog->findChild<QWidget*>(QStringLiteral("tabNetwork"));
     if (!network || !network->isAncestorOf(box)) return QStringLiteral("runConsensus is not on tabNetwork");
-    auto* layout = qobject_cast<QVBoxLayout*>(network->layout());
+    // F-722: the Network tab scrolls, as Hardware does, so its rows' layout sits on
+    // the scroll area's contents rather than on the tab itself.
+    auto* layout = network->findChild<QVBoxLayout*>(QStringLiteral("verticalLayout_Network"));
     if (!layout || layout->objectName() != QStringLiteral("verticalLayout_Network")) {
         return QStringLiteral("tabNetwork layout is not verticalLayout_Network");
     }
@@ -2581,6 +2584,117 @@ void AppTests::networkPageOpensWithConsensusOff()
     QTRY_VERIFY(clicked);
     QTRY_VERIFY(!seen_executable.isEmpty());
     QVERIFY(seen_arguments.contains(QStringLiteral("-chain=publictest")));
+}
+
+//! F-722: the Network page's Tor line opens Options on the Network tab, where the
+//! setup steps now live, in one step.
+void AppTests::torSetupPointerOpensOptionsOnNetwork()
+{
+    SavedConsensusGuard keep_off;
+    CloseModalGuard close_modal;
+    QuicksilverGUI* window = consensusOffWindow();
+    QVERIFY(window);
+    window->show();
+    QApplication::processEvents();
+    VaultFrame* frame = window->findChild<VaultFrame*>(QStringLiteral("vaultFrame"));
+    QVERIFY(frame);
+    frame->gotoNetworkPage();
+    auto* stack = window->findChild<QStackedWidget*>(QStringLiteral("vaultFrameStack"));
+    QVERIFY(stack);
+    QWidget* page = stack->currentWidget();
+    QCOMPARE(page->objectName(), QStringLiteral("networkPage"));
+    QVERIFY(QMetaObject::invokeMethod(page, "applyTorSetupAdvice", Q_ARG(bool, false)));
+    auto* open = page->findChild<QPushButton*>(QStringLiteral("openTorSetupButton"));
+    QVERIFY(open);
+    QVERIFY(open->isVisibleTo(page));
+    open->click();
+    auto* dialog = qobject_cast<OptionsDialog*>(QApplication::activeModalWidget());
+    QVERIFY2(dialog, "openTorSetupButton did not open an OptionsDialog");
+    auto* tabs = dialog->findChild<QTabWidget*>(QStringLiteral("tabWidget"));
+    QVERIFY(tabs);
+    QCOMPARE(tabs->currentWidget()->objectName(), QStringLiteral("tabNetwork"));
+    QVERIFY(tabs->currentWidget()->findChild<QLabel*>(QStringLiteral("torSetupSteps")));
+    dialog->reject();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+}
+
+//! F-722: at 500 px tall the rail ran past the window and Network could not be
+//! reached. The rail's destinations scroll, under a brand row that stays put.
+void AppTests::railReachesEveryDestinationWhenShort()
+{
+    QuicksilverGUI* window = consensusOffWindow();
+    QVERIFY(window);
+    const QSize old_size = window->size();
+    struct RestoreSize {
+        QuicksilverGUI* window;
+        QSize size;
+        ~RestoreSize() { window->resize(size); }
+    } restore{window, old_size};
+    // 500 px is the walk's short window. There a vault was open, so the top bar and
+    // the brand cell beside it were taller (about 110 px) than this vault-less
+    // window's; 400 px stands in for that, so the rail is short of its rows here too.
+    for (const int height : {400, 500}) {
+    window->resize(1200, height);
+    window->show();
+    QVERIFY(QTest::qWaitForWindowExposed(window));
+    QApplication::processEvents();
+
+    auto* rail = window->findChild<QToolBar*>(QStringLiteral("primaryCommandRail"));
+    QVERIFY(rail);
+    auto* scroll = window->findChild<QScrollArea*>(QStringLiteral("railScrollArea"));
+    QVERIFY2(scroll, "the rail has no scroll area");
+    QVERIFY(rail->isAncestorOf(scroll));
+    QCOMPARE(scroll->horizontalScrollBarPolicy(), Qt::ScrollBarAlwaysOff);
+    // The brand row stays pinned above the scrolling destinations.
+    QWidget* brand = window->findChild<QWidget*>(QStringLiteral("commandRailBrand"));
+    QVERIFY(brand);
+    QVERIFY(!scroll->isAncestorOf(brand));
+    QCOMPARE(rail->width(), 196);
+
+    for (const char* name : {"homeBootstrapAction", "sendCoinsAction", "receiveCoinsAction", "agentAllotmentAction",
+                             "historyAction", "mineMintAction", "networkAction"}) {
+        QAction* action = window->findChild<QAction*>(QString::fromLatin1(name));
+        QVERIFY2(action, name);
+        QToolButton* button = nullptr;
+        for (QToolButton* candidate : scroll->findChildren<QToolButton*>()) {
+            if (candidate->defaultAction() == action) button = candidate;
+        }
+        QVERIFY2(button, name);
+        scroll->ensureWidgetVisible(button, 0, 0);
+        QApplication::processEvents();
+        QVERIFY2(button->isVisible(), name);
+        const QRect box(button->mapTo(scroll->viewport(), QPoint(0, 0)), button->size());
+        QVERIFY2(scroll->viewport()->rect().contains(box),
+                 qPrintable(QStringLiteral("%1 at %2,%3 %4x%5 outside the %6x%7 viewport").arg(QLatin1String(name)).arg(box.x()).arg(box.y()).arg(box.width()).arg(box.height()).arg(scroll->viewport()->width()).arg(scroll->viewport()->height())));
+        // The viewport itself is inside the window.
+        const QRect viewport_box(scroll->viewport()->mapTo(window, QPoint(0, 0)), scroll->viewport()->size());
+        QVERIFY2(window->rect().contains(viewport_box), name);
+    }
+    }
+    // Checked-state styling still reaches the rows: the sheet selects them as the
+    // rail's tool buttons.
+    auto* scroll = window->findChild<QScrollArea*>(QStringLiteral("railScrollArea"));
+    QAction* network = window->findChild<QAction*>(QStringLiteral("networkAction"));
+    network->trigger();
+    QApplication::processEvents();
+    QVERIFY(network->isChecked());
+    QToolButton* network_row = nullptr;
+    for (QToolButton* candidate : scroll->findChildren<QToolButton*>()) {
+        if (candidate->defaultAction() == network) network_row = candidate;
+    }
+    QVERIFY(network_row);
+    scroll->ensureWidgetVisible(network_row, 0, 0);
+    QApplication::processEvents();
+    const QImage row = network_row->grab().toImage();
+    QCOMPARE(row.pixelColor(QPoint(0, network_row->height() / 2) * row.devicePixelRatio()), QColor(QStringLiteral("#d84b3e")));
+    // At 500 px the rows fit with room below them: that room is the rail's own
+    // colour, not a scroll area's.
+    window->resize(1200, 500);
+    QApplication::processEvents();
+    QCOMPARE(scroll->verticalScrollBar()->maximum(), 0);
+    const QImage rail_image = window->grab().toImage();
+    const QPoint below = scroll->viewport()->mapTo(window, QPoint(scroll->viewport()->width() / 2, scroll->viewport()->height() - 4));
+    QCOMPARE(rail_image.pixelColor(below * rail_image.devicePixelRatio()), QColor(QStringLiteral("#0b0d0f")));
 }
 
 void AppTests::headerHidesTheCurrentPagesButton()

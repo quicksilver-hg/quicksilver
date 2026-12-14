@@ -30,6 +30,7 @@ void RunDiscovery(uint8_t edgebits, QObject* receiver, std::function<void(const 
     }).detach();
 }
 
+namespace {
 QString ReasonClause(const cuckatoo::GpuDevice& device)
 {
     if (device.status == cuckatoo::DeviceStatus::kNoDriver) {
@@ -37,6 +38,7 @@ QString ReasonClause(const cuckatoo::GpuDevice& device)
     }
     return QObject::tr("its driver couldn't run Quicksilver's graphics code.");
 }
+} // namespace
 
 QString RowState(const cuckatoo::GpuDevice& device, RowMode mode, bool ticked)
 {
@@ -113,14 +115,14 @@ SendNote SendNoteFor(const std::optional<cuckatoo::GpuDiscovery>& discovery, boo
 {
     if (sandbox) return {QObject::tr("Sandbox transfers use quick built-in preparation and do not need graphics acceleration."), false};
     if (!discovery) return {QObject::tr("Checking this computer's graphics cards…"), false};
-    const QString timing{QObject::tr("Preparing a transfer usually takes one to two minutes, but the search is random: some transfers finish in seconds and some run past five minutes. You can stop the work at any time.")};
+    const QString stop{QObject::tr("You can stop the work at any time.")};
     const QString display{QObject::tr("Your screen may respond slowly while transfers are being prepared.")};
     switch (discovery->situation) {
     case cuckatoo::GpuSituation::kReady: {
         const int count{static_cast<int>(discovery->selection.use.size())};
         const QString ready{count == 1 ? QObject::tr("Graphics acceleration is ready (1 card).")
                                        : QObject::tr("Graphics acceleration is ready (%1 cards).").arg(count)};
-        return {ready + QLatin1Char(' ') + timing + QLatin1Char(' ') + display, false};
+        return {ready + QLatin1Char(' ') + stop + QLatin1Char(' ') + display, false};
     }
     case cuckatoo::GpuSituation::kPartial: {
         const int used{static_cast<int>(discovery->selection.use.size())};
@@ -135,7 +137,7 @@ SendNote SendNoteFor(const std::optional<cuckatoo::GpuDiscovery>& discovery, boo
             reason = QObject::tr("it wasn't found.");
         }
         return {QObject::tr("Using %1 of %2 graphics cards. %3 can't be used: %4 See Settings.").arg(used).arg(total).arg(name, reason)
-                    + QLatin1Char(' ') + timing + QLatin1Char(' ') + display, false};
+                    + QLatin1Char(' ') + stop + QLatin1Char(' ') + display, false};
     }
     case cuckatoo::GpuSituation::kCpuChosen:
         return {QObject::tr("Graphics cards are turned off in Settings, so this computer's processor will prepare transfers. This may take many minutes."), true};

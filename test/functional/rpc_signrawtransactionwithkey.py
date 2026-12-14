@@ -11,10 +11,10 @@ from test_framework.messages import (
 from test_framework.blocktools import COINBASE_MATURITY
 from test_framework.address import (
     address_to_scriptpubkey,
-    p2a,
     script_to_p2sh,
     script_to_p2wsh,
 )
+from test_framework.descriptors import descsum_create
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.txpow import prove_raw_tx_pow
 from test_framework.util import (
@@ -24,6 +24,7 @@ from test_framework.util import (
 from test_framework.script_util import (
     key_to_p2pk_script,
     key_to_p2pkh_script,
+    keys_to_multisig_script,
     script_to_p2wsh_script,
 )
 from test_framework.vault import (
@@ -53,9 +54,19 @@ class SignRawTransactionWithKeyTest(QuicksilverTestFramework):
         self.extra_args = [["-txpownocycle=1"]]
 
     def send_to_address(self, addr, amount):
+        # The relay pool takes no P2WSH or P2SH output (F-677), so the funding is mined directly.
         script_pub_key = address_to_scriptpubkey(addr)
-        tx = self.vault.send_to(from_node=self.nodes[0], scriptPubKey=script_pub_key, amount=int(amount * COIN))
+        tx = self.vault.create_to(scriptPubKey=script_pub_key, amount=int(amount * COIN))
+        self.generateblock(self.nodes[0], self.vault.get_address(), [tx["hex"]])
+        self.vault.scan_tx(self.nodes[0].decoderawtransaction(tx["hex"]))
         return tx["txid"], tx["sent_vout"]
+
+    @staticmethod
+    def multisig_p2wsh(required, pubkeys):
+        """A P2WSH multisig output: its witness script, address and descriptor (createmultisig is gone, F-677)."""
+        witness_script = keys_to_multisig_script(pubkeys, k=required).hex()
+        descriptor = descsum_create(f"wsh(multi({required},{','.join(pk.hex() for pk in pubkeys)}))")
+        return {"address": script_to_p2wsh(witness_script), "redeem_script": witness_script, "descriptor": descriptor}
 
     def assert_signing_completed_successfully(self, signed_tx):
         assert 'errors' not in signed_tx
@@ -80,9 +91,8 @@ class SignRawTransactionWithKeyTest(QuicksilverTestFramework):
         self.log.info("Test signing transaction to native witness-script addresses without vault")
         # Create a new native witness-script 1-of-1 multisig address:
         embedded_privkey, embedded_pubkey = generate_keypair(wif=True)
-        p2wsh_address = self.nodes[0].createmultisig(1, [embedded_pubkey.hex()])
+        p2wsh_address = self.multisig_p2wsh(1, [embedded_pubkey])
         self.send_to_address(p2wsh_address["address"], Decimal("0.999"))
-        self.generate(self.nodes[0], 1)
         # Get the UTXO info from scantxoutset
         unspent_output = self.nodes[0].scantxoutset('start', [p2wsh_address['descriptor']])['unspents'][0]
         spk = script_to_p2wsh_script(p2wsh_address['redeem_script']).hex()
@@ -96,19 +106,6 @@ class SignRawTransactionWithKeyTest(QuicksilverTestFramework):
         # Now test with P2PKH and P2PK scripts as the witnessScript
         for tx_type in ['P2PKH', 'P2PK']:  # these tests are order-independent
             self.verify_txn_with_witness_script(tx_type)
-
-    def keyless_signing_test(self):
-        self.log.info("Test that keyless 'signing' of pay-to-anchor input succeeds")
-        [txid, vout] = self.send_to_address(p2a(), Decimal("0.999"))
-        spending_tx = self.nodes[0].createrawtransaction(
-            [{"txid": txid, "vout": vout}],
-            [{getnewdestination()[2]: Decimal("0.999")}])
-        spending_tx = prove_raw_tx_pow(spending_tx, self.nodes[0])
-        spending_tx_signed = self.nodes[0].signrawtransactionwithkey(spending_tx, [], [])
-        self.assert_signing_completed_successfully(spending_tx_signed)
-        assert self.nodes[0].testrelaypoolaccept([spending_tx_signed["hex"]])[0]["allowed"]
-        # 'signing' a P2A prevout is a no-op, so signed and unsigned txs shouldn't differ
-        assert_equal(spending_tx, spending_tx_signed["hex"])
 
     def verify_txn_with_witness_script(self, tx_type):
         self.log.info("Test with a {} script as the witnessScript".format(tx_type))
@@ -165,11 +162,11 @@ class SignRawTransactionWithKeyTest(QuicksilverTestFramework):
         node = self.nodes[0]
         key_a = generate_keypair(wif=True)
         key_b = generate_keypair(wif=True)
-        multisig = node.createmultisig(2, [key_a[1].hex(), key_b[1].hex()], "bech32")
+        multisig = self.multisig_p2wsh(2, [key_a[1], key_b[1]])
         output_script = address_to_scriptpubkey(multisig["address"])
         amount = Decimal("1.25")
-        funding = self.vault.send_to(from_node=node, scriptPubKey=output_script, amount=int(amount * COIN))
-        self.generate(node, 1)
+        txid, vout = self.send_to_address(multisig["address"], amount)
+        funding = {"txid": txid, "sent_vout": vout}
 
         prevout = {
             "txid": funding["txid"],
@@ -198,7 +195,6 @@ class SignRawTransactionWithKeyTest(QuicksilverTestFramework):
         self.successful_signing_test()
         self.witness_script_test()
         self.wrapped_witness_rejection_test()
-        self.keyless_signing_test()
         self.invalid_sighashtype_test()
         self.invalid_private_key_and_tx()
         self.combine_partial_multisig_transactions()

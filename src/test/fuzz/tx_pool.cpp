@@ -109,7 +109,7 @@ void MockTime(FuzzedDataProvider& fuzzed_data_provider, const Chainstate& chains
     const auto time = ConsumeTime(fuzzed_data_provider,
                                   chainstate.m_chain.Tip()->GetMedianTimePast() + 1,
                                   std::numeric_limits<decltype(chainstate.m_chain.Tip()->nTime)>::max());
-    SetMockTime(time);
+    SetMockTime(std::chrono::seconds{time});
 }
 
 std::unique_ptr<CTxRelayPool> MakeRelayPool(FuzzedDataProvider& fuzzed_data_provider, const NodeContext& node)

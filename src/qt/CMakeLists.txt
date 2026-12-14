@@ -179,6 +179,8 @@ if(ENABLE_VAULT)
       sendcoinsentry.h
       signverifymessagedialog.cpp
       signverifymessagedialog.h
+      torsetupadvice.cpp
+      torsetupadvice.h
       transactiondesc.cpp
       transactiondesc.h
       transactiondescdialog.cpp

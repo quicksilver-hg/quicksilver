@@ -18,8 +18,10 @@
 #include <util/fs.h>
 
 #include <fstream>
+#include <functional>
 #include <optional>
 
+#include <QApplication>
 #include <QCheckBox>
 #include <QDialogButtonBox>
 #include <QPushButton>
@@ -724,6 +726,169 @@ void IntroTests::firstRunQuestionComesFromTheSavedDataDirSetting()
     QVERIFY(shown_unconfigured);
     QVERIFY(!accepted_unconfigured);
     QVERIFY(!wrote_setting);
+}
+
+namespace {
+//! A desktop that has been set up on main, for the duration of one test: strDataDir names
+//! an existing folder, fReset is unset, main's Consensus question is answered, -datadir
+//! is not given. Everything it changes is put back when it goes out of scope.
+class SetUpDesktop
+{
+public:
+    QTemporaryDir temp;
+    fs::path configured;
+    QSettings settings;
+    QSettings main_network{QSettings::defaultFormat(), QSettings::UserScope, QStringLiteral(QAPP_ORG_NAME), QStringLiteral(QAPP_APP_NAME_DEFAULT)};
+
+    SetUpDesktop()
+        : configured{GUIUtil::QStringToPath(temp.path()) / "configured"},
+          m_saved_datadir_setting{settings.value("strDataDir")},
+          m_saved_reset{settings.value("fReset")},
+          m_saved_choice_made{main_network.value(QLatin1String(CONSENSUS_CHOICE_MADE_SETTING))},
+          m_saved_datadir_arg{gArgs.GetArg("-datadir")},
+          m_saved_chain{Params().GetChainType()}
+    {
+        fs::create_directories(configured);
+        settings.setValue("strDataDir", GUIUtil::PathToQString(configured));
+        settings.remove("fReset");
+        settings.sync();
+        main_network.setValue(QLatin1String(CONSENSUS_CHOICE_MADE_SETTING), true);
+        main_network.sync();
+        gArgs.ForceSetArg("-datadir", "");
+    }
+    ~SetUpDesktop()
+    {
+        gArgs.LockSettings([](common::Settings& s) {
+            s.forced_settings.erase("choosedatadir");
+            s.forced_settings.erase("resetguisettings");
+        });
+        SelectParams(m_saved_chain);
+        if (m_saved_datadir_arg) gArgs.ForceSetArg("-datadir", *m_saved_datadir_arg);
+        else gArgs.LockSettings([](common::Settings& s) { s.forced_settings.erase("datadir"); });
+        if (m_saved_datadir_setting.isValid()) settings.setValue("strDataDir", m_saved_datadir_setting);
+        else settings.remove("strDataDir");
+        if (m_saved_reset.isValid()) settings.setValue("fReset", m_saved_reset);
+        else settings.remove("fReset");
+        if (m_saved_choice_made.isValid()) main_network.setValue(QLatin1String(CONSENSUS_CHOICE_MADE_SETTING), m_saved_choice_made);
+        else main_network.remove(QLatin1String(CONSENSUS_CHOICE_MADE_SETTING));
+    }
+
+    //! The outcome of one showIfNeeded call whose dialog, if it opens, `answer` closes.
+    struct Run {
+        bool shown{false};
+        bool accepted{false};
+        //! What the dialog showed: folder editable, Consensus offered. Empty when not shown.
+        QString dialog;
+        std::optional<bool> consensus_choice;
+    };
+    Run run(const std::function<void(Intro&)>& answer)
+    {
+        Run result;
+        QTimer driver;
+        QObject::connect(&driver, &QTimer::timeout, [&] {
+            if (auto* intro = qobject_cast<Intro*>(QApplication::activeModalWidget())) {
+                const auto* path = intro->findChild<QLineEdit*>(QStringLiteral("dataDirectory"));
+                const auto* consensus = intro->findChild<QCheckBox*>(QStringLiteral("consensus"));
+                result.dialog = QStringLiteral("folder=%1 consensus=%2")
+                                    .arg(path && path->isEnabled())
+                                    .arg(consensus && consensus->isVisibleTo(intro));
+                answer(*intro);
+            }
+        });
+        driver.start(10);
+        std::optional<int64_t> prune;
+        result.accepted = Intro::showIfNeeded(result.shown, prune, result.consensus_choice);
+        driver.stop();
+        settings.sync();
+        return result;
+    }
+
+private:
+    const QVariant m_saved_datadir_setting;
+    const QVariant m_saved_reset;
+    const QVariant m_saved_choice_made;
+    const std::optional<std::string> m_saved_datadir_arg;
+    const ChainType m_saved_chain;
+};
+} // namespace
+
+//! S0292-C-04 (remainder): on a desktop that has been set up, three things still open the
+//! dialog: -choosedatadir, fReset in the settings, and -resetguisettings. Each is checked
+//! against the same set-up desktop, which on its own opens nothing; a cancelled dialog
+//! ends start-up and writes nothing.
+void IntroTests::overridesReopenTheDialogOnASetUpDesktop()
+{
+    SetUpDesktop desktop;
+    QVERIFY(desktop.temp.isValid());
+    const QString configured{GUIUtil::PathToQString(desktop.configured)};
+    const auto cancel = [](Intro& intro) { intro.reject(); };
+
+    const SetUpDesktop::Run plain{desktop.run(cancel)};
+    QVERIFY(!plain.shown);
+    QVERIFY(plain.accepted);
+
+    // -choosedatadir: the folder can be changed; main's answered question is not asked.
+    gArgs.ForceSetArg("-choosedatadir", "1");
+    const SetUpDesktop::Run choose{desktop.run(cancel)};
+    gArgs.LockSettings([](common::Settings& s) { s.forced_settings.erase("choosedatadir"); });
+    QVERIFY(choose.shown);
+    QVERIFY(!choose.accepted);
+    QCOMPARE(choose.dialog, QStringLiteral("folder=1 consensus=0"));
+    QCOMPARE(choose.consensus_choice, std::nullopt);
+
+    // fReset, written by "Reset options": the folder stays locked to the one in use.
+    desktop.settings.setValue("fReset", true);
+    const SetUpDesktop::Run reset{desktop.run(cancel)};
+    QVERIFY(reset.shown);
+    QVERIFY(!reset.accepted);
+    QCOMPARE(reset.dialog, QStringLiteral("folder=0 consensus=0"));
+    // Cancelled: the request stands for the next start.
+    QVERIFY(desktop.settings.value("fReset").toBool());
+    desktop.settings.remove("fReset");
+
+    // -resetguisettings clears the network's settings, its answer with them, so the
+    // Consensus question is asked again.
+    gArgs.ForceSetArg("-resetguisettings", "1");
+    const SetUpDesktop::Run reset_gui{desktop.run(cancel)};
+    gArgs.LockSettings([](common::Settings& s) { s.forced_settings.erase("resetguisettings"); });
+    QVERIFY(reset_gui.shown);
+    QVERIFY(!reset_gui.accepted);
+    QCOMPARE(reset_gui.dialog, QStringLiteral("folder=0 consensus=1"));
+
+    // None of the cancelled dialogs moved the folder.
+    QCOMPARE(desktop.settings.value("strDataDir").toString(), configured);
+    QVERIFY(!desktop.settings.contains("fReset"));
+}
+
+//! S0292-C-04 (remainder): accepting the dialog saves the folder it names as strDataDir,
+//! creates it with its vaults folder, and clears a pending fReset.
+void IntroTests::acceptSavesTheFolderAndClearsTheResetRequest()
+{
+    SetUpDesktop desktop;
+    QVERIFY(desktop.temp.isValid());
+    const fs::path chosen{GUIUtil::QStringToPath(desktop.temp.path()) / "chosen" / "data"};
+
+    // fReset alone: the folder in use is kept, and the request is cleared.
+    desktop.settings.setValue("fReset", true);
+    const SetUpDesktop::Run kept{desktop.run([](Intro& intro) { intro.accept(); })};
+    QVERIFY(kept.shown);
+    QVERIFY(kept.accepted);
+    QCOMPARE(desktop.settings.value("strDataDir").toString(), GUIUtil::PathToQString(desktop.configured));
+    QVERIFY(desktop.settings.contains("fReset") && !desktop.settings.value("fReset").toBool());
+
+    // -choosedatadir with a new folder: saved, and created with its vaults folder.
+    desktop.settings.setValue("fReset", true);
+    gArgs.ForceSetArg("-choosedatadir", "1");
+    const SetUpDesktop::Run moved{desktop.run([&](Intro& intro) {
+        intro.setDataDirectory(GUIUtil::PathToQString(chosen));
+        intro.accept();
+    })};
+    QVERIFY(moved.shown);
+    QVERIFY(moved.accepted);
+    QCOMPARE(desktop.settings.value("strDataDir").toString(), GUIUtil::PathToQString(chosen));
+    QVERIFY(desktop.settings.contains("fReset") && !desktop.settings.value("fReset").toBool());
+    QVERIFY(fs::is_directory(chosen));
+    QVERIFY(fs::is_directory(chosen / "vaults"));
 }
 
 //! S0225-C-06: -prune given to this run locks the box, so no choice is made in the

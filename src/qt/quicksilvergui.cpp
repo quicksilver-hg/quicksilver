@@ -27,6 +27,7 @@
 #ifdef ENABLE_VAULT
 #include <qt/vaultcontroller.h>
 #include <logging.h>
+#include <qt/transactiontablemodel.h>
 #include <qt/vaultframe.h>
 #include <qt/vaultmodel.h>
 #include <qt/vaultview.h>
@@ -167,6 +168,9 @@ QuicksilverGUI::QuicksilverGUI(interfaces::Node& node, const PlatformStyle *_pla
         connect(vaultFrame, &VaultFrame::miningRequested, this, &QuicksilverGUI::gotoMineMintPage);
         connect(vaultFrame, &VaultFrame::solverSettingsRequested, this, [this] {
             openOptionsDialogWithTab(OptionsDialog::TAB_HARDWARE);
+        });
+        connect(vaultFrame, &VaultFrame::torSetupRequested, this, [this] {
+            openOptionsDialogWithTab(OptionsDialog::TAB_NETWORK);
         });
         content_scroll->setWidget(vaultFrame);
         createBenchChrome(content_scroll);
@@ -316,7 +320,9 @@ public:
     }
 
     QSize sizeHint() const override { return {RAIL_WIDTH - 1, ROW_HEIGHT}; }
-    QSize minimumSizeHint() const override { return sizeHint(); }
+    //! The rail's scroll area gives the rows its viewport's width, which is narrower
+    //! while its scroll bar shows; the row paints its own icon and label at the left.
+    QSize minimumSizeHint() const override { return {0, ROW_HEIGHT}; }
 
     static constexpr int RAIL_WIDTH{196};
     static constexpr int ROW_HEIGHT{38};
@@ -423,7 +429,7 @@ void QuicksilverGUI::createActions()
 
     agentAllotmentAction = new QAction(RailIcon(platformStyle, QStringLiteral(":/icons/agent")), tr("&Agents"), this);
     agentAllotmentAction->setObjectName(QStringLiteral("agentAllotmentAction"));
-    agentAllotmentAction->setStatusTip(tr("Fund and review co-signed agent allotments"));
+    agentAllotmentAction->setStatusTip(tr("Create and fund agent allotments"));
     agentAllotmentAction->setToolTip(agentAllotmentAction->statusTip());
     agentAllotmentAction->setCheckable(true);
     agentAllotmentAction->setShortcut(QKeySequence(QStringLiteral("Alt+5")));
@@ -535,9 +541,9 @@ void QuicksilverGUI::createActions()
     showHelpMessageAction->setMenuRole(QAction::NoRole);
     showHelpMessageAction->setStatusTip(tr("Show the %1 help message to get a list with possible Quicksilver command-line options").arg(CLIENT_NAME));
 
-    m_mask_values_action = new QAction(tr("&Mask values"), this);
+    m_mask_values_action = new QAction(tr("&Hide balance"), this);
     m_mask_values_action->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_M));
-    m_mask_values_action->setStatusTip(tr("Mask the amounts shown in this window"));
+    m_mask_values_action->setStatusTip(tr("Mask this vault's balances."));
     m_mask_values_action->setCheckable(true);
 
     connect(quitAction, &QAction::triggered, this, &QuicksilverGUI::quitRequested);
@@ -583,7 +589,6 @@ void QuicksilverGUI::createActions()
                 connect(action, &QAction::triggered, [this, path] {
                     auto activity = new OpenVaultActivity(m_vault_controller, this);
                     connect(activity, &OpenVaultActivity::opened, this, &QuicksilverGUI::setCurrentVault, Qt::QueuedConnection);
-                    connect(activity, &OpenVaultActivity::opened, rpcConsole, &RPCConsole::setCurrentVault, Qt::QueuedConnection);
                     activity->open(path);
                 });
             }
@@ -612,7 +617,6 @@ void QuicksilverGUI::createActions()
                         if (!self || !ok || vault_name.isEmpty()) return;
                         auto activity = new RestoreVaultActivity(self->m_vault_controller, self);
                         connect(activity, &RestoreVaultActivity::restored, self, &QuicksilverGUI::setCurrentVault, Qt::QueuedConnection);
-                        connect(activity, &RestoreVaultActivity::restored, self->rpcConsole, &RPCConsole::setCurrentVault, Qt::QueuedConnection);
                         auto backup_file_path = fs::PathFromString(backup_file.toStdString());
                         activity->restore(backup_file_path, vault_name.toStdString());
                     });
@@ -749,17 +753,34 @@ void QuicksilverGUI::createToolBars()
         brand_layout->addWidget(brand_title, 1, Qt::AlignVCenter);
         toolbar->addWidget(brand);
 
-        auto* section_label = new QLabel(tr("Navigation").toUpper(), toolbar);
+        // The destinations scroll under the pinned brand cell. A QToolBar has no
+        // scrolling of its own: in a window shorter than its rows it hid the last
+        // ones (Mine / Mint, Network) behind its extension button (F-722).
+        auto* rail_scroll = new QScrollArea(toolbar);
+        rail_scroll->setObjectName(QStringLiteral("railScrollArea"));
+        rail_scroll->setFrameShape(QFrame::NoFrame);
+        rail_scroll->setWidgetResizable(true);
+        rail_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        rail_scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        rail_scroll->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
+        auto* rail_rows = new QWidget(rail_scroll);
+        rail_rows->setObjectName(QStringLiteral("railScrollContents"));
+        auto* rail_layout = new QVBoxLayout(rail_rows);
+        rail_layout->setContentsMargins(0, 0, 0, 0);
+        // The sheet's toolbar spacing, which used to separate these rows.
+        rail_layout->setSpacing(toolbar->style()->pixelMetric(QStyle::PM_ToolBarItemSpacing, nullptr, toolbar));
+
+        auto* section_label = new QLabel(tr("Navigation").toUpper(), rail_rows);
         section_label->setObjectName(QStringLiteral("commandRailSectionLabel"));
         QFont section_font = section_label->font();
         section_font.setLetterSpacing(QFont::AbsoluteSpacing, 1.5);
         section_label->setFont(section_font);
-        toolbar->addWidget(section_label);
+        rail_layout->addWidget(section_label);
 
-        const auto add_navigation_action = [toolbar](QAction* action) {
-            auto* row = new RailButton(toolbar);
+        const auto add_navigation_action = [rail_rows, rail_layout](QAction* action) {
+            auto* row = new RailButton(rail_rows);
             row->setDefaultAction(action);
-            toolbar->addWidget(row);
+            rail_layout->addWidget(row);
         };
         add_navigation_action(overviewAction);
         add_navigation_action(sendCoinsAction);
@@ -768,6 +789,9 @@ void QuicksilverGUI::createToolBars()
         add_navigation_action(historyAction);
         add_navigation_action(mineMintAction);
         add_navigation_action(networkAction);
+        rail_layout->addStretch(1);
+        rail_scroll->setWidget(rail_rows);
+        toolbar->addWidget(rail_scroll);
         overviewAction->setChecked(true);
         const auto track_page = [this](QAction* action) {
             connect(action, &QAction::toggled, this, [this](bool checked) {
@@ -782,26 +806,6 @@ void QuicksilverGUI::createToolBars()
         track_page(mineMintAction);
         track_page(networkAction);
         refreshBenchChrome();
-
-#ifdef ENABLE_VAULT
-        QWidget *spacer = new QWidget();
-        spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-        toolbar->addWidget(spacer);
-
-        m_vault_selector = new QComboBox();
-        m_vault_selector->setSizeAdjustPolicy(QComboBox::AdjustToContents);
-        connect(m_vault_selector, qOverload<int>(&QComboBox::currentIndexChanged), this, &QuicksilverGUI::setCurrentVaultBySelectorIndex);
-
-        m_vault_selector_label = new QLabel();
-        m_vault_selector_label->setText(tr("Vault:") + " ");
-        m_vault_selector_label->setBuddy(m_vault_selector);
-
-        m_vault_selector_label_action = appToolBar->addWidget(m_vault_selector_label);
-        m_vault_selector_action = appToolBar->addWidget(m_vault_selector);
-
-        m_vault_selector_label_action->setVisible(false);
-        m_vault_selector_action->setVisible(false);
-#endif
     }
 }
 
@@ -819,12 +823,36 @@ void QuicksilverGUI::createBenchChrome(QWidget* content)
     top_box->setSpacing(6);
 
     // The breadcrumb sits above the ticker, as in the concept.
+    auto* crumb_row = new QHBoxLayout;
+    crumb_row->setSpacing(6);
+    top_box->addLayout(crumb_row);
+
+#ifdef ENABLE_VAULT
+    // With more than one vault loaded, the vault selector takes the vault name's place in the
+    // breadcrumb, beside the balances it switches (F-729). It stays hidden until a second vault loads.
+    m_vault_selector = new QComboBox(m_bench_top_bar);
+    m_vault_selector->setObjectName(QStringLiteral("benchVaultSelector"));
+    m_vault_selector->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    connect(m_vault_selector, qOverload<int>(&QComboBox::currentIndexChanged), this, &QuicksilverGUI::setCurrentVaultBySelectorIndex);
+
+    m_vault_selector_label = new QLabel(m_bench_top_bar);
+    m_vault_selector_label->setObjectName(QStringLiteral("benchVaultSelectorLabel"));
+    m_vault_selector_label->setText(tr("VAULT:"));
+    m_vault_selector_label->setBuddy(m_vault_selector);
+
+    m_vault_selector_label->hide();
+    m_vault_selector->hide();
+    crumb_row->addWidget(m_vault_selector_label, 0, Qt::AlignVCenter);
+    crumb_row->addWidget(m_vault_selector, 0, Qt::AlignVCenter);
+#endif
+
     m_bench_breadcrumb = new QLabel(m_bench_top_bar);
     m_bench_breadcrumb->setObjectName(QStringLiteral("benchBreadcrumb"));
     QFont crumb_font = m_bench_breadcrumb->font();
     crumb_font.setLetterSpacing(QFont::AbsoluteSpacing, 1.0);
     m_bench_breadcrumb->setFont(crumb_font);
-    top_box->addWidget(m_bench_breadcrumb);
+    crumb_row->addWidget(m_bench_breadcrumb, 0, Qt::AlignVCenter);
+    crumb_row->addStretch(1);
 
     auto* bar = new QHBoxLayout;
     bar->setSpacing(18);
@@ -926,7 +954,15 @@ void QuicksilverGUI::refreshBenchChrome()
         }
     }
 #endif
-    m_bench_breadcrumb->setText((vault_name + QStringLiteral(" / ") + page).toUpper());
+#ifdef ENABLE_VAULT
+    // When the vault selector is shown it names the vault, and the breadcrumb continues from it.
+    if (m_vault_selector && !m_vault_selector->isHidden()) {
+        m_bench_breadcrumb->setText((QStringLiteral("/ ") + page).toUpper());
+    } else
+#endif
+    {
+        m_bench_breadcrumb->setText((vault_name + QStringLiteral(" / ") + page).toUpper());
+    }
     refreshTicker();
     refreshStatusStrip();
     // The command that opens the page you're already on is not a command.
@@ -1226,8 +1262,8 @@ void QuicksilverGUI::addVault(VaultModel* vaultModel)
     if (m_vault_selector->count() == 0) {
         setVaultActionsEnabled(true);
     } else if (m_vault_selector->count() == 1) {
-        m_vault_selector_label_action->setVisible(true);
-        m_vault_selector_action->setVisible(true);
+        m_vault_selector_label->setVisible(true);
+        m_vault_selector->setVisible(true);
     }
 
     connect(vault_view, &VaultView::coinsSent, this, &QuicksilverGUI::gotoHistoryPage);
@@ -1245,6 +1281,8 @@ void QuicksilverGUI::addVault(VaultModel* vaultModel)
     enableHistoryAction(privacy);
     const QString display_name = vaultModel->getDisplayName();
     m_vault_selector->addItem(display_name, QVariant::fromValue(vaultModel));
+    // A second vault shows the selector, which takes the vault name's place in the breadcrumb.
+    refreshBenchChrome();
 }
 
 void QuicksilverGUI::removeVault(VaultModel* vaultModel)
@@ -1259,10 +1297,14 @@ void QuicksilverGUI::removeVault(VaultModel* vaultModel)
         setVaultActionsEnabled(false);
         overviewAction->setChecked(true);
     } else if (m_vault_selector->count() == 1) {
-        m_vault_selector_label_action->setVisible(false);
-        m_vault_selector_action->setVisible(false);
+        m_vault_selector_label->setVisible(false);
+        m_vault_selector->setVisible(false);
     }
     rpcConsole->removeVault(vaultModel);
+    // Keep the console on the vault this window shows, whichever vault the console had picked (F-728).
+    if (VaultModel* current = m_vault_selector->currentData().value<VaultModel*>()) {
+        rpcConsole->setCurrentVault(current);
+    }
     vaultFrame->removeVault(vaultModel);
     updateWindowTitle();
     refreshBenchChrome();
@@ -1272,6 +1314,8 @@ void QuicksilverGUI::setCurrentVault(VaultModel* vault_model)
 {
     if (!vaultFrame || !m_vault_controller) return;
     vaultFrame->setCurrentVault(vault_model);
+    // The console sends vault commands to the vault this window shows (F-728).
+    rpcConsole->setCurrentVault(vault_model);
     for (int index = 0; index < m_vault_selector->count(); ++index) {
         if (m_vault_selector->itemData(index).value<VaultModel*>() == vault_model) {
             m_vault_selector->setCurrentIndex(index);
@@ -1341,7 +1385,7 @@ void QuicksilverGUI::setVaultActionsEnabled(bool enabled)
     m_close_vault_action->setEnabled(enabled);
     m_close_all_vaults_action->setEnabled(enabled);
 #ifdef ENABLE_VAULT
-    // The flag only says a vault is open. Mask values decides the Ledger and the encryption state decides Encrypt
+    // The flag only says a vault is open. Hide balance decides the Ledger and the encryption state decides Encrypt
     // Vault and Change Passphrase, so apply those rules again rather than leave the flag's answer standing.
     if (enabled && vaultFrame && vaultFrame->currentVaultModel()) {
         // Not enableHistoryAction: that also leaves an open Ledger page, which this resync must not do.
@@ -1802,7 +1846,6 @@ void QuicksilverGUI::createVault()
     }
     auto activity = new CreateVaultActivity(getVaultController(), this);
     connect(activity, &CreateVaultActivity::created, this, &QuicksilverGUI::setCurrentVault);
-    connect(activity, &CreateVaultActivity::created, rpcConsole, &RPCConsole::setCurrentVault);
     activity->create();
 #endif // ENABLE_VAULT
 }
@@ -1960,19 +2003,24 @@ void QuicksilverGUI::incomingTransaction(const QString& date, QuicksilverUnit un
     }
     if (!decision.notify_transaction) return;
 
-    // On new transaction, make an info balloon
+    // On new transaction, make an info balloon. With Hide balance on, it is
+    // masked as the ledger is: the amount's digits and sign and the type, and
+    // a title that does not say which way the amount went (S0226-A-05).
+    const bool hidden = isPrivacyModeActivated();
+    const QString amount_text = hidden ? TransactionTableModel::signedAmount(unit, amount, /*privacy=*/true)
+                                       : QuicksilverUnits::formatWithUnit(unit, amount, true);
     QString msg = tr("Date: %1\n").arg(date) +
-                  tr("Amount: %1\n").arg(QuicksilverUnits::formatWithUnit(unit, amount, true));
+                  tr("Amount: %1\n").arg(amount_text);
     if (m_node.vaultLoader().getVaults().size() > 1 && !vaultName.isEmpty()) {
         msg += tr("Vault: %1\n").arg(vaultName);
     }
-    msg += tr("Type: %1\n").arg(type);
+    msg += tr("Type: %1\n").arg(hidden ? TransactionTableModel::maskedTypeWord() : type);
     if (!label.isEmpty())
         msg += tr("Label: %1\n").arg(label);
     else if (!address.isEmpty())
         msg += tr("Address: %1\n").arg(address);
-    message((amount)<0 ? tr("Sent transaction") : tr("Incoming transaction"),
-             msg, CClientUIInterface::MSG_INFORMATION);
+    const QString title = hidden ? tr("New transaction") : amount < 0 ? tr("Sent transaction") : tr("Incoming transaction");
+    message(title, msg, CClientUIInterface::MSG_INFORMATION);
 }
 
 QString QuicksilverGUI::transactionSummaryTitle()

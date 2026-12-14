@@ -372,18 +372,18 @@ BOOST_FIXTURE_TEST_CASE(mined_order_is_reverse_of_eviction_order, TestChain100Se
     options.test_block_validity = false;
     const auto tmpl = node::BlockAssembler{m_node.chainman->ActiveChainstate(), &pool, options}.CreateNewBlock();
     BOOST_REQUIRE(tmpl);
-    std::vector<uint256> mined_order;
+    std::vector<Txid> mined_order;
     for (size_t i = 1; i < tmpl->block.vtx.size(); ++i) {
         mined_order.push_back(tmpl->block.vtx[i]->GetHash());
     }
     BOOST_REQUIRE_EQUAL(mined_order.size(), txs.size());
 
     // Eviction order: trim one tx at a time, recording each removed txid.
-    std::vector<uint256> eviction_order;
+    std::vector<Txid> eviction_order;
     {
         LOCK2(cs_main, pool.cs);
         while (pool.size() > 0) {
-            std::set<uint256> before;
+            std::set<Txid> before;
             for (const auto& e : pool.mapTx) before.insert(e.GetTx().GetHash());
             pool.TrimToSize(pool.DynamicMemoryUsage() - 1);
             // Identical-size independent txs: exactly one removed per call.

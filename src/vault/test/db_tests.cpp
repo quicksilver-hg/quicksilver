@@ -171,6 +171,36 @@ BOOST_AUTO_TEST_CASE(db_cursor_prefix_byte_test)
     }
 }
 
+// S0205-C-05: ErasePrefix on raw byte prefixes, the same keys as the cursor test
+// above. The serialized-string test below cannot reach a prefix that is a true
+// byte prefix of a longer key, or one that begins with \xff.
+BOOST_AUTO_TEST_CASE(erase_prefix_byte_test)
+{
+    const MockableData::value_type
+        e{StringData(""), StringData("e")},
+        p{StringData("prefix"), StringData("p")},
+        ps{StringData("prefixsuffix"), StringData("ps")},
+        f{StringData("\xff"), StringData("f")},
+        fs{StringData("\xffsuffix"), StringData("fs")},
+        ff{StringData("\xff\xff"), StringData("ff")},
+        ffs{StringData("\xff\xffsuffix"), StringData("ffs")};
+    for (const auto& database : TestDatabases(m_path_root)) {
+        std::unique_ptr<DatabaseBatch> batch = database->MakeBatch();
+        for (const auto& [k, v] : {e, p, ps, f, fs, ff, ffs}) {
+            batch->Write(Span{k}, Span{v});
+        }
+
+        BOOST_CHECK(batch->ErasePrefix(StringBytes("\xff\xff")));
+        CheckPrefix(*batch, StringBytes(""), {e, p, ps, f, fs});
+        BOOST_CHECK(batch->ErasePrefix(StringBytes("prefix")));
+        CheckPrefix(*batch, StringBytes(""), {e, f, fs});
+        BOOST_CHECK(batch->ErasePrefix(StringBytes("\xff")));
+        CheckPrefix(*batch, StringBytes(""), {e});
+        batch.reset();
+        database->Close();
+    }
+}
+
 BOOST_AUTO_TEST_CASE(db_availability_after_write_error)
 {
     // Ensures the database remains accessible without deadlocking after a write error.

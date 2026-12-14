@@ -29,7 +29,10 @@ namespace agent {
 namespace {
 
 constexpr uint32_t ALLOTMENT_RECEIPT_STORE_MAGIC{0x47525351}; // "QSRG" in little-endian streams.
-constexpr uint32_t ALLOTMENT_RECEIPT_STORE_VERSION{3};
+//! Version 4 adds the pending-spend list (F-662). Versions 1-3 still load: v3 is what
+//! mainnet agents up to 0.1.x write. An older agent refuses a v4 store (bad-version)
+//! instead of misreading it.
+constexpr uint32_t ALLOTMENT_RECEIPT_STORE_VERSION{4};
 constexpr uint32_t ALLOTMENT_RECEIPT_STORE_MIN_VERSION{1};
 constexpr size_t MAX_PAYMENT_RECEIPT_FILE_SIZE{1'000'000};
 
@@ -87,6 +90,21 @@ AllotmentStoreResult WriteReceiptStoreFile(const AllotmentReceiptStoreData& data
             file << activity.memo;
             file << activity.payer;
         }
+        file << static_cast<uint64_t>(data.pending.size());
+        for (const AllotmentPendingSpend& spend : data.pending) {
+            file << spend.txid;
+            file << spend.funding_address;
+            file << spend.anchor_height;
+            file << spend.signed_time;
+            file << static_cast<uint64_t>(spend.inputs.size());
+            for (const AllotmentFundingOutputArtifact& input : spend.inputs) {
+                file << input.txid;
+                file << input.vout;
+                file << input.amount;
+            }
+            file << spend.change_vout;
+            file << spend.change_amount;
+        }
 
         if (!file.Commit()) return AllotmentStoreResult::FILE_COMMIT_FAILED;
         if (file.fclose() != 0) return AllotmentStoreResult::FILE_COMMIT_FAILED;
@@ -110,11 +128,45 @@ std::set<FundingOutpointKey> SpentOutpoints(const std::vector<AllotmentReceiptAc
     return spent;
 }
 
+std::set<FundingOutpointKey> PendingOutpoints(const std::vector<AllotmentPendingSpend>& pending,
+                                              std::string_view funding_address)
+{
+    std::set<FundingOutpointKey> reserved;
+    for (const AllotmentPendingSpend& spend : pending) {
+        if (spend.funding_address != funding_address) continue;
+        for (const AllotmentFundingOutputArtifact& input : spend.inputs) {
+            reserved.emplace(input.txid, input.vout);
+        }
+    }
+    return reserved;
+}
+
+//! The inputs total minus the change, or nullopt when an amount is out of range,
+//! there are no inputs, or the change is not less than the inputs.
+std::optional<CAmount> PendingSpendAmount(const AllotmentPendingSpend& spend)
+{
+    if (spend.inputs.empty()) return std::nullopt;
+    CAmount inputs{0};
+    for (const AllotmentFundingOutputArtifact& input : spend.inputs) {
+        if (input.amount <= 0 || !MoneyRange(input.amount) || input.amount > MAX_MONEY - inputs) return std::nullopt;
+        inputs += input.amount;
+    }
+    if (spend.change_amount < 0 || spend.change_amount >= inputs) return std::nullopt;
+    return inputs - spend.change_amount;
+}
+
+bool PendingSpendIsValid(const AllotmentPendingSpend& spend)
+{
+    return spend.txid.size() == 64 && IsHex(spend.txid) && !spend.funding_address.empty() &&
+           spend.anchor_height >= 0 && PendingSpendAmount(spend).has_value();
+}
+
 AllotmentReceiptStoreLoadResult LoadResult(AllotmentStoreResult status,
                                         std::vector<AllotmentPaymentReceiptArtifact> receipts = {},
-                                        std::vector<AllotmentReceiptActivity> activities = {})
+                                        std::vector<AllotmentReceiptActivity> activities = {},
+                                        std::vector<AllotmentPendingSpend> pending = {})
 {
-    return {status, std::move(receipts), std::move(activities)};
+    return {status, std::move(receipts), std::move(activities), std::move(pending)};
 }
 
 AllotmentReceiptActivity ImportedActivity(const AllotmentPaymentReceiptArtifact& receipt)
@@ -163,6 +215,10 @@ const char* AllotmentStoreResultString(AllotmentStoreResult status)
         return "too-many-receipts";
     case AllotmentStoreResult::TOO_MANY_ACTIVITIES:
         return "too-many-activities";
+    case AllotmentStoreResult::BAD_PENDING_SPEND:
+        return "bad-pending-spend";
+    case AllotmentStoreResult::TOO_MANY_PENDING_SPENDS:
+        return "too-many-pending-spends";
     } // no default case, so the compiler can warn on missing enum values
     assert(false);
     return "unknown";
@@ -196,6 +252,10 @@ AllotmentStoreResult SaveAllotmentReceiptStore(const AllotmentReceiptStoreData& 
     // that saves must load.
     if (data.receipts.size() > limits.max_receipts) return AllotmentStoreResult::TOO_MANY_RECEIPTS;
     if (data.activities.size() > limits.max_activities) return AllotmentStoreResult::TOO_MANY_ACTIVITIES;
+    if (data.pending.size() > limits.max_pending_spends) return AllotmentStoreResult::TOO_MANY_PENDING_SPENDS;
+    for (const AllotmentPendingSpend& spend : data.pending) {
+        if (!PendingSpendIsValid(spend) || spend.inputs.size() > limits.max_receipts) return AllotmentStoreResult::BAD_PENDING_SPEND;
+    }
 
     const fs::path temp_path{UniqueTempPath(path)};
     const AllotmentStoreResult result{WriteReceiptStoreFile(data, temp_path, path, genesis_hash)};
@@ -210,7 +270,7 @@ AllotmentStoreResult SaveAllotmentPaymentReceipts(const std::vector<AllotmentPay
                                             const fs::path& path,
                                             const uint256& genesis_hash)
 {
-    return SaveAllotmentReceiptStore({.receipts = receipts, .activities = {}}, path, genesis_hash);
+    return SaveAllotmentReceiptStore({.receipts = receipts, .activities = {}, .pending = {}}, path, genesis_hash);
 }
 
 AllotmentReceiptStoreLoadResult LoadAllotmentPaymentReceipts(const fs::path& path,
@@ -299,7 +359,36 @@ AllotmentReceiptStoreLoadResult LoadAllotmentPaymentReceipts(const fs::path& pat
                 activities.push_back(std::move(activity));
             }
         }
-        return LoadResult(AllotmentStoreResult::OK, std::move(receipts), std::move(activities));
+        std::vector<AllotmentPendingSpend> pending;
+        if (version >= 4) {
+            uint64_t pending_count{0};
+            file >> pending_count;
+            if (pending_count > limits.max_pending_spends) return LoadResult(AllotmentStoreResult::TOO_MANY_PENDING_SPENDS);
+            pending.reserve(std::min(pending_count, MAX_STORE_RESERVE));
+            for (uint64_t i{0}; i < pending_count; ++i) {
+                AllotmentPendingSpend spend;
+                file >> spend.txid;
+                file >> spend.funding_address;
+                file >> spend.anchor_height;
+                file >> spend.signed_time;
+                uint64_t input_count{0};
+                file >> input_count;
+                if (input_count > limits.max_receipts) return LoadResult(AllotmentStoreResult::BAD_PENDING_SPEND);
+                spend.inputs.reserve(std::min(input_count, MAX_STORE_RESERVE));
+                for (uint64_t j{0}; j < input_count; ++j) {
+                    AllotmentFundingOutputArtifact input;
+                    file >> input.txid;
+                    file >> input.vout;
+                    file >> input.amount;
+                    spend.inputs.push_back(std::move(input));
+                }
+                file >> spend.change_vout;
+                file >> spend.change_amount;
+                if (!PendingSpendIsValid(spend)) return LoadResult(AllotmentStoreResult::BAD_PENDING_SPEND);
+                pending.push_back(std::move(spend));
+            }
+        }
+        return LoadResult(AllotmentStoreResult::OK, std::move(receipts), std::move(activities), std::move(pending));
     } catch (const std::exception&) {
         return LoadResult(AllotmentStoreResult::DESERIALIZE_FAILED);
     }
@@ -324,6 +413,7 @@ util::Result<AllotmentReceiptStoreData> LoadAllotmentReceiptStore(const fs::path
     return AllotmentReceiptStoreData{
         .receipts = std::move(loaded.receipts),
         .activities = std::move(loaded.activities),
+        .pending = std::move(loaded.pending),
     };
 }
 
@@ -450,13 +540,16 @@ util::Result<AllotmentReceiptDirectoryScanResult> ScanAllotmentPaymentReceiptDir
 
 util::Result<void> ApplyPaymentReceiptsToBundle(AllotmentPolicyBundleArtifact& bundle,
                                                 const std::vector<AllotmentPaymentReceiptArtifact>& receipts,
-                                                const std::vector<AllotmentReceiptActivity>& activities)
+                                                const std::vector<AllotmentReceiptActivity>& activities,
+                                                const std::vector<AllotmentPendingSpend>& pending)
 {
     const std::set<FundingOutpointKey> spent{SpentOutpoints(activities, bundle.funding_address)};
+    const std::set<FundingOutpointKey> reserved{PendingOutpoints(pending, bundle.funding_address)};
 
     bundle.funding_outputs.erase(std::remove_if(bundle.funding_outputs.begin(), bundle.funding_outputs.end(),
                                                 [&](const AllotmentFundingOutputArtifact& output) {
-                                                    return spent.contains({output.txid, output.vout});
+                                                    return spent.contains({output.txid, output.vout}) ||
+                                                           reserved.contains({output.txid, output.vout});
                                                 }),
                                  bundle.funding_outputs.end());
 
@@ -481,6 +574,7 @@ util::Result<void> ApplyPaymentReceiptsToBundle(AllotmentPolicyBundleArtifact& b
             }
             continue;
         }
+        if (reserved.contains(key)) continue;
         const auto duplicate{std::find_if(bundle.funding_outputs.begin(), bundle.funding_outputs.end(), [&](const auto& output) {
             return output.txid == receipt.funding_output.txid && output.vout == receipt.funding_output.vout;
         })};
@@ -563,6 +657,138 @@ util::Result<CAmount> SpentTodayFromActivities(const std::vector<AllotmentReceip
         }
     }
     return spent_today;
+}
+
+util::Result<CAmount> SpentTodayFromStore(const AllotmentReceiptStoreData& store,
+                                          std::string_view funding_address,
+                                          int64_t now)
+{
+    auto spent_today{SpentTodayFromActivities(store.activities, funding_address, now)};
+    if (!spent_today) return spent_today;
+    const int64_t today{now / SECONDS_PER_UTC_DAY};
+    CAmount total{*spent_today};
+    for (const AllotmentPendingSpend& spend : store.pending) {
+        if (spend.funding_address != funding_address) continue;
+        if (spend.signed_time / SECONDS_PER_UTC_DAY != today) continue;
+        const std::optional<CAmount> amount{PendingSpendAmount(spend)};
+        if (!amount || *amount > MAX_MONEY - total) {
+            return util::Error{Untranslated("Agent receipt ledger spent-today total is out of range.")};
+        }
+        total += *amount;
+    }
+    return total;
+}
+
+util::Result<void> ReserveAllotmentSpend(AllotmentReceiptStoreData& store, AllotmentPendingSpend spend)
+{
+    if (!PendingSpendIsValid(spend)) {
+        return util::Error{Untranslated("Agent pending spend is malformed.")};
+    }
+    if (FindPendingSpend(store, spend.txid) != nullptr) {
+        return util::Error{Untranslated(strprintf("Agent spend %s is already pending.", spend.txid))};
+    }
+    const std::set<FundingOutpointKey> spent{SpentOutpoints(store.activities, spend.funding_address)};
+    const std::set<FundingOutpointKey> reserved{PendingOutpoints(store.pending, spend.funding_address)};
+    for (const AllotmentFundingOutputArtifact& input : spend.inputs) {
+        const FundingOutpointKey key{input.txid, input.vout};
+        if (spent.contains(key) || reserved.contains(key)) {
+            return util::Error{Untranslated(strprintf("Funding output %s:%u is already spent or reserved by a pending spend.", input.txid, input.vout))};
+        }
+    }
+    store.pending.push_back(std::move(spend));
+    return {};
+}
+
+const AllotmentPendingSpend* FindPendingSpend(const AllotmentReceiptStoreData& store, std::string_view txid)
+{
+    const auto it{std::find_if(store.pending.begin(), store.pending.end(), [&](const AllotmentPendingSpend& spend) {
+        return spend.txid == txid;
+    })};
+    return it == store.pending.end() ? nullptr : &*it;
+}
+
+util::Result<std::optional<AllotmentPaymentReceiptArtifact>> SettlePendingSpend(AllotmentReceiptStoreData& store,
+                                                                               std::string_view txid,
+                                                                               std::string_view chain,
+                                                                               std::string_view genesis_hash)
+{
+    const auto it{std::find_if(store.pending.begin(), store.pending.end(), [&](const AllotmentPendingSpend& spend) {
+        return spend.txid == txid;
+    })};
+    if (it == store.pending.end()) {
+        return util::Error{Untranslated(strprintf("No agent spend %s is pending.", std::string{txid}))};
+    }
+    const AllotmentPendingSpend spend{*it};
+
+    std::optional<AllotmentPaymentReceiptArtifact> change_receipt;
+    if (spend.change_amount > 0) {
+        change_receipt = AllotmentPaymentReceiptArtifact{
+            .chain = std::string{chain},
+            .genesis_hash = std::string{genesis_hash},
+            .funding_address = spend.funding_address,
+            .funding_output = {.txid = spend.txid, .vout = spend.change_vout, .amount = spend.change_amount},
+            .received_time = spend.signed_time,
+            .payment_id = {},
+            .label = {},
+            .memo = {},
+            .payer = {},
+        };
+        // A receipt for the change may already be stored (the desktop can save receipts
+        // for the allotment's outputs); it must agree.
+        if (auto added{AddAllotmentPaymentReceipts(store.receipts, {*change_receipt})}; !added) {
+            return util::Error{util::ErrorString(added)};
+        }
+    }
+
+    std::vector<AllotmentPaymentReceiptArtifact> spent_receipts;
+    RemoveSpentReceipts(store.receipts, spend.inputs, &spent_receipts);
+    AppendSpentActivities(store, spend.funding_address, spend.inputs, spent_receipts, spend.signed_time, spend.txid);
+    if (change_receipt) {
+        // The stored copy keeps any metadata an earlier import gave it.
+        const auto stored{std::find_if(store.receipts.begin(), store.receipts.end(), [&](const AllotmentPaymentReceiptArtifact& receipt) {
+            return receipt.funding_output.txid == spend.txid && receipt.funding_output.vout == spend.change_vout;
+        })};
+        assert(stored != store.receipts.end());
+        AllotmentReceiptActivity activity{ImportedActivity(*stored)};
+        activity.type = AllotmentReceiptActivityType::CHANGE;
+        activity.event_time = spend.signed_time;
+        activity.related_txid = spend.txid;
+        store.activities.push_back(std::move(activity));
+    }
+    store.pending.erase(std::find_if(store.pending.begin(), store.pending.end(), [&](const AllotmentPendingSpend& pending) {
+        return pending.txid == spend.txid;
+    }));
+    return change_receipt;
+}
+
+bool ReleasePendingSpend(AllotmentReceiptStoreData& store, std::string_view txid)
+{
+    const auto old_size{store.pending.size()};
+    store.pending.erase(std::remove_if(store.pending.begin(), store.pending.end(), [&](const AllotmentPendingSpend& spend) {
+                            return spend.txid == txid;
+                        }),
+                        store.pending.end());
+    return store.pending.size() != old_size;
+}
+
+int64_t PendingSpendFirstHeight(const AllotmentPendingSpend& spend)
+{
+    return int64_t{spend.anchor_height} + 1;
+}
+
+int64_t PendingSpendLastHeight(const AllotmentPendingSpend& spend, int max_anchor_age)
+{
+    return int64_t{spend.anchor_height} + max_anchor_age + 1;
+}
+
+int64_t PendingSpendSettleHeight(int mined_height)
+{
+    return int64_t{mined_height} + PENDING_SPEND_SETTLE_DEPTH - 1;
+}
+
+bool PendingSpendExpired(const AllotmentPendingSpend& spend, int tip_height, int max_anchor_age)
+{
+    return int64_t{tip_height} >= PendingSpendLastHeight(spend, max_anchor_age) + PENDING_SPEND_RELEASE_DEPTH;
 }
 
 size_t RemoveSpentReceipts(std::vector<AllotmentPaymentReceiptArtifact>& receipts,

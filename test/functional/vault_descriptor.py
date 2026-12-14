@@ -78,13 +78,13 @@ class VaultDescriptorTest(QuicksilverTestFramework):
         self.log.info("Making a vault")
         self.nodes[0].createvault(vault_name="desc1")
 
-        # A vault has 100 addresses for each shipped type.
+        # A vault has 100 addresses for each shipped type: Base58 and Bech32, no Taproot (D5).
         self.log.info("Checking vault info")
         vault_info = self.nodes[0].getvaultinfo()
         assert 'format' not in vault_info
         assert 'descriptors' not in vault_info
-        assert_equal(vault_info['keypoolsize'], 300)
-        assert_equal(vault_info['keypoolsize_hd_internal'], 300)
+        assert_equal(vault_info['keypoolsize'], 200)
+        assert_equal(vault_info['keypoolsize_hd_internal'], 200)
         assert 'keypoololdest' not in vault_info
 
         # Check that getnewaddress works
@@ -100,10 +100,11 @@ class VaultDescriptorTest(QuicksilverTestFramework):
         assert addr_info['desc'].startswith('wpkh(')
         assert_equal(addr_info['hdkeypath'], 'm/84h/1h/0h/0/0')
 
-        addr = self.nodes[0].getnewaddress("", "bech32m")
-        addr_info = self.nodes[0].getaddressinfo(addr)
-        assert addr_info['desc'].startswith('tr(')
-        assert_equal(addr_info['hdkeypath'], 'm/86h/1h/0h/0/0')
+        # A new vault has no Taproot descriptor (D5), and the vault makes none (F-677).
+        refused = "Error: bech32m addresses cannot be created."
+        assert_raises_rpc_error(-12, refused, self.nodes[0].getnewaddress, "", "bech32m")
+        assert_raises_rpc_error(-12, refused, self.nodes[0].getrawchangeaddress, "bech32m")
+        assert_raises_rpc_error(-5, refused, self.nodes[0].createvaultdescriptor, "bech32m")
 
         # Check that getrawchangeaddress works
         addr = self.nodes[0].getrawchangeaddress("base58")
@@ -116,10 +117,24 @@ class VaultDescriptorTest(QuicksilverTestFramework):
         assert addr_info['desc'].startswith('wpkh(')
         assert_equal(addr_info['hdkeypath'], 'm/84h/1h/0h/1/0')
 
-        addr = self.nodes[0].getrawchangeaddress("bech32m")
-        addr_info = self.nodes[0].getaddressinfo(addr)
-        assert addr_info['desc'].startswith('tr(')
-        assert_equal(addr_info['hdkeypath'], 'm/86h/1h/0h/1/0')
+        self.log.info("A vault that holds active Taproot descriptors still loads, and makes no Taproot address")
+        self.nodes[0].createvault(vault_name="desc_tr")
+        tr_rpc = self.nodes[0].get_vault_rpc("desc_tr")
+        tr_xprv = "sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7"
+        res = tr_rpc.importdescriptors([
+            {"desc": descsum_create(f"tr({tr_xprv}/86h/1h/0h/{int(internal)}/*)"), "timestamp": "now", "active": True, "internal": internal}
+            for internal in (False, True)
+        ])
+        assert all(r["success"] for r in res)
+        tr_rpc.unloadvault()
+        self.nodes[0].loadvault("desc_tr")
+        tr_descs = [d for d in tr_rpc.listdescriptors()["descriptors"] if d["desc"].startswith("tr(")]
+        assert_equal(len(tr_descs), 2)
+        assert all(d["active"] for d in tr_descs)
+        assert_raises_rpc_error(-12, refused, tr_rpc.getnewaddress, "", "bech32m")
+        assert_raises_rpc_error(-12, refused, tr_rpc.getrawchangeaddress, "bech32m")
+        assert tr_rpc.getnewaddress("", "bech32").startswith("shg1q")
+        tr_rpc.unloadvault()
 
         # Make a vault to receive coins at
         self.nodes[0].createvault(vault_name="desc2")
@@ -184,15 +199,14 @@ class VaultDescriptorTest(QuicksilverTestFramework):
         self.log.info("Test descriptor exports")
         self.nodes[0].createvault(vault_name='desc_export')
         exp_rpc = self.nodes[0].get_vault_rpc('desc_export')
+        # Exports are checked for every type the vault makes (no tr(): D5, F-677).
         self.nodes[0].createvault(vault_name='desc_import', disable_private_keys=True)
         imp_rpc = self.nodes[0].get_vault_rpc('desc_import')
 
         addr_types = [('base58', False, 'pkh(', '44h/1h/0h', -13),
                       ('bech32', False, 'wpkh(', '84h/1h/0h', -13),
-                      ('bech32m', False, 'tr(', '86h/1h/0h', -13),
                       ('base58', True, 'pkh(', '44h/1h/0h', -13),
-                      ('bech32', True, 'wpkh(', '84h/1h/0h', -13),
-                      ('bech32m', True, 'tr(', '86h/1h/0h', -13)]
+                      ('bech32', True, 'wpkh(', '84h/1h/0h', -13)]
 
         for addr_type, internal, desc_prefix, deriv_path, int_idx in addr_types:
             int_str = 'internal' if internal else 'external'

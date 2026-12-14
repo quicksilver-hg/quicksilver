@@ -8,7 +8,7 @@
 
 #include <qt/guiutil.h>
 
-#include <uint256.h>
+#include <util/transaction_identifier.h>
 
 #include <QWidget>
 #include <QKeyEvent>
@@ -85,6 +85,10 @@ private:
     QAction *copyAddressAction{nullptr};
     QAction *copyLabelAction{nullptr};
     QAction* editLabelAction{nullptr};
+    QAction* m_copy_amount_action{nullptr};
+    QAction* m_copy_details_action{nullptr};
+    //! Hide balance is on: no copy puts an amount on the clipboard (S0226-A-05).
+    bool valuesHidden() const;
 
     QWidget *createDateRangeWidget();
 
@@ -124,7 +128,7 @@ public Q_SLOTS:
     void changedSearch();
     void exportClicked();
     void closeOpenedDialogs();
-    void focusTransaction(const uint256& txid);
+    void focusTransaction(const Txid& txid);
 };
 
 #endif // QUICKSILVER_QT_TRANSACTIONVIEW_H

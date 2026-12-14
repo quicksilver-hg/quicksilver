@@ -47,7 +47,7 @@ FUZZ_TARGET(relaypool_entry_storage, .init = initialize_replacement)
 {
     SeedRandomStateForTest(SeedRand::ZEROS);
     FuzzedDataProvider fuzzed_data_provider(buffer.data(), buffer.size());
-    SetMockTime(ConsumeTime(fuzzed_data_provider));
+    SetMockTime(std::chrono::seconds{ConsumeTime(fuzzed_data_provider)});
     std::optional<CMutableTransaction> mtx = ConsumeDeserializable<CMutableTransaction>(fuzzed_data_provider, TX_WITH_WITNESS);
     if (!mtx) {
         return;
@@ -104,7 +104,7 @@ FUZZ_TARGET(replacement, .init = initialize_replacement)
 {
     SeedRandomStateForTest(SeedRand::ZEROS);
     FuzzedDataProvider fdp(buffer.data(), buffer.size());
-    SetMockTime(ConsumeTime(fdp));
+    SetMockTime(std::chrono::seconds{ConsumeTime(fdp)});
 
     bilingual_str error;
     CTxRelayPool pool{RelayPoolOptionsForTest(g_setup->m_node), error};

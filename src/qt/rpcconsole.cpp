@@ -892,8 +892,8 @@ void RPCConsole::removeVault(VaultModel * const vaultModel)
 
 void RPCConsole::setCurrentVault(VaultModel* const vault_model)
 {
-    QVariant data = QVariant::fromValue(vault_model);
-    ui->VaultSelector->setCurrentIndex(ui->VaultSelector->findData(data));
+    const int index = ui->VaultSelector->findData(QVariant::fromValue(vault_model));
+    if (index >= 0) ui->VaultSelector->setCurrentIndex(index);
 }
 #endif
 
@@ -1140,9 +1140,11 @@ void RPCConsole::on_lineEdit_returnPressed()
 #ifdef ENABLE_VAULT
     vault_model = ui->VaultSelector->currentData().value<VaultModel*>();
 
-    if (m_last_vault_model != vault_model) {
+    // With more than one vault loaded, every command names the vault it goes to (F-728).
+    const bool several_vaults{ui->VaultSelector->count() > 2};
+    if (m_last_vault_model != vault_model || several_vaults) {
         if (vault_model) {
-            message(CMD_REQUEST, tr("Executing command using \"%1\" vault").arg(vault_model->getVaultName()));
+            message(CMD_REQUEST, tr("Executing command using \"%1\" vault").arg(vault_model->getDisplayName()));
         } else {
             message(CMD_REQUEST, tr("Executing command without any vault"));
         }

@@ -69,8 +69,9 @@ class KeyPoolTest(QuicksilverTestFramework):
         with VaultUnlock(nodes[0], 'test'):
             nodes[0].keypoolrefill(6)
         wi = nodes[0].getvaultinfo()
-        assert_equal(wi['keypoolsize_hd_internal'], 18)
-        assert_equal(wi['keypoolsize'], 18)
+        # Six keys for each of the two active types, Base58 and Bech32 (a new vault has no Taproot descriptor, D5)
+        assert_equal(wi['keypoolsize_hd_internal'], 12)
+        assert_equal(wi['keypoolsize'], 12)
 
         # drain the internal keys
         nodes[0].getrawchangeaddress()
@@ -124,8 +125,8 @@ class KeyPoolTest(QuicksilverTestFramework):
         with VaultUnlock(nodes[0], 'test'):
             nodes[0].keypoolrefill(100)
             wi = nodes[0].getvaultinfo()
-            assert_equal(wi['keypoolsize_hd_internal'], 300)
-            assert_equal(wi['keypoolsize'], 300)
+            assert_equal(wi['keypoolsize_hd_internal'], 200)
+            assert_equal(wi['keypoolsize'], 200)
 
         # create a blank vault
         nodes[0].createvault(vault_name='w2', blank=True, disable_private_keys=True)

@@ -15,8 +15,9 @@
 
 BOOST_FIXTURE_TEST_SUITE(peerman_tests, SandboxingSetup)
 
-/** Window, in blocks, for connecting to NODE_NETWORK_LIMITED peers */
-static constexpr int64_t NODE_NETWORK_LIMITED_ALLOW_CONN_BLOCKS = 144;
+/** Window, in blocks, for connecting to NODE_NETWORK_LIMITED peers: half the 2016 blocks a
+ *  limited peer serves, 3.5 days at 300 s spacing (F-703). */
+static constexpr int64_t NODE_NETWORK_LIMITED_ALLOW_CONN_BLOCKS = 1008;
 
 static void mineBlock(const node::NodeContext& node, std::chrono::seconds block_time)
 {
@@ -42,11 +43,11 @@ BOOST_AUTO_TEST_CASE(connections_desirable_service_flags)
 
     // Make peerman aware of the initial best block and verify we accept limited peers when we start close to the tip time.
     auto tip = WITH_LOCK(::cs_main, return m_node.chainman->ActiveChain().Tip());
-    uint64_t tip_block_time = tip->GetBlockTime();
+    int64_t tip_block_time = tip->GetBlockTime();
     int tip_block_height = tip->nHeight;
     peerman->SetBestBlock(tip_block_height, std::chrono::seconds{tip_block_time});
 
-    SetMockTime(tip_block_time + 1); // Set node time to tip time
+    SetMockTime(std::chrono::seconds{tip_block_time + 1}); // Set node time to tip time
     BOOST_CHECK(peerman->GetDesirableServiceFlags(peer_flags) == ServiceFlags(NODE_NETWORK_LIMITED | NODE_WITNESS));
 
     // Check we don't disallow limited peers connections when we are behind but still recoverable (below the connection safety window)

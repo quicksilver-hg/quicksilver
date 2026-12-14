@@ -4,13 +4,14 @@
 #include <util/process/contained_child.h>
 #include <boost/test/unit_test.hpp>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
 struct Run { int exit_code; std::string out; };
-Run RunHelper(const std::vector<std::string>& argv)
+Run RunHelper(const std::vector<std::string>& argv, std::string input = {})
 {
-    auto child = util::ContainedChild::Spawn(argv, util::ChildStdout::kPipe);
+    auto child = util::ContainedChild::Spawn(argv, util::ChildStdout::kPipe, util::SpawnFault::kNone, std::move(input));
     BOOST_REQUIRE(child);
     std::string out; char buf[4096];
     for (;;) {
@@ -22,7 +23,9 @@ Run RunHelper(const std::vector<std::string>& argv)
     }
     return {child->Wait(), out};
 }
+// The pre-image goes on stdin as hex (F-727).
 const std::string kPre84(168, '0');
+const std::string kPre84Input{kPre84 + "\n"};
 boost::test_tools::assertion_result OpenClLoaderAvailable(boost::unit_test::test_unit_id)
 {
     if (RunHelper({QSGPUSOLVE_OPENCL_E19_PATH, "--list-devices"}).exit_code == 0) return true;
@@ -43,20 +46,33 @@ BOOST_AUTO_TEST_CASE(version_names_the_helper)
 }
 BOOST_AUTO_TEST_CASE(edgebits_mismatch_exits_3)
 {
-    BOOST_CHECK_EQUAL(RunHelper({QSGPUSOLVE_OPENCL_E19_PATH, "28", kPre84, "0", "1"}).exit_code, 3);
-    BOOST_CHECK_EQUAL(RunHelper({QSGPUSOLVE_OPENCL_E19_PATH, "--device", "pci:0000:04:00.0", "28", kPre84, "0", "1"}).exit_code, 3);
+    BOOST_CHECK_EQUAL(RunHelper({QSGPUSOLVE_OPENCL_E19_PATH, "28", "0", "1"}, kPre84Input).exit_code, 3);
+    BOOST_CHECK_EQUAL(RunHelper({QSGPUSOLVE_OPENCL_E19_PATH, "--device", "pci:0000:04:00.0", "28", "0", "1"}, kPre84Input).exit_code, 3);
 }
 BOOST_AUTO_TEST_CASE(absent_device_exits_4, *boost::unit_test::precondition(OpenClLoaderAvailable))
 {
     // An absent loader also exits 4; the precondition proves we reached selection.
-    const Run r = RunHelper({QSGPUSOLVE_OPENCL_E19_PATH, "--device", "pci:ffff:ff:1f.7", "19", kPre84, "0", "1"});
+    const Run r = RunHelper({QSGPUSOLVE_OPENCL_E19_PATH, "--device", "pci:ffff:ff:1f.7", "19", "0", "1"}, kPre84Input);
     BOOST_CHECK_EQUAL(r.exit_code, 4);
     BOOST_CHECK(r.out.find("nonce=") == std::string::npos);
 }
+// F-727: a pre-image past Windows' 32,767-character command line and Linux's
+// 128 KiB argument is read whole from stdin. Exit 4 (no loader, or no such
+// device) comes after the pre-image is parsed, so it proves the helper took
+// it; a parse failure would be 2.
+BOOST_AUTO_TEST_CASE(a_large_preimage_on_stdin_is_parsed)
+{
+    const std::string large(400000, 'a');
+    BOOST_CHECK_EQUAL(RunHelper({QSGPUSOLVE_OPENCL_E19_PATH, "--device", "pci:ffff:ff:1f.7", "19", "0", "1"}, large + "\n").exit_code, 4);
+    BOOST_CHECK_EQUAL(RunHelper({QSGPUSOLVE_OPENCL_E19_PATH, "--device", "pci:ffff:ff:1f.7", "19", "0", "1"}, large + "\r\n").exit_code, 4);
+}
 BOOST_AUTO_TEST_CASE(bad_hex_and_bad_arity_exit_2)
 {
-    BOOST_CHECK_EQUAL(RunHelper({QSGPUSOLVE_OPENCL_E19_PATH, "19", "zz", "0", "1"}).exit_code, 2);
-    BOOST_CHECK_EQUAL(RunHelper({QSGPUSOLVE_OPENCL_E19_PATH, "19", kPre84, "0"}).exit_code, 2);
+    BOOST_CHECK_EQUAL(RunHelper({QSGPUSOLVE_OPENCL_E19_PATH, "19", "0", "1"}, "zz\n").exit_code, 2);
+    BOOST_CHECK_EQUAL(RunHelper({QSGPUSOLVE_OPENCL_E19_PATH, "19", "0", "1"}, std::string(169, '0')).exit_code, 2);  // odd length
+    BOOST_CHECK_EQUAL(RunHelper({QSGPUSOLVE_OPENCL_E19_PATH, "19", "0"}, kPre84Input).exit_code, 2);
+    // The old shape, with the pre-image as an argument, is no longer accepted.
+    BOOST_CHECK_EQUAL(RunHelper({QSGPUSOLVE_OPENCL_E19_PATH, "19", kPre84, "0", "1"}, kPre84Input).exit_code, 2);
     BOOST_CHECK_EQUAL(RunHelper({QSGPUSOLVE_OPENCL_E19_PATH, "--device"}).exit_code, 2);
 }
 BOOST_AUTO_TEST_SUITE_END()

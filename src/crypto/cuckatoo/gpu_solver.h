@@ -66,22 +66,25 @@ int NoProgressTimeoutMs();
 std::string DescribeDiscovery(const GpuDiscovery& discovery);
 
 //! If CUCKATOO_GPU_SOLVER is set, runs the helper for `device` as
-//!   <path> --device <id> <edgebits> <hex(prepow)> <start_nonce> <max_attempts>
-//! and parses "nonce="/"cycle=". The external binary grinds the nonce into
+//!   <path> --device <id> <edgebits> <start_nonce> <max_attempts>
+//! with hex(prepow) and a newline on its standard input -- never on the command
+//! line, which caps its length (F-727) -- and parses "nonce="/"cycle=". The external binary grinds the nonce into
 //! buf[len-4..len-1] (LE) itself, matching the CPU solver. Returns true and
 //! fills out/out_nonce on a parsed cycle; false if the env is unset/empty, the
 //! subprocess errors, or no cycle is produced. The caller MUST verify the
 //! returned cycle with CuckatooVerify before trusting it.
 //! `cancel` is polled while waiting on the child: when it returns true the child
 //! process group is killed and the call returns false without waiting out the
-//! no-progress window.
+//! no-progress window. `detail`, when given, receives a short factual account
+//! of a failed run for the debug log, and is left empty otherwise.
 bool GpuSolveBytes(const unsigned char* prepow, size_t len, uint8_t edgebits,
                    const std::string& device,
                    uint32_t start_nonce, uint32_t max_attempts,
                    Cycle& out, uint32_t& out_nonce,
                    const SolverProgressCallback& progress = {},
                    const SolverCancelCallback& cancel = {},
-                   GpuSolveStatus* status = nullptr);
+                   GpuSolveStatus* status = nullptr,
+                   std::string* detail = nullptr);
 
 } // namespace cuckatoo
 

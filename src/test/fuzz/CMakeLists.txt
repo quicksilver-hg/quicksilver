@@ -35,6 +35,7 @@ add_executable(fuzz
   crypto_diff_fuzz_chacha20.cpp
   crypto_hkdf_hmac_sha256_l32.cpp
   crypto_poly1305.cpp
+  crypto_slhdsa.cpp
   cuckoocache.cpp
   decode_tx.cpp
   descriptor_parse.cpp

@@ -42,7 +42,7 @@ default. They install to `developer-tools\` beside the application.
 | `quicksilver-daemon` | The headless node. Run this on a server, or where you want consensus without a desktop. The application runs its own node, so you do not need both. |
 | `quicksilver-cli` | Sends RPC calls to a running node. The tool you use to script against `quicksilver-daemon`. |
 | `quicksilver-tx` | Builds and modifies raw transactions offline. No node required. |
-| `quicksilver-vault` | Offline vault file maintenance: inspect, salvage or dump a vault without starting a node. Its `create` command is for testing and cannot create an encrypted vault. |
+| `quicksilver-vault` | Offline vault file maintenance: inspect a vault, dump its records, or rebuild a vault file from a dump, without starting a node. Its `create` command is for testing and cannot create an encrypted vault. |
 
 ## What is not here
 

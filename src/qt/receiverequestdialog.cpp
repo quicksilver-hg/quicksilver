@@ -36,9 +36,22 @@ void ReceiveRequestDialog::setModel(VaultModel *_model)
 {
     this->model = _model;
 
-    if (_model)
+    if (_model) {
         connect(_model->getOptionsModel(), &OptionsModel::displayUnitChanged, this, &ReceiveRequestDialog::updateDisplayUnit);
+        connect(_model->getOptionsModel(), &OptionsModel::maskValuesChanged, this, &ReceiveRequestDialog::applyHiddenValues);
+    }
     // The amount is written in the display unit by setInfo() (S0240-B-03).
+    applyHiddenValues();
+}
+
+bool ReceiveRequestDialog::valuesHidden() const
+{
+    return model && model->getOptionsModel() && model->getOptionsModel()->getMaskValues();
+}
+
+void ReceiveRequestDialog::applyHiddenValues()
+{
+    ui->btnCopyURI->setEnabled(!valuesHidden());
 }
 
 void ReceiveRequestDialog::setInfo(const SendCoinsRecipient &_info)
@@ -67,6 +80,7 @@ void ReceiveRequestDialog::setInfo(const SendCoinsRecipient &_info)
     if (type == OutputType::BASE58) format = QStringLiteral("Base58");
     if (type == OutputType::BECH32) format = QStringLiteral("Bech32");
     if (type == OutputType::BECH32M) format = QStringLiteral("Bech32m");
+    if (type == OutputType::SLHDSA) format = QStringLiteral("SLH-DSA");
     ui->address_format_content->setText(format);
 
     if (!info.amount) {
@@ -105,6 +119,7 @@ void ReceiveRequestDialog::updateDisplayUnit()
 
 void ReceiveRequestDialog::on_btnCopyURI_clicked()
 {
+    if (valuesHidden()) return;
     GUIUtil::setClipboard(GUIUtil::formatQuicksilverURI(info));
 }
 

@@ -87,6 +87,9 @@ public:
     //! The net amount with its sign, formatted in the selected unit. Masked
     //! when \p privacy is set.
     static QString signedAmount(QuicksilverUnit unit, qint64 net, bool privacy);
+    //! The type column while balances are hidden: the same '#' mask as the
+    //! digits, one length for every type.
+    static QString maskedTypeWord();
 
 private:
     VaultModel *vaultModel;

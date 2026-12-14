@@ -92,6 +92,8 @@ public:
     bool getMinimizeToTray() const { return fMinimizeToTray; }
     bool getMinimizeOnClose() const { return fMinimizeOnClose; }
     QuicksilverUnit getDisplayUnit() const { return m_display_quicksilver_unit; }
+    //! Hide balance (S0226-A-05): amounts are masked and no copy action puts one on the clipboard.
+    bool getMaskValues() const { return m_mask_values; }
     QString getThirdPartyTxUrls() const { return strThirdPartyTxUrls; }
     bool getEnablePSQTControls() const { return m_enable_psqt_controls; }
     const QString& getOverriddenByCommandLine() { return strOverriddenByCommandLine; }
@@ -131,6 +133,7 @@ private:
 
 Q_SIGNALS:
     void displayUnitChanged(QuicksilverUnit unit);
+    void maskValuesChanged(bool masked);
     void showTrayIconChanged(bool);
 };
 

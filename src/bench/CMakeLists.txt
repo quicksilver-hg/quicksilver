@@ -45,6 +45,7 @@ add_executable(bench_quicksilver
   rpc_blockchain.cpp
   rpc_relaypool.cpp
   sign_transaction.cpp
+  slhdsa.cpp
   streams_findbyte.cpp
   strencodings.cpp
   util_time.cpp

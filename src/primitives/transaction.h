@@ -14,6 +14,7 @@
 #include <uint256.h>
 #include <util/transaction_identifier.h> // IWYU pragma: export
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -296,6 +297,14 @@ inline CAmount CalculateOutputValue(const TxType& tx)
     return std::accumulate(tx.vout.cbegin(), tx.vout.cend(), CAmount{0}, [](CAmount sum, const auto& txout) { return sum + txout.nValue; });
 }
 
+/** Whether the per-transaction proof-of-work has been ground into tx. A ground cycle is 42 distinct
+ *  edges, so it is never all zero; an unproved transaction's nCycle is. */
+template<typename TxType>
+inline bool HasTxPowCycle(const TxType& tx)
+{
+    return std::any_of(tx.nCycle.cbegin(), tx.nCycle.cend(), [](uint32_t edge) { return edge != 0; });
+}
+
 
 /** The basic transaction that is broadcasted on the network and contained in
  * blocks.  A transaction can contain multiple inputs and outputs.
@@ -461,8 +470,8 @@ class GenTxid
     GenTxid(bool is_wtxid, const uint256& hash) : m_is_wtxid(is_wtxid), m_hash(hash) {}
 
 public:
-    static GenTxid Txid(const uint256& hash) { return GenTxid{false, hash}; }
-    static GenTxid Wtxid(const uint256& hash) { return GenTxid{true, hash}; }
+    static GenTxid Txid(const ::Txid& txid) { return GenTxid{false, txid.ToUint256()}; }
+    static GenTxid Wtxid(const ::Wtxid& wtxid) { return GenTxid{true, wtxid.ToUint256()}; }
     bool IsWtxid() const { return m_is_wtxid; }
     const uint256& GetHash() const LIFETIMEBOUND { return m_hash; }
     friend bool operator==(const GenTxid& a, const GenTxid& b) { return a.m_is_wtxid == b.m_is_wtxid && a.m_hash == b.m_hash; }

@@ -11,6 +11,7 @@
 #include <support/cleanse.h>
 
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <new>
 #include <string>
@@ -30,6 +31,10 @@ struct secure_allocator {
 
     T* allocate(std::size_t n)
     {
+        // As std::allocator: a byte count that would wrap is refused (S0082-B-01).
+        if (n > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+            throw std::bad_array_new_length();
+        }
         T* allocation = static_cast<T*>(LockedPoolManager::Instance().alloc(sizeof(T) * n));
         if (!allocation) {
             throw std::bad_alloc();
@@ -39,9 +44,8 @@ struct secure_allocator {
 
     void deallocate(T* p, std::size_t n)
     {
-        if (p != nullptr) {
-            memory_cleanse(p, sizeof(T) * n);
-        }
+        if (p == nullptr) return;
+        memory_cleanse(p, sizeof(T) * n);
         LockedPoolManager::Instance().free(p);
     }
 
@@ -64,6 +68,9 @@ typedef std::basic_string<char, std::char_traits<char>, secure_allocator<char> >
 template<typename T>
 struct SecureUniqueDeleter {
     void operator()(T* t) noexcept {
+        // make_secure_unique constructed the object, so it is destroyed here
+        // before its memory is cleansed and freed (S0082-B-06).
+        t->~T();
         secure_allocator<T>().deallocate(t, 1);
     }
 };

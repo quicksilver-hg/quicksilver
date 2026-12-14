@@ -38,6 +38,7 @@
 #include <QAbstractButton>
 #include <QApplication>
 #include <QCheckBox>
+#include <QScreen>
 #include <QComboBox>
 #include <QGroupBox>
 #include <QCoreApplication>
@@ -47,6 +48,7 @@
 #include <QTemporaryDir>
 #include <QElapsedTimer>
 #include <QLabel>
+#include <QLayout>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPoint>
@@ -1310,6 +1312,117 @@ void OptionTests::hardwareTabFitsAtTheOpeningSize()
     QVERIFY2(rows_fit(true), qPrintable(problem));
     QVERIFY(show_page(main));
     QVERIFY2(main_rows_fit(true), qPrintable(problem));
+}
+
+//! F-722, walk shot 60-options-tab2-Hardware: with two cards listed, the dialog opened
+//! too short for the Hardware rows (the processor-mining box was half hidden) and the
+//! built-in card's "Not used: built-in graphics" wrapped in a narrow column.
+void OptionTests::optionsHardwareTabFitsAtDefaultSize()
+{
+    QVERIFY_SOLVER_PROBE_STUB();
+    PointDiscoveryAtStub(WriteListing({
+        QStringLiteral("device backend=opencl id=pci:0000:02:00.0 type=gpu integrated=0 mem=0 status=ok name=Radeon RX 570 Series"),
+        QStringLiteral("device backend=opencl id=pci:0000:00:02.0 type=gpu integrated=1 mem=0 status=ok name=Intel(R) HD Graphics 4600") }));
+    qputenv("QS_PROBE_STUB_SLEEP_MS", "1000");
+    struct ClearSleep {
+        ~ClearSleep() { qunsetenv("QS_PROBE_STUB_SLEEP_MS"); }
+    } clear_sleep;
+    OptionsModel options{m_node};
+    bilingual_str error;
+    QVERIFY(options.Init(error));
+    // As the Settings menu opens it: on Main, with the cards listed after it shows.
+    OptionsDialog dialog(nullptr, /*enableVault=*/true);
+    dialog.setModel(&options);
+    dialog.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&dialog));
+    auto* list = dialog.findChild<QWidget*>(QStringLiteral("gpuDeviceList"));
+    QVERIFY(list);
+    // The opening size was worked out before the cards were listed (the listing runs
+    // after the dialog shows). The 700x540 minimum stands in for that size here: the
+    // offscreen screen is 800x600, and the Network tab alone already asks for more.
+    QVERIFY(!list->findChild<QCheckBox*>(QStringLiteral("gpuDevice_pci_0000_00_02_0")));
+    dialog.resize(dialog.minimumSize());
+    QCOMPARE(dialog.size(), dialog.minimumSize());
+    QTRY_VERIFY_WITH_TIMEOUT(list->findChild<QCheckBox*>(QStringLiteral("gpuDevice_pci_0000_00_02_0")), 30000);
+    QCoreApplication::processEvents();
+    auto* tabs = dialog.findChild<QTabWidget*>(QStringLiteral("tabWidget"));
+    QWidget* hardware = dialog.findChild<QWidget*>(QStringLiteral("tabHardware"));
+    QVERIFY(tabs);
+    QVERIFY(hardware);
+    tabs->setCurrentWidget(hardware);
+    QVERIFY(QTest::qWaitForWindowExposed(&dialog));
+    QCoreApplication::processEvents();
+    dialog.layout()->activate();
+
+    auto* scroll = hardware->findChild<QScrollArea*>(QStringLiteral("tabMainScrollArea"));
+    auto* box = hardware->findChild<QCheckBox*>(QStringLiteral("allowCpuBlockMining"));
+    auto* state = list->findChild<QLabel*>(QStringLiteral("gpuDevice_pci_0000_00_02_0_state"));
+    QVERIFY(scroll);
+    QVERIFY(box);
+    QVERIFY(state);
+    QCOMPARE(state->text(), QStringLiteral("Not used: built-in graphics"));
+
+    // The dialog grew for the listed cards: as far as the screen allows, the last row
+    // shows without scrolling.
+    const int needed = dialog.height() + qMax(0, scroll->widget()->height() - scroll->viewport()->height());
+    const int cap = dialog.screen()->availableGeometry().height() - 48;
+    QVERIFY2(dialog.height() >= qMin(needed, cap),
+             qPrintable(QStringLiteral("dialog %1 px tall; the rows need %2, the screen allows %3").arg(dialog.height()).arg(needed).arg(cap)));
+    const QRect box_rect(box->mapTo(scroll->widget(), QPoint(0, 0)), box->size());
+    QVERIFY2(box->height() >= box->sizeHint().height(), qPrintable(QStringLiteral("allowCpuBlockMining %1 px tall").arg(box->height())));
+    QVERIFY(box_rect.bottom() < scroll->verticalScrollBar()->maximum() + scroll->viewport()->height());
+    if (needed <= cap) {
+        const QRect in_view(box->mapTo(scroll->viewport(), QPoint(0, 0)), box->size());
+        QVERIFY2(scroll->viewport()->rect().contains(in_view),
+                 qPrintable(QStringLiteral("allowCpuBlockMining at y %1, viewport %2 px tall").arg(in_view.y()).arg(scroll->viewport()->height())));
+    }
+
+    // The state column is not squeezed: the built-in card's state reads on one line.
+    const int one_line = state->fontMetrics().horizontalAdvance(state->text());
+    QVERIFY2(state->width() >= one_line,
+             qPrintable(QStringLiteral("state is %1 px wide; its text needs %2").arg(state->width()).arg(one_line)));
+    QCOMPARE(state->heightForWidth(state->width()), state->heightForWidth(QWIDGETSIZE_MAX));
+}
+
+//! F-722: on Windows the dialog grew for the listed cards but kept
+//! the top edge it opened with, so its OK/Cancel row ended up under the taskbar.
+//! Growing must keep the whole frame inside the screen's available area.
+void OptionTests::optionsDialogStaysOnScreenWhenItGrows()
+{
+    QVERIFY_SOLVER_PROBE_STUB();
+    PointDiscoveryAtStub(WriteListing({
+        QStringLiteral("device backend=opencl id=pci:0000:02:00.0 type=gpu integrated=0 mem=0 status=ok name=Radeon RX 570 Series"),
+        QStringLiteral("device backend=opencl id=pci:0000:00:02.0 type=gpu integrated=1 mem=0 status=ok name=Intel(R) HD Graphics 4600") }));
+    qputenv("QS_PROBE_STUB_SLEEP_MS", "1000");
+    struct ClearSleep {
+        ~ClearSleep() { qunsetenv("QS_PROBE_STUB_SLEEP_MS"); }
+    } clear_sleep;
+    OptionsModel options{m_node};
+    bilingual_str error;
+    QVERIFY(options.Init(error));
+    OptionsDialog dialog(nullptr, /*enableVault=*/true);
+    dialog.setModel(&options);
+    dialog.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&dialog));
+    auto* list = dialog.findChild<QWidget*>(QStringLiteral("gpuDeviceList"));
+    QVERIFY(list);
+    QVERIFY(!list->findChild<QCheckBox*>(QStringLiteral("gpuDevice_pci_0000_00_02_0")));
+    // Smaller than the cards need, with its bottom edge resting on the bottom of the
+    // available area, as a dialog centred low on a tall main window does.
+    const QRect avail = dialog.screen()->availableGeometry();
+    dialog.resize(dialog.minimumSize());
+    QCoreApplication::processEvents();
+    dialog.move(dialog.x(), avail.bottom() + 1 - dialog.frameGeometry().height());
+    QCoreApplication::processEvents();
+    const int before = dialog.height();
+    QTRY_VERIFY_WITH_TIMEOUT(list->findChild<QCheckBox*>(QStringLiteral("gpuDevice_pci_0000_00_02_0")), 30000);
+    QCoreApplication::processEvents();
+    QVERIFY2(dialog.height() > before, qPrintable(QStringLiteral("dialog stayed %1 px tall").arg(before)));
+    const QRect frame = dialog.frameGeometry();
+    QVERIFY2(avail.contains(frame),
+             qPrintable(QStringLiteral("frame %1,%2 %3x%4 outside available %5,%6 %7x%8")
+                            .arg(frame.x()).arg(frame.y()).arg(frame.width()).arg(frame.height())
+                            .arg(avail.x()).arg(avail.y()).arg(avail.width()).arg(avail.height())));
 }
 
 void OptionTests::graphicsSettingsOpenOnTheHardwareTab()

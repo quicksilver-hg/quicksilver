@@ -150,6 +150,7 @@ add_library(quicksilver_common STATIC EXCLUDE_FROM_ALL
   common/executable.cpp
   common/init.cpp
   common/interfaces.cpp
+  common/lockedmemory.cpp
   common/messages.cpp
   common/netif.cpp
   common/pcp.cpp
@@ -186,6 +187,7 @@ add_library(quicksilver_common STATIC EXCLUDE_FROM_ALL
   script/sign.cpp
   script/signingprovider.cpp
   script/solver.cpp
+  slhdsakey.cpp
 )
 target_link_libraries(quicksilver_common
   PRIVATE

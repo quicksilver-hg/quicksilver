@@ -368,7 +368,7 @@
              <string extracomment="An options window setting to enable PSQT controls.">Enable &amp;PSQT controls</string>
             </property>
             <property name="toolTip">
-             <string extracomment="Tooltip text for options window setting that enables PSQT controls.">Whether to show PSQT controls.</string>
+             <string extracomment="Tooltip text for options window setting that enables PSQT controls.">Adds a Create Unsigned button to the transfer confirmation, which creates a Partially Signed Quicksilver Transaction (PSQT) instead of sending.</string>
             </property>
            </widget>
           </item>
@@ -394,7 +394,43 @@
       <attribute name="title">
        <string>&amp;Network</string>
       </attribute>
+      <layout class="QVBoxLayout" name="verticalLayout_Network_Scroll">
+       <item>
+        <widget class="QScrollArea" name="tabNetworkScrollArea">
+         <property name="frameShape">
+          <enum>QFrame::NoFrame</enum>
+         </property>
+         <property name="widgetResizable">
+          <bool>true</bool>
+         </property>
+         <property name="horizontalScrollBarPolicy">
+          <enum>Qt::ScrollBarAlwaysOff</enum>
+         </property>
+         <property name="verticalScrollBarPolicy">
+          <enum>Qt::ScrollBarAsNeeded</enum>
+         </property>
+         <widget class="QWidget" name="tabNetworkScrollContents">
+          <property name="geometry">
+           <rect>
+            <x>0</x>
+            <y>0</y>
+            <width>680</width>
+            <height>480</height>
+           </rect>
+          </property>
       <layout class="QVBoxLayout" name="verticalLayout_Network">
+       <property name="leftMargin">
+        <number>0</number>
+       </property>
+       <property name="topMargin">
+        <number>0</number>
+       </property>
+       <property name="rightMargin">
+        <number>0</number>
+       </property>
+       <property name="bottomMargin">
+        <number>0</number>
+       </property>
        <item>
         <widget class="QCheckBox" name="runConsensus">
          <property name="toolTip">
@@ -715,6 +751,10 @@
           </size>
          </property>
         </spacer>
+       </item>
+      </layout>
+         </widget>
+        </widget>
        </item>
       </layout>
      </widget>

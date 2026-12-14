@@ -1493,7 +1493,7 @@ BOOST_AUTO_TEST_CASE(solved_block_time_follows_the_clock_not_the_template)
     // the clock, then let that window end with no cycle. The next window is the
     // one that must stamp the new time and solve.
     BOOST_CHECK(!node::WaitForTipAfterWindow(false, cuckatoo::GpuSolveStatus::kNoCycle, /*cpu_fallback=*/false, {}));
-    SetMockTime(time_built + delta);
+    SetMockTime(std::chrono::seconds{time_built + delta});
     {
         std::lock_guard lock{window_mutex};
         released = true;
@@ -1641,7 +1641,7 @@ BOOST_AUTO_TEST_CASE(rpc_generated_block_time_follows_the_clock_not_the_template
     // cycle. Later stubs exit at once: a cycle the CPU finds can still miss the
     // target, so the block may land a window or two after the next one, and
     // each of those windows must stamp the new time too.
-    SetMockTime(time_built + delta);
+    SetMockTime(std::chrono::seconds{time_built + delta});
     // S0349-A-03, kept: this writes a live consensus field while the RPC thread
     // solves. The RPC path (GenerateBlock in rpc/mining.cpp) has no solve seam,
     // unlike MiningService, and CuckatooSolve takes edge bits by value, so the

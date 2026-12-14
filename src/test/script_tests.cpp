@@ -91,6 +91,10 @@ static ScriptErrorDesc script_errors[]={
     {SCRIPT_ERR_WITNESS_PUBKEYTYPE, "WITNESS_PUBKEYTYPE"},
     {SCRIPT_ERR_OP_CODESEPARATOR, "OP_CODESEPARATOR"},
     {SCRIPT_ERR_SIG_FINDANDDELETE, "SIG_FINDANDDELETE"},
+    {SCRIPT_ERR_SLHDSA_SIG_SIZE, "SLHDSA_SIG_SIZE"},
+    {SCRIPT_ERR_SLHDSA_SIG_HASHTYPE, "SLHDSA_SIG_HASHTYPE"},
+    {SCRIPT_ERR_SLHDSA_SIG, "SLHDSA_SIG"},
+    {SCRIPT_ERR_SECP_SUNSET, "SECP_SUNSET"},
 };
 
 static std::string FormatScriptError(ScriptError_t err)
@@ -128,8 +132,8 @@ void DoTest(const CScript& scriptPubKey, const CScript& scriptSig, const CScript
     // Verify that removing flags from a passing test or adding flags to a failing test does not change the result.
     // Draw from every declared flag (bits 0 to SCRIPT_VERIFY_END_MARKER's predecessor),
     // not only the low 16, so Taproot and the newer policy flags are toggled too.
-    static_assert(SCRIPT_VERIFY_END_MARKER == (1U << 20) + 1, "update the flag mask below");
-    constexpr uint32_t all_flags{(1U << 21) - 1};
+    static_assert(SCRIPT_VERIFY_END_MARKER == (1U << 22) + 1, "update the flag mask below");
+    constexpr uint32_t all_flags{(1U << 23) - 1};
     for (int i = 0; i < 16; ++i) {
         uint32_t extra_flags(m_rng.rand32() & all_flags);
         uint32_t combined_flags{expect ? (flags & ~extra_flags) : (flags | extra_flags)};
@@ -1218,19 +1222,6 @@ BOOST_AUTO_TEST_CASE(sign_invalid_miniscript)
 
     // SignSignature can fail but it shouldn't raise an exception (nor crash).
     BOOST_CHECK(!SignSignature(keystore, CTransaction(prev), curr, 0, SIGHASH_ALL, sig_data));
-}
-
-/* P2A input should be considered signed. */
-BOOST_AUTO_TEST_CASE(sign_paytoanchor)
-{
-    FillableSigningProvider keystore;
-    SignatureData sig_data;
-    CMutableTransaction prev, curr;
-    prev.vout.emplace_back(0, GetScriptForDestination(PayToAnchor{}));
-
-    curr.vin.emplace_back(COutPoint{prev.GetHash(), 0});
-
-    BOOST_CHECK(SignSignature(keystore, CTransaction(prev), curr, 0, SIGHASH_ALL, sig_data));
 }
 
 BOOST_AUTO_TEST_CASE(script_standard_push)

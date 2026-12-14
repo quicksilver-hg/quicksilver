@@ -202,7 +202,7 @@ public:
     virtual bool hasBlocks(const uint256& block_hash, int min_height = 0, std::optional<int> max_height = {}) = 0;
 
     //! Check if transaction is in relaypool.
-    virtual bool isInRelayPool(const uint256& txid) = 0;
+    virtual bool isInRelayPool(const Txid& txid) = 0;
 
     //! Transaction is added to memory pool and broadcast to all peers if relay is set to true.
     //! Return the node's classified submission result.
@@ -211,7 +211,7 @@ public:
                                                         std::string& err_string) = 0;
 
     //! Calculate relaypool ancestor and descendant counts for the given transaction.
-    virtual void getTransactionAncestry(const uint256& txid, size_t& ancestors, size_t& descendants, size_t* ancestorsize = nullptr) = 0;
+    virtual void getTransactionAncestry(const Txid& txid, size_t& ancestors, size_t& descendants, size_t* ancestorsize = nullptr) = 0;
 
     //! Get the node's package limits.
     //! Currently only returns the ancestor and descendant count limits, but could be enhanced to

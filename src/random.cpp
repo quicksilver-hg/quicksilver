@@ -22,6 +22,7 @@
 #include <util/time.h>
 
 #include <array>
+#include <atomic>
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -648,8 +649,20 @@ void FastRandomContext::Reseed(const uint256& seed) noexcept
     rng = {MakeByteSpan(seed)};
 }
 
+namespace {
+/** Source of OS randomness for Random_SanityCheck(); nullptr means GetOSRand. Only tests set it. */
+std::atomic<void (*)(unsigned char*)> g_sanity_check_os_rand{nullptr};
+} // namespace
+
+void Random_SetSanityCheckSourceForTesting(void (*source)(unsigned char* ent32))
+{
+    g_sanity_check_os_rand.store(source);
+}
+
 bool Random_SanityCheck()
 {
+    void (*const source)(unsigned char*){g_sanity_check_os_rand.load()};
+    void (*const os_rand)(unsigned char*){source ? source : &GetOSRand};
     uint64_t start = GetPerformanceCounter();
 
     /* This does not measure the quality of randomness, but it does test that
@@ -664,7 +677,7 @@ bool Random_SanityCheck()
     /* Loop until all bytes have been overwritten at least once, or max number tries reached */
     do {
         memset(data, 0, NUM_OS_RANDOM_BYTES);
-        GetOSRand(data);
+        os_rand(data);
         for (int x=0; x < NUM_OS_RANDOM_BYTES; ++x) {
             overwritten[x] |= (data[x] != 0);
         }

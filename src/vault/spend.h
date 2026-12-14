@@ -67,6 +67,32 @@ bool AllowsTxPowCpuFallback(uint8_t edgebits);
 //! The transfer failure that directs the user to configure a graphics card.
 bilingual_str TxProofNeedsGraphicsCardError();
 
+//! Measured on main's graph (2026-12-08): one cycle takes about 68 s on one RX 570 (34 s on two) and
+//! about 158 s on one RX 480; about 16 minutes on an 8-thread CPU (design note, 2026-12-04).
+//! Each cycle is a random draw, so these are averages for estimates only.
+static constexpr int64_t DEFAULT_GPU_SECONDS_PER_CYCLE{68};
+static constexpr int64_t DEFAULT_CPU_SECONDS_PER_CYCLE{960};
+
+/** The expected cycles a proof against `target` takes to grind: the work behind it. A cycle's
+ *  proof hash is a uniform draw, so it meets the target once in that many cycles on average. */
+uint64_t ExpectedTxPowCycles(const uint256& target);
+
+/** Seconds one cycle of a transfer's proof is expected to take here: the graphics card's default
+ *  when a helper is set up and the last card listing (if any) found a usable card, else the CPU's.
+ *  Zero where those measurements do not apply: sandbox's graph solves in well under a second, and
+ *  with fTxPowNoCycle there is no solve at all. */
+int64_t TxPowSecondsPerCycle();
+//! Replace TxPowSecondsPerCycle() in tests only. Pass std::nullopt to restore it.
+void SetTxPowSecondsPerCycleForTesting(std::optional<int64_t> seconds);
+
+/** F-623: call before a grind that this vault signs after. Every spend the vault signs is ground
+ *  first and signed second, whatever its inputs. Refuses when the vault is encrypted, on a timed
+ *  unlock (nRelockTime, from vaultpassphrase), and locks again sooner than the grind of `tx` against
+ *  `bytes` at `anchor_height` is expected to take: the signing that follows would find the vault
+ *  locked and the grind would be lost. */
+std::optional<bilingual_str> CheckUnlockOutlastsProof(CVault& vault, const CMutableTransaction& tx, uint64_t bytes, int anchor_height)
+    EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault);
+
 /** Quicksilver: grind `txNew`'s per-tx Cuckatoo proof and write the tail into it.
  *
  * Sets nAnchorHeight, nCycle and nPowNonce. `bytes` is the WITH-witness serialized
@@ -215,6 +241,11 @@ util::Result<SelectionResult> AttemptSelection(const CAmount& nTargetValue, Outp
 util::Result<SelectionResult> ChooseSelectionResult(const CAmount& nTargetValue, Groups& groups, const CoinSelectionParams& coin_selection_params);
 
 // User manually selected inputs that must be part of the transaction
+/** F-724: whether a coin of this script can still be spent after the secp256k1 sunset (witness v2 only). */
+bool IsSpendableAfterSecpSunset(const CScript& script);
+/** F-724: the error for a spend that needs coins the secp256k1 sunset locked. */
+bilingual_str SecpSunsetError();
+
 struct PreSelectedInputs
 {
     std::set<std::shared_ptr<COutput>> coins;

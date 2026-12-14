@@ -15,6 +15,7 @@
 #include <script/script.h>
 #include <script/signingprovider.h>
 #include <script/solver.h>
+#include <slhdsakey.h>
 #include <uint256.h>
 #include <util/translation.h>
 #include <util/vector.h>
@@ -87,6 +88,25 @@ bool MutableTransactionSignatureCreator::CreateSchnorrSig(const SigningProvider&
     sig.resize(64);
     // Use uint256{} as aux_rnd for now.
     if (!key.SignSchnorr(hash, sig, merkle_root, {})) return false;
+    if (nHashType) sig.push_back(nHashType);
+    return true;
+}
+
+bool MutableTransactionSignatureCreator::CreateSLHDSASig(const SigningProvider& provider, std::vector<unsigned char>& sig, const uint256& pubkey) const
+{
+    SLHDSAKey key;
+    if (!provider.GetSLHDSAKey(pubkey, key)) return false;
+
+    // The message is BIP341's key-path message under the witness v2 tag, so it needs the same
+    // precomputed data as Taproot signing.
+    if (!m_txdata || !m_txdata->m_bip341_taproot_ready || !m_txdata->m_spent_outputs_ready) return false;
+
+    ScriptExecutionData execdata;
+    execdata.m_annex_init = true;
+    execdata.m_annex_present = false;
+    uint256 hash;
+    if (!SignatureHashSchnorr(hash, execdata, m_txto, nIn, nHashType, SigVersion::WITNESS_V2_PQ, *m_txdata, MissingDataBehavior::FAIL)) return false;
+    if (!key.Sign(hash, sig)) return false;
     if (nHashType) sig.push_back(nHashType);
     return true;
 }
@@ -477,8 +497,18 @@ static bool SignStep(const SigningProvider& provider, const BaseSignatureCreator
     case TxoutType::WITNESS_V1_TAPROOT:
         return SignTaproot(provider, creator, WitnessV1Taproot(XOnlyPubKey{vSolutions[0]}), sigdata, ret);
 
-    case TxoutType::ANCHOR:
+    case TxoutType::WITNESS_V2_SLHDSA: {
+        // F-724: the witness is the signature alone. A signature already in sigdata (from a PSQT) is used as is.
+        if (sigversion != SigVersion::BASE) return false;
+        if (sigdata.slhdsa_sig.empty()) {
+            const uint256 pubkey{vSolutions[0]};
+            std::vector<unsigned char> new_sig;
+            if (!creator.CreateSLHDSASig(provider, new_sig, pubkey)) return false;
+            sigdata.slhdsa_sig = std::move(new_sig);
+        }
+        ret.push_back(sigdata.slhdsa_sig);
         return true;
+    }
     } // no default case, so the compiler can warn about missing cases
     assert(false);
 }
@@ -563,6 +593,12 @@ bool ProduceSignature(const SigningProvider& provider, const BaseSignatureCreato
             sigdata.scriptWitness.stack = std::move(result);
         }
         result.clear();
+    } else if (whichType == TxoutType::WITNESS_V2_SLHDSA && !P2SH) {
+        sigdata.witness = true;
+        if (solved) {
+            sigdata.scriptWitness.stack = std::move(result);
+        }
+        result.clear();
     } else if (solved && whichType == TxoutType::WITNESS_UNKNOWN) {
         sigdata.witness = true;
     }
@@ -574,8 +610,18 @@ bool ProduceSignature(const SigningProvider& provider, const BaseSignatureCreato
     sigdata.scriptSig = PushAll(result);
 
     // Test solution
-    sigdata.complete = solved && VerifyScript(sigdata.scriptSig, fromPubKey, &sigdata.scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS, creator.Checker());
+    sigdata.complete = solved && VerifyScript(sigdata.scriptSig, fromPubKey, &sigdata.scriptWitness, SignerVerifyFlags(fromPubKey), creator.Checker());
     return sigdata.complete;
+}
+
+unsigned int SignerVerifyFlags(const CScript& scriptPubKey)
+{
+    int version;
+    std::vector<unsigned char> program;
+    if (scriptPubKey.IsWitnessProgram(version, program) && version == 2 && program.size() == WITNESS_V2_SLHDSA_SIZE) {
+        return STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_PQ;
+    }
+    return STANDARD_SCRIPT_VERIFY_FLAGS;
 }
 
 namespace {
@@ -623,7 +669,7 @@ SignatureData DataFromTransaction(const CMutableTransaction& tx, unsigned int nI
     // Get signatures
     MutableTransactionSignatureChecker tx_checker(&tx, nIn, txout.nValue, MissingDataBehavior::FAIL);
     SignatureExtractorChecker extractor_checker(data, tx_checker);
-    if (VerifyScript(data.scriptSig, txout.scriptPubKey, &data.scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS, extractor_checker)) {
+    if (VerifyScript(data.scriptSig, txout.scriptPubKey, &data.scriptWitness, SignerVerifyFlags(txout.scriptPubKey), extractor_checker)) {
         data.complete = true;
         return data;
     }
@@ -698,6 +744,9 @@ void SignatureData::MergeSignatureData(SignatureData sigdata)
     if (witness_script.empty() && !sigdata.witness_script.empty()) {
         witness_script = sigdata.witness_script;
     }
+    if (slhdsa_sig.empty() && !sigdata.slhdsa_sig.empty()) {
+        slhdsa_sig = std::move(sigdata.slhdsa_sig);
+    }
     signatures.insert(std::make_move_iterator(sigdata.signatures.begin()), std::make_move_iterator(sigdata.signatures.end()));
 }
 
@@ -709,6 +758,7 @@ public:
     DummySignatureChecker() = default;
     bool CheckECDSASignature(const std::vector<unsigned char>& sig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const override { return sig.size() != 0; }
     bool CheckSchnorrSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror) const override { return sig.size() != 0; }
+    bool CheckSLHDSASignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, ScriptExecutionData& execdata, ScriptError* serror) const override { return sig.size() != 0; }
     bool CheckLockTime(const CScriptNum& nLockTime) const override { return true; }
     bool CheckSequence(const CScriptNum& nSequence) const override { return true; }
 };
@@ -742,6 +792,12 @@ public:
     bool CreateSchnorrSig(const SigningProvider& provider, std::vector<unsigned char>& sig, const XOnlyPubKey& pubkey, const uint256* leaf_hash, const uint256* tweak, SigVersion sigversion) const override
     {
         sig.assign(64, '\000');
+        return true;
+    }
+    bool CreateSLHDSASig(const SigningProvider& provider, std::vector<unsigned char>& sig, const uint256& pubkey) const override
+    {
+        // SIGHASH_DEFAULT: the signature alone.
+        sig.assign(SLHDSA_SIGNATURE_SIZE, '\000');
         return true;
     }
 };
@@ -808,7 +864,7 @@ bool SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore, 
         }
 
         ScriptError serror = SCRIPT_ERR_OK;
-        if (!sigdata.complete && !VerifyScript(txin.scriptSig, prevPubKey, &txin.scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS, TransactionSignatureChecker(&txConst, i, amount, txdata, MissingDataBehavior::FAIL), &serror)) {
+        if (!sigdata.complete && !VerifyScript(txin.scriptSig, prevPubKey, &txin.scriptWitness, SignerVerifyFlags(prevPubKey), TransactionSignatureChecker(&txConst, i, amount, txdata, MissingDataBehavior::FAIL), &serror)) {
             if (serror == SCRIPT_ERR_INVALID_STACK_OPERATION) {
                 // Unable to sign input and verification failed (possible attempt to partially sign).
                 input_errors[i] = Untranslated("Unable to sign input, invalid stack size (possibly missing key)");

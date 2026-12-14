@@ -286,6 +286,11 @@ inline std::ostream& operator<<(std::ostream& os, const std::optional<T>& v)
 std::ostream& operator<<(std::ostream& os, const arith_uint256& num);
 std::ostream& operator<<(std::ostream& os, const uint160& num);
 std::ostream& operator<<(std::ostream& os, const uint256& num);
+template <bool has_witness>
+std::ostream& operator<<(std::ostream& os, const transaction_identifier<has_witness>& id)
+{
+    return os << id.ToString();
+}
 // @}
 
 /**

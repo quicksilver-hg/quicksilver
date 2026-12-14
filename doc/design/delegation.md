@@ -12,7 +12,11 @@ The transaction proof-of-work pre-image commits to version, prevouts, sequences,
 outputs, locktime, anchor height, anchor hash and the nonce. It does **not** commit to
 `scriptSig` and does **not** commit to the witness — see `PowPreimage` in
 [transaction.h](../../src/primitives/transaction.h). The vault grinds *before* signing
-([vault/spend.cpp](../../src/vault/spend.cpp)).
+([vault/spend.cpp](../../src/vault/spend.cpp)): it builds the transaction, grinds the
+proof on the unsigned transaction, then signs. A witness v2 signature with hash type
+`SIGHASH_DEFAULT` or `SIGHASH_ALL` covers the finished proof (anchor height, nonce and
+cycle), so it can only be made after the grind; secp256k1 signatures do not cover it
+(F-623, [transaction-pow.md](transaction-pow.md)).
 
 Two properties follow, and both are structural rather than promised:
 
@@ -22,8 +26,9 @@ Two properties follow, and both are structural rather than promised:
   is applied afterwards by the holder of the key. There is nothing to steal.
 
 So the mechanism a grind market would need already exists. A third party can be handed
-an unsigned transaction, can perform minutes of work on it, and can return a nonce that
-the sender verifies and signs over.
+an unsigned transaction, can perform minutes of work on it, and can return the proof
+(nonce and cycle) for the sender to verify and then sign. A witness v2 signature made
+that way covers the proof, so after it nobody without the key can change the txid.
 
 Extending the pre-image to cover the witness was considered and rejected: third-party
 witness malleability would then invalidate other people's proofs. This is the same

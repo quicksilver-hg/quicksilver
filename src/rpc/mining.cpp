@@ -380,8 +380,8 @@ static RPCHelpMan generateblock()
         const auto& str{raw_txs_or_txids[i].get_str()};
 
         CMutableTransaction mtx;
-        if (auto hash{uint256::FromHex(str)}) {
-            const auto tx{relaypool.get(*hash)};
+        if (auto txid{Txid::FromHex(str)}) {
+            const auto tx{relaypool.get(*txid)};
             if (!tx) {
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Transaction %s not in the relay pool.", str));
             }
@@ -976,8 +976,9 @@ static RPCHelpMan getblocktemplate()
         CBlockIndex* pindexPrevNew = chainman.m_blockman.LookupBlockIndex(tip);
         time_start = GetTime<std::chrono::seconds>().count();
 
-        // Create new block
-        block_template = miner.createNewBlock();
+        // Create new block. The caller builds its own coinbase; this placeholder pays OP_RETURN,
+        // which the post-quantum fork's output rule (D8) allows, so the template passes validity.
+        block_template = miner.createNewBlock({.coinbase_output_script = CScript() << OP_RETURN});
         CHECK_NONFATAL(block_template);
 
 
@@ -994,13 +995,13 @@ static RPCHelpMan getblocktemplate()
     UniValue aCaps(UniValue::VARR); aCaps.push_back("proposal");
 
     UniValue transactions(UniValue::VARR);
-    std::map<uint256, int64_t> setTxIndex;
+    std::map<Txid, int64_t> setTxIndex;
     std::vector<CAmount> tx_sigops{block_template->getTxSigops()};
 
     int i = 0;
     for (const auto& it : block.vtx) {
         const CTransaction& tx = *it;
-        uint256 txHash = tx.GetHash();
+        const Txid& txHash = tx.GetHash();
         setTxIndex[txHash] = i++;
 
         if (tx.IsCoinBase())

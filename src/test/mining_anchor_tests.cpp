@@ -76,7 +76,7 @@ BOOST_AUTO_TEST_CASE(stale_anchor_excluded_from_block)
 
     auto tmpl = BlockAssembler{m_node.chainman->ActiveChainstate(), m_node.relaypool.get(), {}}.CreateNewBlock();
     BOOST_REQUIRE(tmpl);
-    std::set<uint256> in_block;
+    std::set<Txid> in_block;
     for (const auto& tx : tmpl->block.vtx) in_block.insert(tx->GetHash());
 
     BOOST_CHECK(in_block.count(fresh->GetHash()));    // fresh included

@@ -101,8 +101,9 @@ def self_test() -> list[str]:
         "of emitting an under-proved transaction. Set -prove=0 for offline tests only; "
         "the transaction will not relay. (default: 1)"
     )
+    # The current help; `spend` replaced `signbundle` with the co-sign flow (F-724).
     new = (
-        "Create per-tx proof-of-work for signbundle. Proving reads the anchor's "
+        "Create per-tx proof-of-work for spend. Proving reads the anchor's "
         "congestion multiplier from the header store, so -prove=1 works at any "
         "synced header, not only at genesis. Set -prove=0 for offline tests only; "
         "the transaction will not relay. (default: 1)"

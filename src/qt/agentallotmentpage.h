@@ -45,9 +45,6 @@ private:
     void savePaymentReceiptToAgentInbox();
     void saveFundingReceipts(const vault::AgentAllotmentRecord& record, CAmount funding_available);
     void copyAgentBundle(const vault::AgentAllotmentRecord& record, CAmount funding_available);
-    void reviewAgentSpendRequest();
-    void cosignAgentSpendRequest();
-    void updateCosignState();
     void updateRecordedSetups();
     void updateCreateState();
     void updatePolicyReviewState();
@@ -69,15 +66,6 @@ private:
     QLabel* m_payment_receipt_state{nullptr};
     QPushButton* m_payment_receipt_review_button{nullptr};
     QPushButton* m_payment_receipt_save_button{nullptr};
-    QPlainTextEdit* m_cosign_edit{nullptr};
-    QLabel* m_cosign_state{nullptr};
-    QPushButton* m_cosign_review_button{nullptr};
-    QPushButton* m_cosign_button{nullptr};
-    QPushButton* m_cosign_refuse_button{nullptr};
-    QString m_reviewed_request;
-    //! Advanced by every review, edit, refusal and model change, so an unlock
-    //! started for one review cannot co-sign after that review is gone.
-    quint64 m_cosign_generation{0};
 };
 
 #endif // QUICKSILVER_QT_AGENTALLOTMENTPAGE_H

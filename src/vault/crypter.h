@@ -13,7 +13,10 @@
 #include <support/cleanse.h>
 #include <uint256.h>
 
+#include <chrono>
 #include <cstring>
+#include <functional>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -36,6 +39,17 @@ const unsigned int VAULT_CRYPTO_IV_SIZE = 16;
  * master key's key as the encryption key (see CCrypter below).
  */
 
+/** How long one master-key derivation should take on the machine that sets the
+ *  passphrase. The iteration count it yields is stored in the key record
+ *  (CMasterKey::nDeriveIterations), so a vault keeps the strength it was given
+ *  until its passphrase is next set or changed. */
+static constexpr std::chrono::milliseconds VAULT_KDF_TARGET{1000};
+/** The fewest iterations a newly set passphrase is given, however fast or slow
+ *  the calibration measured the machine. Records with fewer still open.
+ *  Raised tenfold with the target (F-680): the floor stays the count that met the
+ *  target on the slowest hardware the old 25,000 was chosen for. */
+static constexpr unsigned int VAULT_KDF_MIN_ROUNDS{250'000};
+
 /** Master key for vault encryption */
 class CMasterKey
 {
@@ -53,9 +67,7 @@ public:
 
     CMasterKey()
     {
-        // 25000 rounds is just under 0.1 seconds on a 1.86 GHz Pentium M
-        // ie slightly lower than the lowest hardware we need bother supporting
-        nDeriveIterations = 25000;
+        nDeriveIterations = VAULT_KDF_MIN_ROUNDS;
     }
 };
 
@@ -104,6 +116,17 @@ public:
         CleanKey();
     }
 };
+
+/** Choose the master-key iteration count for a passphrase being set.
+ *  time_rounds derives once with the given count and returns how long it took,
+ *  or nullopt if the derivation failed. Two timed derivations scale the count
+ *  towards target; the result is at least VAULT_KDF_MIN_ROUNDS and at most the
+ *  largest count CCrypter::SetKeyFromPassphrase accepts. Returns 0 if a timed
+ *  derivation failed. */
+unsigned int CalibrateDeriveIterations(const std::function<std::optional<std::chrono::nanoseconds>(unsigned int)>& time_rounds,
+                                       std::chrono::nanoseconds target = VAULT_KDF_TARGET);
+/** The same, timing real derivations of passphrase with salt on this machine. */
+unsigned int CalibrateDeriveIterations(const SecureString& passphrase, std::span<const unsigned char> salt);
 
 bool EncryptSecret(const CKeyingMaterial& vMasterKey, const CKeyingMaterial &vchPlaintext, const uint256& nIV, std::vector<unsigned char> &vchCiphertext);
 bool DecryptSecret(const CKeyingMaterial& master_key, std::span<const unsigned char> ciphertext, const uint256& iv, CKeyingMaterial& plaintext);

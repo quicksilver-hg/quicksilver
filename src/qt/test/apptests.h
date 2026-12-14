@@ -43,6 +43,8 @@ private Q_SLOTS:
     void consensusOnOptionsUntickWaitsForRestart();
     void optionsSaveWithNoNode();
     void networkPageOpensWithConsensusOff();
+    void torSetupPointerOpensOptionsOnNetwork();
+    void railReachesEveryDestinationWhenShort();
     void headerHidesTheCurrentPagesButton();
     // F-720: the first-run dialog's Consensus choice. These use the consensus-off
     // window and no node thread, so they too run before appTests.

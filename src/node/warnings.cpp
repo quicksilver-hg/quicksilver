@@ -8,8 +8,11 @@
 
 #include <node/warnings.h>
 
+#include <common/lockedmemory.h>
 #include <common/system.h>
+#include <logging.h>
 #include <node/interface_ui.h>
+#include <support/lockedpool.h>
 #include <sync.h>
 #include <univalue.h>
 #include <util/translation.h>
@@ -50,6 +53,15 @@ std::vector<bilingual_str> Warnings::GetMessages() const
         messages.push_back(msg);
     }
     return messages;
+}
+
+void WarnOnLockedMemoryFailure(LockedPool& pool, Warnings& warnings)
+{
+    pool.SetLockingFailedNotifier([&pool, &warnings] {
+        const LockedPool::Stats stats{pool.stats()};
+        LogWarning(HgLog::VAULT, "%s\n", common::LockedMemoryFailureLogLine(stats.locked, stats.total));
+        warnings.Set(Warning::LOCKED_MEMORY_UNAVAILABLE, common::LockedMemoryUnavailableWarning());
+    });
 }
 
 UniValue GetWarningsForRpc(const Warnings& warnings)

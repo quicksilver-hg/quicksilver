@@ -57,24 +57,30 @@ class VaultCreateDescriptorTest(QuicksilverTestFramework):
         assert_equal(len(vault.gethdkeys()), 1)
         assert_equal(new_descs, expected_descs)
 
+        self.log.info("The vault makes no Taproot descriptor (F-677)")
+        assert_raises_rpc_error(-5, "Error: bech32m addresses cannot be created.", vault.createvaultdescriptor, "bech32m")
+        assert not any(d["desc"].startswith("tr(") for d in vault.listdescriptors()["descriptors"])
+
         self.log.info("Test descriptor creation options")
-        old_descs = set([(d["desc"], d["active"], d["internal"]) for d in vault.listdescriptors(private=True)["descriptors"]])
-        vault.createvaultdescriptor(type="bech32m", internal=False)
-        curr_descs = set([(d["desc"], d["active"], d["internal"]) for d in vault.listdescriptors(private=True)["descriptors"]])
+        # The imported pkh() descriptor has its own path, so base58 descriptors are still to be made. The new
+        # external one replaces it as the active one, so only active descriptors are compared.
+        old_descs = set([(d["desc"], d["active"], d["internal"]) for d in vault.listdescriptors(private=True)["descriptors"] if d["active"]])
+        vault.createvaultdescriptor(type="base58", internal=False)
+        curr_descs = set([(d["desc"], d["active"], d["internal"]) for d in vault.listdescriptors(private=True)["descriptors"] if d["active"]])
         new_descs = list(curr_descs - old_descs)
         assert_equal(len(new_descs), 1)
         assert_equal(len(vault.gethdkeys()), 1)
-        assert_equal(new_descs[0][0], descsum_create(f"tr({xprv}/86h/1h/0h/0/*)"))
+        assert_equal(new_descs[0][0], descsum_create(f"pkh({xprv}/44h/1h/0h/0/*)"))
         assert_equal(new_descs[0][1], True)
         assert_equal(new_descs[0][2], False)
 
         old_descs = curr_descs
-        vault.createvaultdescriptor(type="bech32m", internal=True)
-        curr_descs = set([(d["desc"], d["active"], d["internal"]) for d in vault.listdescriptors(private=True)["descriptors"]])
+        vault.createvaultdescriptor(type="base58", internal=True)
+        curr_descs = set([(d["desc"], d["active"], d["internal"]) for d in vault.listdescriptors(private=True)["descriptors"] if d["active"]])
         new_descs = list(curr_descs - old_descs)
         assert_equal(len(new_descs), 1)
         assert_equal(len(vault.gethdkeys()), 1)
-        assert_equal(new_descs[0][0], descsum_create(f"tr({xprv}/86h/1h/0h/1/*)"))
+        assert_equal(new_descs[0][0], descsum_create(f"pkh({xprv}/44h/1h/0h/1/*)"))
         assert_equal(new_descs[0][1], True)
         assert_equal(new_descs[0][2], True)
 
@@ -94,11 +100,13 @@ class VaultCreateDescriptorTest(QuicksilverTestFramework):
         assert_equal(len(vault.gethdkeys()), 2)
 
         assert_raises_rpc_error(-5, "Unable to determine which HD key to use from active descriptors. Please specify with 'hdkey'", vault.createvaultdescriptor, "bech32")
-        assert_raises_rpc_error(-4, "Descriptor already exists", vault.createvaultdescriptor, type="bech32m", hdkey=vault_xpub)
-        assert_raises_rpc_error(-5, "Unable to parse HD key. Please provide a valid qpub", vault.createvaultdescriptor, type="bech32m", hdkey=xprv)
+        # A new vault already has its pkh() descriptors from its own key. (Taproot, which a new vault
+        # lacks, was used here before; the vault makes no Taproot descriptor, F-677.)
+        assert_raises_rpc_error(-4, "Descriptor already exists", vault.createvaultdescriptor, type="base58", hdkey=vault_xpub)
+        assert_raises_rpc_error(-5, "Unable to parse HD key. Please provide a valid qpub", vault.createvaultdescriptor, type="base58", hdkey=xprv)
 
-        # Able to replace tr() descriptor with other hd key
-        vault.createvaultdescriptor(type="bech32m", hdkey=xpub)
+        # Able to replace pkh() descriptor with other hd key
+        vault.createvaultdescriptor(type="base58", hdkey=xpub)
 
     def test_encrypted(self):
         self.log.info("Test createvaultdescriptor with encrypted vaults")
@@ -113,10 +121,10 @@ class VaultCreateDescriptorTest(QuicksilverTestFramework):
             assert_equal(vault.importdescriptors([{"desc": descsum_create(f"wpkh({xprv}/0/0/*)"), "timestamp": "now", "active": True}])[0]["success"], True)
         assert_equal(len(vault.gethdkeys()), 1)
 
-        assert_raises_rpc_error(-13, "Error: Please enter the vault passphrase with vaultpassphrase first.", vault.createvaultdescriptor, type="bech32m")
+        assert_raises_rpc_error(-13, "Error: Please enter the vault passphrase with vaultpassphrase first.", vault.createvaultdescriptor, type="base58")
 
         with VaultUnlock(vault, "pass"):
-            vault.createvaultdescriptor(type="bech32m")
+            vault.createvaultdescriptor(type="base58")
 
 
 

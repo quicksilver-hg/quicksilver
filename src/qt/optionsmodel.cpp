@@ -701,10 +701,13 @@ bool OptionsModel::setOption(OptionID option, const QVariant& value, const std::
             setRestartRequired(true);
         }
         break;
-    case MaskValues:
+    case MaskValues: {
+        const bool was = m_mask_values;
         m_mask_values = value.toBool();
         settings.setValue("mask_values", m_mask_values);
+        if (m_mask_values != was) Q_EMIT maskValuesChanged(m_mask_values);
         break;
+    }
     default:
         break;
     }

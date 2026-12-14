@@ -144,6 +144,17 @@ enum : uint32_t {
     // Making unknown public key versions (in BIP 342 scripts) non-standard
     SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE = (1U << 20),
 
+    // Witness version 2 with a 32-byte program is an SLH-DSA-SHA2-128s public key (F-724).
+    // Without this flag such outputs are unencumbered, like any other unknown witness program.
+    //
+    SCRIPT_VERIFY_PQ = (1U << 21),
+
+    // secp256k1 sunset (F-724): any attempt to verify a non-empty ECDSA or Schnorr
+    // signature fails the script (SCRIPT_ERR_SECP_SUNSET). Empty signatures still
+    // evaluate to false without verification.
+    //
+    SCRIPT_VERIFY_NO_SECP = (1U << 22),
+
     // Constants to point to the highest flag in use. Add new flags above this line.
     //
     SCRIPT_VERIFY_END_MARKER
@@ -194,7 +205,16 @@ enum class SigVersion
     WITNESS_V0 = 1,  //!< Witness v0 (P2WPKH and P2WSH); see BIP 141
     TAPROOT = 2,     //!< Native witness v1 with 32-byte program, key path spending; see BIP 341
     TAPSCRIPT = 3,   //!< Native witness v1 with 32-byte program, script path spending, leaf version 0xc0; see BIP 342
+    WITNESS_V2_PQ = 4, //!< Native witness v2 with 32-byte program: an SLH-DSA-SHA2-128s public key (F-724)
 };
+
+/** Whether a witness v2 (SLH-DSA) signature with this hash type commits to the transaction's
+ *  proof-of-work tail (nAnchorHeight, nPowNonce, nCycle): SIGHASH_DEFAULT and SIGHASH_ALL do;
+ *  ANYONECANPAY, NONE and SINGLE do not (F-623). Such a signature must be made after the grind. */
+constexpr bool PQSighashCommitsPowTail(int hash_type)
+{
+    return hash_type == SIGHASH_DEFAULT || hash_type == SIGHASH_ALL;
+}
 
 struct ScriptExecutionData
 {
@@ -228,6 +248,10 @@ struct ScriptExecutionData
 static constexpr size_t WITNESS_V0_SCRIPTHASH_SIZE = 32;
 static constexpr size_t WITNESS_V0_KEYHASH_SIZE = 20;
 static constexpr size_t WITNESS_V1_TAPROOT_SIZE = 32;
+static constexpr size_t WITNESS_V2_SLHDSA_SIZE = 32;
+/** A witness v2 spend is one stack element: the SLH-DSA-SHA2-128s signature, optionally
+ *  followed by one hash-type byte (never SIGHASH_DEFAULT, which is implied by its absence). */
+static constexpr size_t SLHDSA_SIGNATURE_SIZE = 7856;
 
 static constexpr uint8_t TAPROOT_LEAF_MASK = 0xfe;
 static constexpr uint8_t TAPROOT_LEAF_TAPSCRIPT = 0xc0;
@@ -239,6 +263,7 @@ static constexpr size_t TAPROOT_CONTROL_MAX_SIZE = TAPROOT_CONTROL_BASE_SIZE + T
 extern const HashWriter HASHER_TAPSIGHASH; //!< Hasher with tag "TapSighash" pre-fed to it.
 extern const HashWriter HASHER_TAPLEAF;    //!< Hasher with tag "TapLeaf" pre-fed to it.
 extern const HashWriter HASHER_TAPBRANCH;  //!< Hasher with tag "TapBranch" pre-fed to it.
+extern const HashWriter HASHER_PQSIGHASH;  //!< Hasher with tag "QSPQ/SigHash" pre-fed to it (witness v2).
 
 template <class T>
 uint256 SignatureHash(const CScript& scriptCode, const T& txTo, unsigned int nIn, int32_t nHashType, const CAmount& amount, SigVersion sigversion, const PrecomputedTransactionData* cache = nullptr);
@@ -252,6 +277,11 @@ public:
     }
 
     virtual bool CheckSchnorrSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const
+    {
+        return false;
+    }
+
+    virtual bool CheckSLHDSASignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const
     {
         return false;
     }
@@ -294,12 +324,14 @@ private:
 protected:
     virtual bool VerifyECDSASignature(const std::vector<unsigned char>& vchSig, const CPubKey& vchPubKey, const uint256& sighash) const;
     virtual bool VerifySchnorrSignature(Span<const unsigned char> sig, const XOnlyPubKey& pubkey, const uint256& sighash) const;
+    virtual bool VerifySLHDSASignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, const uint256& sighash) const;
 
 public:
     GenericTransactionSignatureChecker(const T* txToIn, unsigned int nInIn, const CAmount& amountIn, MissingDataBehavior mdb) : txTo(txToIn), m_mdb(mdb), nIn(nInIn), amount(amountIn), txdata(nullptr) {}
     GenericTransactionSignatureChecker(const T* txToIn, unsigned int nInIn, const CAmount& amountIn, const PrecomputedTransactionData& txdataIn, MissingDataBehavior mdb) : txTo(txToIn), m_mdb(mdb), nIn(nInIn), amount(amountIn), txdata(&txdataIn) {}
     bool CheckECDSASignature(const std::vector<unsigned char>& scriptSig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const override;
     bool CheckSchnorrSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override;
+    bool CheckSLHDSASignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override;
     bool CheckLockTime(const CScriptNum& nLockTime) const override;
     bool CheckSequence(const CScriptNum& nSequence) const override;
 };
@@ -323,6 +355,11 @@ public:
     bool CheckSchnorrSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override
     {
         return m_checker.CheckSchnorrSignature(sig, pubkey, sigversion, execdata, serror);
+    }
+
+    bool CheckSLHDSASignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override
+    {
+        return m_checker.CheckSLHDSASignature(sig, pubkey, execdata, serror);
     }
 
     bool CheckLockTime(const CScriptNum& nLockTime) const override

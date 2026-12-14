@@ -130,19 +130,15 @@ BOOST_AUTO_TEST_CASE(script_standard_Solver_success)
     BOOST_CHECK(solutions[0] == std::vector<unsigned char>{16});
     BOOST_CHECK(solutions[1] == ToByteVector(uint256::ONE));
 
-    // TxoutType::ANCHOR
+    // F-677: OP_1 <0x4e73> (the inherited pay-to-anchor form) has no type of its own: it is an
+    // unknown witness program like any other 2-byte witness v1 program.
     std::vector<unsigned char> anchor_bytes{0x4e, 0x73};
     s.clear();
     s << OP_1 << anchor_bytes;
-    BOOST_CHECK_EQUAL(Solver(s, solutions), TxoutType::ANCHOR);
-    BOOST_CHECK(solutions.empty());
-
-    // Sanity-check IsPayToAnchor
-    int version{-1};
-    std::vector<unsigned char> witness_program;
-    BOOST_CHECK(s.IsPayToAnchor());
-    BOOST_CHECK(s.IsWitnessProgram(version, witness_program));
-    BOOST_CHECK(CScript::IsPayToAnchor(version, witness_program));
+    BOOST_CHECK_EQUAL(Solver(s, solutions), TxoutType::WITNESS_UNKNOWN);
+    BOOST_CHECK_EQUAL(solutions.size(), 2U);
+    BOOST_CHECK(solutions[0] == std::vector<unsigned char>{1});
+    BOOST_CHECK(solutions[1] == anchor_bytes);
 
     // TxoutType::NONSTANDARD
     s.clear();
@@ -203,16 +199,13 @@ BOOST_AUTO_TEST_CASE(script_standard_Solver_failure)
     s << OP_0 << std::vector<unsigned char>(19, 0x01);
     BOOST_CHECK_EQUAL(Solver(s, solutions), TxoutType::NONSTANDARD);
 
-    // TxoutType::ANCHOR but wrong witness version
+    // 2-byte witness programs of other versions and data are unknown witness programs too
     s.clear();
     s << OP_2 << std::vector<unsigned char>{0x4e, 0x73};
-    BOOST_CHECK(!s.IsPayToAnchor());
     BOOST_CHECK_EQUAL(Solver(s, solutions), TxoutType::WITNESS_UNKNOWN);
 
-    // TxoutType::ANCHOR but wrong 2-byte data push
     s.clear();
     s << OP_1 << std::vector<unsigned char>{0xff, 0xff};
-    BOOST_CHECK(!s.IsPayToAnchor());
     BOOST_CHECK_EQUAL(Solver(s, solutions), TxoutType::WITNESS_UNKNOWN);
 }
 

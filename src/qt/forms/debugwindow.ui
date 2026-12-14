@@ -308,7 +308,7 @@
           </font>
          </property>
          <property name="text">
-          <string>Block chain</string>
+          <string>Blockchain</string>
          </property>
         </widget>
        </item>
@@ -367,7 +367,7 @@
           </font>
          </property>
          <property name="text">
-          <string>Memory Pool</string>
+          <string>Relay pool</string>
          </property>
         </widget>
        </item>

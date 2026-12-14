@@ -9,9 +9,11 @@
 #include <crypto/aes.h>
 #include <crypto/sha512.h>
 #include <support/cleanse.h>
+#include <util/time.h>
 
-#include <type_traits>
+#include <algorithm>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 namespace vault {
@@ -60,6 +62,40 @@ bool CCrypter::SetKeyFromPassphrase(const SecureString& key_data, const std::spa
 
     fKeySet = true;
     return true;
+}
+
+unsigned int CalibrateDeriveIterations(const std::function<std::optional<std::chrono::nanoseconds>(unsigned int)>& time_rounds,
+                                       const std::chrono::nanoseconds target)
+{
+    // SetKeyFromPassphrase refuses anything larger, so a calibrated count never may exceed it.
+    constexpr double max_rounds{std::numeric_limits<int>::max()};
+    // Rounds that would take target, given that `rounds` took the measured time. The
+    // measurement is floored at 1 ns so a clock that reports no elapsed time cannot divide
+    // by zero, and the result is clamped before conversion so it cannot overflow
+    // (S0187-C-05 (c)).
+    const auto scaled = [&](unsigned int rounds) -> std::optional<double> {
+        const std::optional<std::chrono::nanoseconds> took{time_rounds(rounds)};
+        if (!took) return std::nullopt;
+        const double elapsed_ns = std::max<std::chrono::nanoseconds::rep>(took->count(), 1);
+        return std::min(double(rounds) * double(target.count()) / elapsed_ns, max_rounds);
+    };
+    const std::optional<double> first{scaled(VAULT_KDF_MIN_ROUNDS)};
+    if (!first) return 0;
+    const unsigned int probe = std::max(static_cast<unsigned int>(*first), 1U);
+    const std::optional<double> second{scaled(probe)};
+    if (!second) return 0;
+    const double averaged{(double(probe) + *second) / 2};
+    return static_cast<unsigned int>(std::clamp(averaged, double(VAULT_KDF_MIN_ROUNDS), max_rounds));
+}
+
+unsigned int CalibrateDeriveIterations(const SecureString& passphrase, const std::span<const unsigned char> salt)
+{
+    CCrypter crypter;
+    return CalibrateDeriveIterations([&](unsigned int rounds) -> std::optional<std::chrono::nanoseconds> {
+        const auto start{SteadyClock::now()};
+        if (!crypter.SetKeyFromPassphrase(passphrase, salt, rounds)) return std::nullopt;
+        return SteadyClock::now() - start;
+    });
 }
 
 bool CCrypter::SetKey(const CKeyingMaterial& new_key, const std::span<const unsigned char> new_iv)

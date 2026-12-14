@@ -27,6 +27,8 @@ bilingual_str PSQTErrorString(PSQTError err)
             return Untranslated("Specified sighash value does not match value stored in PSQT");
         case PSQTError::UNSUPPORTED:
             return Untranslated("Signer does not support PSQT");
+        case PSQTError::POW_TAIL_MISSING:
+            return Untranslated("The transfer has no proof-of-work yet, and a slhdsa signature covers it. Prove the transfer, then sign it.");
         // no default case, so the compiler can warn about missing cases
     }
     assert(false);

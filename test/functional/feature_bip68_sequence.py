@@ -13,20 +13,14 @@ from test_framework.blocktools import (
     NORMAL_GBT_REQUEST_PARAMS,
     add_witness_commitment,
     create_block,
-    script_to_p2wsh_script,
 )
 from test_framework.messages import (
     COIN,
     COutPoint,
     CTransaction,
     CTxIn,
-    CTxInWitness,
     CTxOut,
     tx_from_hex,
-)
-from test_framework.script import (
-    CScript,
-    OP_TRUE,
 )
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.util import (
@@ -37,7 +31,6 @@ from test_framework.util import (
 )
 from test_framework.vault import MiniVault
 
-SCRIPT_W0_SH_OP_TRUE = script_to_p2wsh_script(CScript([OP_TRUE]))
 
 SEQUENCE_LOCKTIME_DISABLE_FLAG = (1<<31)
 SEQUENCE_LOCKTIME_TYPE_FLAG = (1<<22) # this means use time (0 means height)
@@ -67,6 +60,9 @@ class BIP68Test(QuicksilverTestFramework):
 
     def run_test(self):
         self.vault = MiniVault(self.nodes[0])
+        # The test's own outputs pay a second key's P2WPKH address (the relay pool takes no
+        # P2WSH output, F-677), kept apart from the MiniVault's coins.
+        self.sink = MiniVault(self.nodes[0], tag_name="bip68-sink")
         self.generate(self.vault, COINBASE_MATURITY + 5)
 
         self.log.info("Running test disable flag")
@@ -125,7 +121,7 @@ class BIP68Test(QuicksilverTestFramework):
         # input to mature.
         sequence_value = SEQUENCE_LOCKTIME_DISABLE_FLAG | 1
         tx1.vin = [CTxIn(COutPoint(int(utxo["txid"], 16), utxo["vout"]), nSequence=sequence_value)]
-        tx1.vout = [CTxOut(value, SCRIPT_W0_SH_OP_TRUE)]
+        tx1.vout = [CTxOut(value, self.sink.get_output_script())]
 
         self.vault.sign_tx(tx=tx1)
         self.prove_tx(tx1)
@@ -138,9 +134,8 @@ class BIP68Test(QuicksilverTestFramework):
         tx2.version = 2
         sequence_value = sequence_value & 0x7fffffff
         tx2.vin = [CTxIn(COutPoint(tx1_id, 0), nSequence=sequence_value)]
-        tx2.wit.vtxinwit = [CTxInWitness()]
-        tx2.wit.vtxinwit[0].scriptWitness.stack = [CScript([OP_TRUE])]
-        tx2.vout = [CTxOut(int(value), SCRIPT_W0_SH_OP_TRUE)]
+        tx2.vout = [CTxOut(int(value), self.sink.get_output_script())]
+        self.sink.sign_tx(tx2, spend_values=[int(value)])
         self.prove_tx(tx2)
 
         assert_raises_rpc_error(-26, NOT_FINAL_ERROR, self.vault.sendrawtransaction, from_node=self.nodes[0], tx_hex=tx2.serialize().hex())
@@ -148,6 +143,7 @@ class BIP68Test(QuicksilverTestFramework):
         # Setting the version back down to 1 should disable the sequence lock,
         # so this should be accepted.
         tx2.version = 1
+        self.sink.sign_tx(tx2, spend_values=[int(value)])  # the version is signed
         self.prove_tx(tx2)
 
         self.vault.sendrawtransaction(from_node=self.nodes[0], tx_hex=tx2.serialize().hex())
@@ -228,7 +224,7 @@ class BIP68Test(QuicksilverTestFramework):
                         sequence_value |= SEQUENCE_LOCKTIME_TYPE_FLAG
                 tx.vin.append(CTxIn(COutPoint(int(utxos[j]["txid"], 16), utxos[j]["vout"]), nSequence=sequence_value))
                 value += utxos[j]["value"]*COIN
-            tx.vout.append(CTxOut(int(value), SCRIPT_W0_SH_OP_TRUE))
+            tx.vout.append(CTxOut(int(value), self.sink.get_output_script()))
             self.vault.sign_tx(tx=tx)
             self.prove_tx(tx)
 
@@ -259,7 +255,7 @@ class BIP68Test(QuicksilverTestFramework):
         tx2 = CTransaction()
         tx2.version = 2
         tx2.vin = [CTxIn(COutPoint(tx1.sha256, 0), nSequence=0)]
-        tx2.vout = [CTxOut(int(tx1.vout[0].nValue), SCRIPT_W0_SH_OP_TRUE)]
+        tx2.vout = [CTxOut(int(tx1.vout[0].nValue), self.sink.get_output_script())]
         self.vault.sign_tx(tx=tx2)
         self.prove_tx(tx2)
         tx2_raw = tx2.serialize().hex()
@@ -277,9 +273,8 @@ class BIP68Test(QuicksilverTestFramework):
             tx = CTransaction()
             tx.version = 2
             tx.vin = [CTxIn(COutPoint(orig_tx.sha256, 0), nSequence=sequence_value)]
-            tx.wit.vtxinwit = [CTxInWitness()]
-            tx.wit.vtxinwit[0].scriptWitness.stack = [CScript([OP_TRUE])]
-            tx.vout = [CTxOut(int(orig_tx.vout[0].nValue), SCRIPT_W0_SH_OP_TRUE)]
+            tx.vout = [CTxOut(int(orig_tx.vout[0].nValue), self.sink.get_output_script())]
+            self.sink.sign_tx(tx, spend_values=[int(orig_tx.vout[0].nValue)])
             self.prove_tx(tx)
 
             if (orig_tx.hash in node.getrawrelaypool()):
@@ -334,7 +329,9 @@ class BIP68Test(QuicksilverTestFramework):
         utxo = self.vault.get_utxo()
         tx5.vin.append(CTxIn(COutPoint(int(utxo["txid"], 16), utxo["vout"]), nSequence=1))
         tx5.vout[0].nValue += int(utxo["value"]*COIN)
+        sink_witness = tx5.wit.vtxinwit[0]  # signed over its own input only, so it stays valid
         self.vault.sign_tx(tx=tx5)
+        tx5.wit.vtxinwit[0] = sink_witness
         self.prove_tx(tx5)
 
         assert_raises_rpc_error(-26, NOT_FINAL_ERROR, self.vault.sendrawtransaction, from_node=self.nodes[0], tx_hex=tx5.serialize().hex())
@@ -389,7 +386,7 @@ class BIP68Test(QuicksilverTestFramework):
         tx2 = CTransaction()
         tx2.version = 1
         tx2.vin = [CTxIn(COutPoint(tx1.sha256, 0), nSequence=0)]
-        tx2.vout = [CTxOut(int(tx1.vout[0].nValue), SCRIPT_W0_SH_OP_TRUE)]
+        tx2.vout = [CTxOut(int(tx1.vout[0].nValue), self.sink.get_output_script())]
 
         # sign tx2
         self.vault.sign_tx(tx=tx2)
@@ -406,9 +403,8 @@ class BIP68Test(QuicksilverTestFramework):
         tx3 = CTransaction()
         tx3.version = 2
         tx3.vin = [CTxIn(COutPoint(tx2.sha256, 0), nSequence=sequence_value)]
-        tx3.wit.vtxinwit = [CTxInWitness()]
-        tx3.wit.vtxinwit[0].scriptWitness.stack = [CScript([OP_TRUE])]
-        tx3.vout = [CTxOut(int(tx2.vout[0].nValue), SCRIPT_W0_SH_OP_TRUE)]
+        tx3.vout = [CTxOut(int(tx2.vout[0].nValue), self.sink.get_output_script())]
+        self.sink.sign_tx(tx3, spend_values=[int(tx2.vout[0].nValue)])
         self.prove_tx(tx3)
 
         assert_raises_rpc_error(-26, NOT_FINAL_ERROR, self.vault.sendrawtransaction, from_node=self.nodes[0], tx_hex=tx3.serialize().hex())

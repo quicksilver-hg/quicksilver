@@ -14,6 +14,8 @@
 #include <script/script.h>
 #include <script/signingprovider.h>
 #include <script/solver.h>
+#include <slhdsakey.h>
+#include <support/cleanse.h>
 #include <uint256.h>
 
 #include <common/args.h>
@@ -227,6 +229,17 @@ public:
 
     /** Make a deep copy of this PubkeyProvider */
     virtual std::unique_ptr<PubkeyProvider> Clone() const = 0;
+
+    /** Whether this is an extended key whose every derivation step, the range included, is hardened:
+     *  the only key form an SLH-DSA range can be derived from (F-724). */
+    virtual bool IsAllHardenedRange() const { return false; }
+
+    /** Derive the extended private key at pos, if private data is available in arg (F-724: SLH-DSA
+     *  keys are made from the child's private key and chain code). */
+    virtual bool GetChildExtPrivKey(int pos, const SigningProvider& arg, CExtKey& out) const { return false; }
+
+    /** The origin (fingerprint and full path) of the key at pos, derived without any key material. */
+    virtual KeyOriginInfo GetChildOrigin(int pos) const { return {}; }
 };
 
 class OriginPubkeyProvider final : public PubkeyProvider
@@ -291,6 +304,18 @@ public:
     std::unique_ptr<PubkeyProvider> Clone() const override
     {
         return std::make_unique<OriginPubkeyProvider>(m_expr_index, m_origin, m_provider->Clone(), m_apostrophe);
+    }
+    bool IsAllHardenedRange() const override { return m_provider->IsAllHardenedRange(); }
+    bool GetChildExtPrivKey(int pos, const SigningProvider& arg, CExtKey& out) const override
+    {
+        return m_provider->GetChildExtPrivKey(pos, arg, out);
+    }
+    KeyOriginInfo GetChildOrigin(int pos) const override
+    {
+        KeyOriginInfo info = m_provider->GetChildOrigin(pos);
+        std::copy(std::begin(m_origin.fingerprint), std::end(m_origin.fingerprint), info.fingerprint);
+        info.path.insert(info.path.begin(), m_origin.path.begin(), m_origin.path.end());
+        return info;
     }
 };
 
@@ -569,6 +594,29 @@ public:
     {
         return std::make_unique<BIP32PubkeyProvider>(m_expr_index, m_root_extkey, m_path, m_derive, m_apostrophe);
     }
+    bool IsAllHardenedRange() const override
+    {
+        if (m_derive != DeriveType::HARDENED) return false;
+        return std::all_of(m_path.begin(), m_path.end(), [](uint32_t step) { return (step >> 31) != 0; });
+    }
+    bool GetChildExtPrivKey(int pos, const SigningProvider& arg, CExtKey& out) const override
+    {
+        CExtKey dummy;
+        if (!GetDerivedExtKey(arg, out, dummy)) return false;
+        if (m_derive == DeriveType::UNHARDENED && !out.Derive(out, pos)) return false;
+        if (m_derive == DeriveType::HARDENED && !out.Derive(out, pos | 0x80000000UL)) return false;
+        return true;
+    }
+    KeyOriginInfo GetChildOrigin(int pos) const override
+    {
+        KeyOriginInfo info;
+        CKeyID keyid = m_root_extkey.pubkey.GetID();
+        std::copy(keyid.begin(), keyid.begin() + sizeof(info.fingerprint), info.fingerprint);
+        info.path = m_path;
+        if (m_derive == DeriveType::UNHARDENED) info.path.push_back((uint32_t)pos);
+        if (m_derive == DeriveType::HARDENED) info.path.push_back(((uint32_t)pos) | 0x80000000L);
+        return info;
+    }
 };
 
 /** Base class for all Descriptor implementations. */
@@ -702,7 +750,7 @@ public:
     }
 
     // NOLINTNEXTLINE(misc-no-recursion)
-    bool ExpandHelper(int pos, const SigningProvider& arg, const DescriptorCache* read_cache, std::vector<CScript>& output_scripts, FlatSigningProvider& out, DescriptorCache* write_cache) const
+    virtual bool ExpandHelper(int pos, const SigningProvider& arg, const DescriptorCache* read_cache, std::vector<CScript>& output_scripts, FlatSigningProvider& out, DescriptorCache* write_cache) const
     {
         std::vector<std::pair<CPubKey, KeyOriginInfo>> entries;
         entries.reserve(m_pubkey_args.size());
@@ -744,7 +792,7 @@ public:
     }
 
     // NOLINTNEXTLINE(misc-no-recursion)
-    void ExpandPrivate(int pos, const SigningProvider& provider, FlatSigningProvider& out) const final
+    void ExpandPrivate(int pos, const SigningProvider& provider, FlatSigningProvider& out) const override
     {
         for (const auto& p : m_pubkey_args) {
             CKey key;
@@ -1419,6 +1467,100 @@ public:
     }
 };
 
+/** A parsed slh(KEY) descriptor (F-724): a witness v2 output whose 32-byte program is an
+ *  SLH-DSA-SHA2-128s public key.
+ *
+ *  KEY is either a 32-byte hex public key (one watch-only output), or an extended key whose
+ *  every step is hardened and which ends in a hardened range ("*h"). SLH-DSA has no public
+ *  derivation: each key is made from the BIP32 child's private key and chain code
+ *  (SLHDSAKey::FromExtKey), so a range is derived only with the private key, and the public
+ *  form of a range can be expanded only at the indices whose keys are in the descriptor cache. */
+class SLHDSADescriptor final : public DescriptorImpl
+{
+    //! The fixed public key of the single-key form; empty for the extended-key form.
+    const std::optional<uint256> m_pubkey;
+    //! The only key expression in a slh() descriptor, which is always top level.
+    static constexpr uint32_t KEY_EXP_INDEX{0};
+
+protected:
+    std::string ToStringExtra() const override { return m_pubkey ? HexStr(*m_pubkey) : ""; }
+    std::vector<CScript> MakeScripts(const std::vector<CPubKey>&, Span<const CScript>, FlatSigningProvider&) const override { return {}; }
+
+public:
+    bool ToStringHelper(const SigningProvider* arg, std::string& out, const StringType type, const DescriptorCache* cache = nullptr) const override
+    {
+        // The private form of the single-key form is the key's 48-byte seed in hex (96 characters),
+        // which the parser tells from the 64-character public key by its length.
+        if (m_pubkey && type == StringType::PRIVATE) {
+            SLHDSAKey key;
+            if (!arg || !arg->GetSLHDSAKey(*m_pubkey, key)) return false;
+            out = "slh(" + HexStr(key.GetSeed()) + ")";
+            return true;
+        }
+        return DescriptorImpl::ToStringHelper(arg, out, type, cache);
+    }
+
+    explicit SLHDSADescriptor(const uint256& pubkey) : DescriptorImpl({}, "slh"), m_pubkey(pubkey) {}
+    explicit SLHDSADescriptor(std::unique_ptr<PubkeyProvider> key) : DescriptorImpl(Vector(std::move(key)), "slh") {}
+
+    bool ExpandHelper(int pos, const SigningProvider& arg, const DescriptorCache* read_cache, std::vector<CScript>& output_scripts, FlatSigningProvider& out, DescriptorCache* write_cache) const override
+    {
+        uint256 pubkey;
+        if (m_pubkey) {
+            pubkey = *m_pubkey;
+        } else {
+            const auto& key = m_pubkey_args.at(0);
+            if (read_cache) {
+                if (!read_cache->GetCachedDerivedSLHDSAPubKey(KEY_EXP_INDEX, pos, pubkey)) return false;
+            } else {
+                CExtKey child;
+                if (!key->GetChildExtPrivKey(pos, arg, child)) return false;
+                const SLHDSAKey slh_key{SLHDSAKey::FromExtKey(child)};
+                if (!slh_key.IsValid()) return false;
+                pubkey = slh_key.GetPubKey();
+                if (write_cache) write_cache->CacheDerivedSLHDSAPubKey(KEY_EXP_INDEX, pos, pubkey);
+            }
+            out.slh_origins.emplace(pubkey, key->GetChildOrigin(pos));
+        }
+        output_scripts = Vector(GetScriptForDestination(WitnessV2SLHDSA{pubkey}));
+        return true;
+    }
+
+    void ExpandPrivate(int pos, const SigningProvider& provider, FlatSigningProvider& out) const override
+    {
+        if (m_pubkey) {
+            SLHDSAKey key;
+            if (provider.GetSLHDSAKey(*m_pubkey, key)) out.slh_keys.emplace(*m_pubkey, std::move(key));
+            return;
+        }
+        CExtKey child;
+        if (!m_pubkey_args.at(0)->GetChildExtPrivKey(pos, provider, child)) return;
+        SLHDSAKey key{SLHDSAKey::FromExtKey(child)};
+        if (!key.IsValid()) return;
+        const uint256 pubkey{key.GetPubKey()};
+        out.slh_keys.emplace(pubkey, std::move(key));
+    }
+
+    std::optional<OutputType> GetOutputType() const override { return OutputType::SLHDSA; }
+    bool IsSingleType() const final { return true; }
+
+    std::optional<int64_t> ScriptSize() const override { return 1 + 1 + 32; }
+
+    std::optional<int64_t> MaxSatisfactionWeight(bool use_max_sig) const override
+    {
+        // One witness element: a 3-byte length and the signature, plus a hash-type byte unless SIGHASH_DEFAULT.
+        return 3 + SLHDSA_SIGNATURE_SIZE + (use_max_sig ? 1 : 0);
+    }
+
+    std::optional<int64_t> MaxSatisfactionElems() const override { return 1; }
+
+    std::unique_ptr<DescriptorImpl> Clone() const override
+    {
+        if (m_pubkey) return std::make_unique<SLHDSADescriptor>(*m_pubkey);
+        return std::make_unique<SLHDSADescriptor>(m_pubkey_args.at(0)->Clone());
+    }
+};
+
 ////////////////////////////////////////////////////////////////////////////
 // Parser                                                                 //
 ////////////////////////////////////////////////////////////////////////////
@@ -2068,6 +2210,54 @@ std::vector<std::unique_ptr<DescriptorImpl>> ParseScript(uint32_t& key_exp_index
         error = "Can only have tr at top level";
         return {};
     }
+    if (ctx == ParseScriptContext::TOP && Func("slh", expr)) {
+        auto arg = Expr(expr);
+        if (expr.size()) {
+            error = "slh(): only one key expected.";
+            return {};
+        }
+        const std::string str(arg.begin(), arg.end());
+        if (str.size() == 2 * WITNESS_V2_SLHDSA_SIZE && IsHex(str)) {
+            const std::vector<unsigned char> data{ParseHex(str)};
+            ret.emplace_back(std::make_unique<SLHDSADescriptor>(uint256{Span{data}}));
+            ++key_exp_index;
+            return ret;
+        }
+        if (str.size() == 2 * slhdsa::SEED_SIZE && IsHex(str)) {
+            // The private single-key form: a 48-byte seed, which slhdsa::KeyGen turns into the key.
+            std::vector<unsigned char> seed{ParseHex(str)};
+            SLHDSAKey key{SLHDSAKey::FromSeed(std::span<const unsigned char, slhdsa::SEED_SIZE>{seed.data(), slhdsa::SEED_SIZE})};
+            memory_cleanse(seed.data(), seed.size());
+            const uint256 pubkey{key.GetPubKey()};
+            out.slh_keys.emplace(pubkey, std::move(key));
+            ret.emplace_back(std::make_unique<SLHDSADescriptor>(pubkey));
+            ++key_exp_index;
+            return ret;
+        }
+        auto keys = ParsePubkey(key_exp_index, arg, ctx, out, error);
+        if (keys.empty()) {
+            error = strprintf("slh(): %s", error);
+            return {};
+        }
+        for (const auto& key : keys) {
+            if (!key->GetRootExtPubKey()) {
+                error = "slh(): key must be a 32-byte hex SLH-DSA public key or an extended key";
+                return {};
+            }
+            if (!key->IsAllHardenedRange()) {
+                error = "slh(): every derivation step must be hardened, and the key must end in a hardened range (/*h)";
+                return {};
+            }
+        }
+        ++key_exp_index;
+        for (auto& key : keys) {
+            ret.emplace_back(std::make_unique<SLHDSADescriptor>(std::move(key)));
+        }
+        return ret;
+    } else if (Func("slh", expr)) {
+        error = "Can only have slh() at top level";
+        return {};
+    }
     if (ctx == ParseScriptContext::TOP && Func("rawtr", expr)) {
         auto arg = Expr(expr);
         if (expr.size()) {
@@ -2273,6 +2463,10 @@ std::unique_ptr<DescriptorImpl> InferScript(const CScript& script, ParseScriptCo
             auto sub = InferScript(subscript, ParseScriptContext::P2WSH, provider);
             if (sub) return std::make_unique<WSHDescriptor>(std::move(sub));
         }
+    }
+    if (txntype == TxoutType::WITNESS_V2_SLHDSA && ctx == ParseScriptContext::TOP) {
+        // F-724: the program is the SLH-DSA public key itself.
+        return std::make_unique<SLHDSADescriptor>(uint256{Span{data[0]}});
     }
     if (txntype == TxoutType::WITNESS_V1_TAPROOT && ctx == ParseScriptContext::TOP) {
         // Extract x-only pubkey from output.
@@ -2500,7 +2694,40 @@ DescriptorCache DescriptorCache::MergeAndDiff(const DescriptorCache& other)
         CacheLastHardenedExtPubKey(lh_xpub_pair.first, lh_xpub_pair.second);
         diff.CacheLastHardenedExtPubKey(lh_xpub_pair.first, lh_xpub_pair.second);
     }
+    for (const auto& [key_exp_pos, by_index] : other.m_derived_slhdsa_pubkeys) {
+        for (const auto& [der_index, pubkey] : by_index) {
+            uint256 cached;
+            if (GetCachedDerivedSLHDSAPubKey(key_exp_pos, der_index, cached)) {
+                if (cached != pubkey) {
+                    throw std::runtime_error(std::string(__func__) + ": New cached SLH-DSA public key does not match already cached SLH-DSA public key");
+                }
+                continue;
+            }
+            CacheDerivedSLHDSAPubKey(key_exp_pos, der_index, pubkey);
+            diff.CacheDerivedSLHDSAPubKey(key_exp_pos, der_index, pubkey);
+        }
+    }
     return diff;
+}
+
+void DescriptorCache::CacheDerivedSLHDSAPubKey(uint32_t key_exp_pos, uint32_t der_index, const uint256& pubkey)
+{
+    m_derived_slhdsa_pubkeys[key_exp_pos][der_index] = pubkey;
+}
+
+bool DescriptorCache::GetCachedDerivedSLHDSAPubKey(uint32_t key_exp_pos, uint32_t der_index, uint256& pubkey) const
+{
+    const auto key_exp_it = m_derived_slhdsa_pubkeys.find(key_exp_pos);
+    if (key_exp_it == m_derived_slhdsa_pubkeys.end()) return false;
+    const auto der_it = key_exp_it->second.find(der_index);
+    if (der_it == key_exp_it->second.end()) return false;
+    pubkey = der_it->second;
+    return true;
+}
+
+std::unordered_map<uint32_t, SLHDSAPubKeyMap> DescriptorCache::GetCachedDerivedSLHDSAPubKeys() const
+{
+    return m_derived_slhdsa_pubkeys;
 }
 
 ExtPubKeyMap DescriptorCache::GetCachedParentExtPubKeys() const

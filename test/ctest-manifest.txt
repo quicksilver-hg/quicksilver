@@ -73,6 +73,7 @@ gpu_helper_config_tests  tests  never  -
 gpu_kernel_limit_tests  tests  never  -
 gpu_parity_tests  tests  gpu-unset  CUCKATOO_GPU_SOLVER is unset; set it to a qsgpusolve-opencl binary to run parity.
 gpu_solver_tests  tests  never  -
+migration_tests  tests,vault  never  -
 multi_device_tests  tests  never  -
 group_outputs_tests  tests,vault  never  -
 hash_tests  tests  never  -
@@ -110,6 +111,8 @@ peerman_tests  tests  never  -
 pmt_tests  tests  never  -
 pool_tests  tests  never  -
 pow_tests  tests  never  -
+pq_chain_tests  tests  never  -
+pq_tests  tests  never  -
 prevector_tests  tests  never  -
 psqt_vault_tests  tests,vault  never  -
 quicksilver_no_qt_copy_reloc  tests,gui,linux  never  -
@@ -138,10 +141,13 @@ settings_tests  tests  never  -
 sighash_tests  tests  never  -
 sigopcount_tests  tests  never  -
 skiplist_tests  tests  never  -
+slhdsa_tests  tests  never  -
+slhdsakey_tests  tests  never  -
 sock_tests  tests  never  -
 span_tests  tests  never  -
 spend_tests  tests,vault  never  -
 streams_tests  tests  never  -
+subsidy_curve_i_tests  tests  never  -
 sync_tests  tests  never  -
 test_quicksilver-qt  tests,gui,gui-tests  never  -
 timeoffsets_tests  tests  never  -
@@ -173,7 +179,9 @@ validation_chainstatemanager_tests  tests  never  -
 validation_flush_tests  tests  never  -
 validation_tests  tests  never  -
 validationinterface_tests  tests  never  -
+vault_allotment_tests  tests,vault  never  -
 vault_crypto_tests  tests,vault  never  -
+vault_pq_tests  tests,vault  never  -
 vault_tests  tests,vault  never  -
 vault_transaction_tests  tests,vault  never  -
 vaultload_tests  tests,vault  never  -

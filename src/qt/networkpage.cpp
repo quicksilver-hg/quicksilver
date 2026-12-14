@@ -13,6 +13,7 @@
 #include <qt/benchpanel.h>
 #include <qt/developeroptionstoggle.h>
 #include <qt/guiutil.h>
+#include <qt/torsetupadvice.h>
 #include <streams.h>
 #include <tor/bundled_tor.h>
 #include <util/chaintype.h>
@@ -72,15 +73,6 @@ bool FixedSeedsAreOnionOnly()
         return false;
     }
     return true;
-}
-
-//! True when a proxy that can carry onion addresses is configured (-onion, or -proxy
-//! standing in for it). Read from the running netbase state rather than from the
-//! argument list, so a proxy arriving by any route counts.
-bool OnionProxyConfigured()
-{
-    Proxy proxy;
-    return GetProxy(NET_ONION, proxy);
 }
 
 QString ChainToken(ChainType chain)
@@ -215,58 +207,8 @@ NetworkPage::NetworkPage(ChainType active_chain, QWidget* parent)
     m_intro->setProperty("class", QStringLiteral("benchNote"));
     m_intro->setWordWrap(true);
 
-    buildDeveloperNetworkSection(root, active_chain);
-
-    const BenchPanel::Parts tor = BenchPanel::Make(QStringLiteral("torSetupPanel"), tr("Tor setup"), this);
-    m_tor_setup_panel = tor.frame;
-    QFrame* tor_group = m_tor_setup_panel;
-    QVBoxLayout* tor_layout = tor.body;
-
-    // Platform-conditional, and it has to be: /etc/tor/torrc, Debian packaging and Unix
-    // service groups do not exist on Windows, so the Linux text was not merely unhelpful
-    // there -- it was the only in-app route to the one transport that reaches the fixed
-    // seed, described in terms of files the reader does not have.
-    m_tor_setup_warning = new QLabel(
-#ifdef Q_OS_WIN
-        tr("Installing Tor does not finish setup. Tor leaves its control port disabled by default, and Quicksilver must be told which SOCKS5 proxy reaches onion peers."),
-#else
-        tr("Installing Tor does not finish setup. Stock Debian and Ubuntu packages normally leave the control port disabled, and Quicksilver must be told which SOCKS5 proxy reaches onion peers."),
-#endif
-        tor_group);
-    m_tor_setup_warning->setObjectName(QStringLiteral("torSetupWarning"));
-    m_tor_setup_warning->setProperty("class", QStringLiteral("benchNote"));
-    m_tor_setup_warning->setWordWrap(true);
-    tor_layout->addWidget(m_tor_setup_warning);
-
-    m_tor_setup_steps = new QLabel(
-#ifdef Q_OS_WIN
-        tr("1. Install the Tor Expert Bundle and run tor.exe under the same Windows account as Quicksilver, so the authentication cookie is readable.\n"
-           "2. In that Tor's torrc (the Expert Bundle keeps one at Data\\Tor\\torrc inside the folder you unpacked) enable ControlPort 9051 and CookieAuthentication 1; then restart tor.exe.\n"
-           "3. In Settings > Options > Network enable the separate Tor SOCKS5 proxy at 127.0.0.1:9050 (the -onion setting), then restart Quicksilver. Tor Browser can be used instead, but its proxy is on 127.0.0.1:9150. See doc/tor.md for exact checks."),
-#else
-        tr("1. In /etc/tor/torrc enable ControlPort 9051, CookieAuthentication 1, and CookieAuthFileGroupReadable 1; then restart Tor.\n"
-           "2. In Settings > Options > Network enable the separate Tor SOCKS5 proxy at 127.0.0.1:9050 (the -onion setting), then restart Quicksilver.\n"
-           "3. If cookie authentication is denied, give the Quicksilver user read access through the Tor service group. See doc/tor.md for exact checks."),
-#endif
-        tor_group);
-    m_tor_setup_steps->setObjectName(QStringLiteral("torSetupSteps"));
-    m_tor_setup_steps->setProperty("class", QStringLiteral("benchNote"));
-    m_tor_setup_steps->setWordWrap(true);
-    m_tor_setup_steps->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    tor_layout->addWidget(m_tor_setup_steps);
-    // Not "Quicksilver's Tor": the proxy may equally be one the operator configured with
-    // -onion or -proxy, and claiming ownership of someone else's Tor would be a new lie
-    // in place of the one this removes.
-    m_tor_setup_working = new QLabel(
-        tr("A Tor proxy is configured and carrying onion addresses. No manual setup is needed. On the desktop this is normally the Tor that Quicksilver starts and supervises itself."),
-        tor_group);
-    m_tor_setup_working->setObjectName(QStringLiteral("torSetupWorking"));
-    m_tor_setup_working->setProperty("class", QStringLiteral("benchNote"));
-    m_tor_setup_working->setWordWrap(true);
-    tor_layout->addWidget(m_tor_setup_working);
-    root->addWidget(tor_group);
-    applyTorSetupAdvice(OnionProxyConfigured());
-
+    // F-722: what Home's Node button leads to comes first, then the networks, then
+    // connecting to a peer. The Tor recipe is in Settings > Options > Network.
     const BenchPanel::Parts connectivity = BenchPanel::Make(QStringLiteral("networkConnectivityPanel"), tr("Node connectivity"), this);
     QFrame* group = connectivity.frame;
     QVBoxLayout* group_layout = connectivity.body;
@@ -281,6 +223,23 @@ NetworkPage::NetworkPage(ChainType active_chain, QWidget* parent)
     m_sync_value = BenchPanel::AddRow(rows, tr("Sync"), QStringLiteral("syncStatusValue"), rows_host);
     group_layout->addWidget(rows_host);
 
+    // The Tor recipe sits beside the Tor proxy fields in Options. While no Tor proxy
+    // is configured this line says where it is, above the zero-peer diagnosis that
+    // tells the reader to set Tor up.
+    m_tor_setup_pointer = new QLabel(tr("No Tor proxy is configured. The setup steps are in Settings > Options > Network."), group);
+    m_tor_setup_pointer->setObjectName(QStringLiteral("torSetupPointer"));
+    m_tor_setup_pointer->setProperty("class", QStringLiteral("benchNote"));
+    m_tor_setup_pointer->setWordWrap(true);
+    group_layout->addWidget(m_tor_setup_pointer);
+    // The panel's two commands sit in its title row, at the right, so the page fits a
+    // 1200x800 window on the main network in its longest state (F-722).
+    m_open_tor_setup_button = new QPushButton(tr("Open Tor setup"), group);
+    m_open_tor_setup_button->setObjectName(QStringLiteral("openTorSetupButton"));
+    m_open_tor_setup_button->setProperty("class", QStringLiteral("benchQuiet"));
+    connect(m_open_tor_setup_button, &QPushButton::clicked, this, &NetworkPage::torSetupRequested);
+    connectivity.head->addWidget(m_open_tor_setup_button);
+    applyTorSetupAdvice(TorSetupAdvice::OnionProxyConfigured());
+
     // "Peers: 0" is a reading, not an explanation, and the two states behind it are
     // not alike: a node that started ten seconds ago has no peers either. This says
     // which one it is, and it is only shown when the count is zero.
@@ -294,12 +253,10 @@ NetworkPage::NetworkPage(ChainType active_chain, QWidget* parent)
     m_review_consensus_button->setObjectName(QStringLiteral("reviewConsensusButton"));
     m_review_consensus_button->setVisible(false);
     connect(m_review_consensus_button, &QPushButton::clicked, this, &NetworkPage::reviewConsensusRequested);
-    auto* review_row = new QHBoxLayout();
-    review_row->addWidget(m_review_consensus_button);
-    review_row->addStretch();
-    group_layout->addLayout(review_row);
+    connectivity.head->addWidget(m_review_consensus_button);
     root->addWidget(group);
 
+    buildDeveloperNetworkSection(root, active_chain);
     buildAddPeerSection(root);
     root->addStretch();
     showInitializing();
@@ -337,6 +294,8 @@ void NetworkPage::buildAddPeerSection(QVBoxLayout* root)
     m_add_peer_result->setObjectName(QStringLiteral("addPeerResult"));
     m_add_peer_result->setProperty("class", QStringLiteral("benchNote"));
     m_add_peer_result->setWordWrap(true);
+    // Empty until a peer is added; hidden so it holds no line (F-722).
+    m_add_peer_result->setVisible(false);
     layout->addWidget(m_add_peer_result);
 
     auto submit = [this] {
@@ -359,6 +318,7 @@ void NetworkPage::buildAddPeerSection(QVBoxLayout* root)
 void NetworkPage::setAddPeerResult(const QString& message)
 {
     m_add_peer_result->setText(message);
+    m_add_peer_result->setVisible(!message.isEmpty());
 }
 
 void NetworkPage::setNodeControlsEnabled(bool enabled)
@@ -385,7 +345,7 @@ void NetworkPage::refreshBootstrapDiagnosis(int peers)
         m_bootstrap_diagnosis->setVisible(false);
         return;
     }
-    switch (diagnoseBootstrap(!Params().FixedSeeds().empty(), FixedSeedsAreOnionOnly(), OnionProxyConfigured())) {
+    switch (diagnoseBootstrap(!Params().FixedSeeds().empty(), FixedSeedsAreOnionOnly(), TorSetupAdvice::OnionProxyConfigured())) {
     case BootstrapObstacle::NoSeeds:
         m_bootstrap_diagnosis->setText(tr("This network ships no seed addresses. Unless this node already knows peers from an earlier run or from its settings, it has nothing to look for: name a peer below to connect to one."));
         break;
@@ -401,9 +361,8 @@ void NetworkPage::refreshBootstrapDiagnosis(int peers)
 
 void NetworkPage::applyTorSetupAdvice(bool onion_proxy_configured)
 {
-    m_tor_setup_warning->setVisible(!onion_proxy_configured);
-    m_tor_setup_steps->setVisible(!onion_proxy_configured);
-    m_tor_setup_working->setVisible(onion_proxy_configured);
+    m_tor_setup_pointer->setVisible(!onion_proxy_configured);
+    m_open_tor_setup_button->setVisible(!onion_proxy_configured);
 }
 
 void NetworkPage::buildDeveloperNetworkSection(QVBoxLayout* root, ChainType active_chain)
@@ -536,7 +495,7 @@ void NetworkPage::setPeerCount(int peers)
     m_peers_value->setText(QString::number(peers));
     // Read every poll, not once at construction: the bundled Tor took 7 s to bootstrap on
     // the L1-6 walk box, so the proxy does not exist yet when this page is built.
-    applyTorSetupAdvice(OnionProxyConfigured());
+    applyTorSetupAdvice(TorSetupAdvice::OnionProxyConfigured());
     refreshBootstrapDiagnosis(peers);
     setNodeControlsEnabled(true);
     setReviewConsensusVisible(true);

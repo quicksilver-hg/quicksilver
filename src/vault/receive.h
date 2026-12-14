@@ -46,7 +46,7 @@ void CachedTxGetAmounts(const CVault& vault, const CVaultTx& wtx,
                         const isminefilter& filter,
                         bool include_change) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault);
 bool CachedTxIsFromMe(const CVault& vault, const CVaultTx& wtx, const isminefilter& filter) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault);
-bool CachedTxIsTrusted(const CVault& vault, const CVaultTx& wtx, std::set<uint256>& trusted_parents) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault);
+bool CachedTxIsTrusted(const CVault& vault, const CVaultTx& wtx, std::set<Txid>& trusted_parents) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault);
 bool CachedTxIsTrusted(const CVault& vault, const CVaultTx& wtx);
 
 struct Balance {

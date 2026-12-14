@@ -14,6 +14,7 @@
 #include <future>
 #include <memory>
 #include <optional>
+#include <regex>
 #include <stdint.h>
 #include <string>
 #include <string_view>
@@ -32,9 +33,12 @@
 #include <psqt.h>
 #include <script/interpreter.h>
 #include <pubkey.h>
+#include <rpc/request.h>
 #include <rpc/server.h>
+#include <rpc/util.h>
 #include <script/descriptor.h>
 #include <script/solver.h>
+#include <slhdsakey.h>
 #include <util/strencodings.h>
 #include <util/time.h>
 #include <streams.h>
@@ -62,6 +66,7 @@
 using node::MAX_BLOCKFILE_SIZE;
 
 namespace vault {
+RPCHelpMan sendall();
 
 class RejectingChain : public interfaces::Chain
 {
@@ -88,7 +93,7 @@ public:
     void findCoins(std::map<COutPoint, Coin>& coins) override { m_chain.findCoins(coins); }
     double guessVerificationProgress(const uint256& block_hash) override { return m_chain.guessVerificationProgress(block_hash); }
     bool hasBlocks(const uint256& block_hash, int min_height = 0, std::optional<int> max_height = {}) override { return m_chain.hasBlocks(block_hash, min_height, max_height); }
-    bool isInRelayPool(const uint256& txid) override { return m_chain.isInRelayPool(txid); }
+    bool isInRelayPool(const Txid& txid) override { return m_chain.isInRelayPool(txid); }
     node::TransactionError broadcastTransaction(const CTransactionRef& tx, bool, std::string& err_string) override
     {
         broadcasts.push_back(tx->GetHash());
@@ -101,7 +106,7 @@ public:
         m_error = error;
         m_reason = std::move(reason);
     }
-    void getTransactionAncestry(const uint256& txid, size_t& ancestors, size_t& descendants, size_t* ancestorsize = nullptr) override { m_chain.getTransactionAncestry(txid, ancestors, descendants, ancestorsize); }
+    void getTransactionAncestry(const Txid& txid, size_t& ancestors, size_t& descendants, size_t* ancestorsize = nullptr) override { m_chain.getTransactionAncestry(txid, ancestors, descendants, ancestorsize); }
     void getPackageLimits(unsigned int& limit_ancestor_count, unsigned int& limit_descendant_count) override { m_chain.getPackageLimits(limit_ancestor_count, limit_descendant_count); }
     util::Result<void> checkChainLimits(const CTransactionRef& tx) override { return m_chain.checkChainLimits(tx); }
     bool havePruned() override { return m_chain.havePruned(); }
@@ -129,7 +134,7 @@ public:
     node::NodeContext* context() override { return m_chain.context(); }
 
     //! Every transaction offered to this chain, in order.
-    std::vector<uint256> broadcasts;
+    std::vector<Txid> broadcasts;
 
 protected:
     interfaces::Chain& m_chain;
@@ -249,6 +254,44 @@ BOOST_FIXTURE_TEST_CASE(auto_selection_bound_policy_and_nonblocking_read, TestCh
     auto uninitialized_interface = interfaces::MakeVault(*loader->context(), uninitialized);
     BOOST_CHECK(!uninitialized_interface->tryGetAutoSelectionBound(true));
     BOOST_CHECK(!uninitialized_interface->tryGetAutoSelectionBound(false));
+}
+
+// S0189-B-02, S0190-A-01: an outpoint that names an output its vault transaction
+// lacks (a corrupt record or a caller's mistake) is treated as unknown, not read
+// past the end of vout.
+BOOST_FIXTURE_TEST_CASE(outpoint_past_a_vault_tx_outputs_is_unknown, TestChain100Setup)
+{
+    std::unique_ptr<interfaces::VaultLoader> vault_loader = interfaces::MakeVaultLoader(*m_node.chain, *Assert(m_node.args));
+    std::shared_ptr<CVault> vault = CreateSyncedVault(
+        *m_node.chain,
+        WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()),
+        coinbaseKey);
+    std::unique_ptr<interfaces::Vault> vault_interface = interfaces::MakeVault(*vault_loader->context(), vault);
+    BOOST_REQUIRE(vault_interface);
+
+    const CTransactionRef& coinbase{m_coinbase_txns.back()};
+    const COutPoint mine{coinbase->GetHash(), 0};
+    const COutPoint past_end{coinbase->GetHash(), static_cast<uint32_t>(coinbase->vout.size())};
+
+    std::vector<interfaces::VaultTxOut> coins;
+    BOOST_REQUIRE(vault_interface->tryGetCoins({mine, past_end}, coins));
+    BOOST_REQUIRE_EQUAL(coins.size(), 2U);
+    BOOST_CHECK(coins[0].txout == coinbase->vout[0]);
+    BOOST_CHECK(coins[1].txout.IsNull());
+    BOOST_CHECK_EQUAL(coins[1].depth_in_main_chain, -1);
+
+    // Unconfirmed, from this vault, in the relay pool: trusted while its inputs are.
+    CMutableTransaction spend;
+    spend.vin.emplace_back(mine);
+    spend.vout.emplace_back(COIN, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    vault->AddToVault(MakeTransactionRef(spend), TxStateInRelayPool{});
+    CMutableTransaction corrupt{spend};
+    corrupt.vin.emplace_back(past_end);
+    vault->AddToVault(MakeTransactionRef(corrupt), TxStateInRelayPool{});
+
+    LOCK(vault->cs_vault);
+    BOOST_CHECK(CachedTxIsTrusted(*vault, vault->mapVault.at(spend.GetHash())));
+    BOOST_CHECK(!CachedTxIsTrusted(*vault, vault->mapVault.at(corrupt.GetHash())));
 }
 
 BOOST_FIXTURE_TEST_CASE(spends_unconfirmed_change_waits_for_the_vault_lock, TestChain100Setup)
@@ -957,7 +1000,7 @@ BOOST_FIXTURE_TEST_CASE(expired_kept_transfer_is_abandoned_on_startup_resubmissi
     // One notice per transfer whose own proof expired. The child is abandoned with
     // its parent, but its proof did not expire, so the notice's words do not fit it.
     BOOST_CHECK_EQUAL(notified, 1);
-    BOOST_CHECK(vault->TakeExpiredTransfers() == std::vector<uint256>{kept.parent->GetHash()});
+    BOOST_CHECK(vault->TakeExpiredTransfers() == std::vector<Txid>{kept.parent->GetHash()});
     BOOST_CHECK(vault->TakeExpiredTransfers().empty());
     vault->ResubmitVaultTransactions(/*relay=*/false, /*force=*/true);
     BOOST_CHECK_EQUAL(notified, 1);
@@ -990,7 +1033,7 @@ BOOST_FIXTURE_TEST_CASE(expired_kept_transfer_is_abandoned_on_periodic_resubmiss
     BOOST_CHECK(IsAbandoned(*vault, kept.parent));
     BOOST_CHECK(rejecting_chain.broadcasts.empty());
     BOOST_CHECK_EQUAL(GetBalance(*vault).m_mine_untrusted_pending, 0);
-    BOOST_CHECK(vault->TakeExpiredTransfers() == std::vector<uint256>{kept.parent->GetHash()});
+    BOOST_CHECK(vault->TakeExpiredTransfers() == std::vector<Txid>{kept.parent->GetHash()});
 }
 
 BOOST_FIXTURE_TEST_CASE(expired_kept_transfer_is_abandoned_within_a_minute, VaultTxPowTestSetup)
@@ -1025,7 +1068,7 @@ BOOST_FIXTURE_TEST_CASE(expired_kept_transfer_is_abandoned_within_a_minute, Vaul
     MaybeResendVaultTxs(context);
     WITH_LOCK(context.vaults_mutex, context.vaults.clear());
     BOOST_CHECK(IsAbandoned(*vault, kept.parent));
-    BOOST_CHECK(vault->TakeExpiredTransfers() == std::vector<uint256>{kept.parent->GetHash()});
+    BOOST_CHECK(vault->TakeExpiredTransfers() == std::vector<Txid>{kept.parent->GetHash()});
 }
 
 BOOST_FIXTURE_TEST_CASE(expiry_check_waits_for_a_tip, TestChain100Setup)
@@ -1053,7 +1096,7 @@ BOOST_FIXTURE_TEST_CASE(resubmit_keeps_transactions_that_share_an_order_position
     RejectingChain rejecting_chain{*m_node.chain, node::TransactionError::RELAYPOOL_REJECTED, "refused"};
     CVault vault{&rejecting_chain, "", CreateMockableVaultDatabase()};
     vault.SetBroadcastTransactions(true);
-    std::vector<uint256> txids;
+    std::vector<Txid> txids;
     for (int i = 0; i < 2; ++i) {
         CMutableTransaction mtx;
         mtx.vin.emplace_back(Txid::FromUint256(m_rng.rand256()), 0);
@@ -1065,7 +1108,7 @@ BOOST_FIXTURE_TEST_CASE(resubmit_keeps_transactions_that_share_an_order_position
     WITH_LOCK(vault.cs_vault, vault.mapVault.at(txids[1]).nOrderPos = vault.mapVault.at(txids[0]).nOrderPos);
     vault.ResubmitVaultTransactions(/*relay=*/false, /*force=*/true);
     LOCK(vault.cs_vault);
-    for (const uint256& txid : txids) {
+    for (const Txid& txid : txids) {
         BOOST_CHECK(vault.mapVault.at(txid).m_not_accepted_reason == std::optional<std::string>{"refused"});
     }
 }
@@ -1476,7 +1519,7 @@ static int64_t AddTx(ChainstateManager& chainman, CVault& vault, uint32_t lockTi
     CMutableTransaction tx;
     TxState state = TxStateInactive{};
     tx.nLockTime = lockTime;
-    SetMockTime(mockTime);
+    SetMockTime(std::chrono::seconds{mockTime});
     CBlockIndex* block = nullptr;
     if (blockTime > 0) {
         LOCK(cs_main);
@@ -1550,6 +1593,12 @@ static void EnableDescriptorVault(CVault& vault)
     vault.SetupDescriptorScriptPubKeyMans();
 }
 
+//! F-724 (D7): an allotment is slh(A), and creating one is refused before the post-quantum fork,
+//! whose height main leaves unset. Allotment tests run on sandbox with the fork active from the start.
+struct AllotmentVaultSetup : public TestingSetup {
+    AllotmentVaultSetup() : TestingSetup{ChainType::SANDBOX, {.extra_args = {"-testactivationheight=pqfork@0"}}} {}
+};
+
 // F-687 c04-17 (S0191-A-03): a failed descriptor write must not hand out an address whose index was not saved.
 BOOST_AUTO_TEST_CASE(new_address_fails_when_index_write_fails)
 {
@@ -1561,6 +1610,84 @@ BOOST_AUTO_TEST_CASE(new_address_fails_when_index_write_fails)
     BOOST_CHECK(!vault.GetNewDestination(OutputType::BECH32, ""));
     GetMockableDatabase(vault).m_fail_write_types.clear();
     BOOST_CHECK(vault.GetNewDestination(OutputType::BECH32, ""));
+}
+
+// F-723: a new receiving address cost four separate commits (keypool top-up, next index,
+// address-book purpose, address-book name), each a full set of disk syncs. It now costs one,
+// however many addresses the vault already holds, and everything it hands out is saved.
+BOOST_AUTO_TEST_CASE(new_address_costs_one_commit_at_any_vault_size)
+{
+    CVault vault(m_node.chain.get(), "", CreateMockableVaultDatabase());
+    EnableDescriptorVault(vault);
+    LOCK(vault.cs_vault);
+    MockableDatabase& mock{GetMockableDatabase(vault)};
+
+    constexpr int calls{200};
+    std::vector<size_t> commits;
+    CTxDestination last;
+    for (int i = 0; i < calls; ++i) {
+        mock.m_commits = {};
+        const auto dest{vault.GetNewDestination(OutputType::BECH32, strprintf("label %d", i))};
+        BOOST_REQUIRE(dest);
+        commits.push_back(mock.m_commits.Total());
+        last = *dest;
+    }
+    BOOST_TEST_MESSAGE("commits for the first address: " << commits.front() << ", for address " << calls << ": " << commits.back());
+    for (const size_t c : commits) BOOST_CHECK_EQUAL(c, 1U);
+
+    // A change address (no address-book entry) also costs one.
+    auto* change_spk{vault.GetScriptPubKeyMan(OutputType::BECH32, /*internal=*/true)};
+    BOOST_REQUIRE(change_spk);
+    mock.m_commits = {};
+    BOOST_REQUIRE(change_spk->GetNewDestination(OutputType::BECH32));
+    BOOST_CHECK_EQUAL(mock.m_commits.Total(), 1U);
+
+    // What the one commit holds is what the four held: the index and the labelled entry.
+    CVault reloaded(m_node.chain.get(), "", DuplicateMockDatabase(vault.GetDatabase()));
+    BOOST_REQUIRE_EQUAL(reloaded.LoadVault(), DBErrors::LOAD_OK);
+    LOCK(reloaded.cs_vault);
+    auto* spk{dynamic_cast<DescriptorScriptPubKeyMan*>(reloaded.GetScriptPubKeyMan(OutputType::BECH32, /*internal=*/false))};
+    BOOST_REQUIRE(spk);
+    BOOST_CHECK_EQUAL(WITH_LOCK(spk->cs_desc_man, return spk->GetVaultDescriptor().next_index), calls);
+    // The top-up runs before the index is taken, so the window is counted from the last index handed out.
+    BOOST_CHECK_EQUAL(WITH_LOCK(spk->cs_desc_man, return spk->GetVaultDescriptor().range_end), calls - 1 + int32_t(DEFAULT_KEYPOOL_SIZE));
+    const CAddressBookData* entry{reloaded.FindAddressBookEntry(last)};
+    BOOST_REQUIRE(entry);
+    BOOST_CHECK_EQUAL(entry->GetLabel(), strprintf("label %d", calls - 1));
+    BOOST_CHECK(entry->purpose == AddressPurpose::RECEIVE);
+}
+
+// F-723: the index and the address-book entry are saved together or not at all. Before, a
+// failed address-book write still handed the address out, with its label unsaved.
+BOOST_AUTO_TEST_CASE(new_address_fails_whole_when_address_book_write_fails)
+{
+    CVault vault(m_node.chain.get(), "", CreateMockableVaultDatabase());
+    EnableDescriptorVault(vault);
+    LOCK(vault.cs_vault);
+    auto* spk{dynamic_cast<DescriptorScriptPubKeyMan*>(vault.GetScriptPubKeyMan(OutputType::BECH32, /*internal=*/false))};
+    BOOST_REQUIRE(spk);
+    BOOST_REQUIRE(vault.GetNewDestination(OutputType::BECH32, "first"));
+    const VaultDescriptor before{WITH_LOCK(spk->cs_desc_man, return spk->GetVaultDescriptor())};
+    const size_t book_before{vault.m_address_book.size()};
+
+    for (const std::string& type : {DBKeys::NAME, DBKeys::PURPOSE}) {
+        GetMockableDatabase(vault).m_fail_write_types = {type};
+        BOOST_CHECK_MESSAGE(!vault.GetNewDestination(OutputType::BECH32, "second"), "failing " << type);
+        GetMockableDatabase(vault).m_fail_write_types.clear();
+        const VaultDescriptor after{WITH_LOCK(spk->cs_desc_man, return spk->GetVaultDescriptor())};
+        BOOST_CHECK_EQUAL(after.next_index, before.next_index);
+        BOOST_CHECK_EQUAL(after.range_end, before.range_end);
+        BOOST_CHECK_EQUAL(vault.m_address_book.size(), book_before);
+    }
+
+    // The index the failed calls would have used is handed out next, not skipped.
+    std::vector<CScript> scripts;
+    FlatSigningProvider keys;
+    BOOST_REQUIRE(before.descriptor->ExpandFromCache(before.next_index, before.cache, scripts, keys));
+    const auto dest{vault.GetNewDestination(OutputType::BECH32, "second")};
+    BOOST_REQUIRE(dest);
+    BOOST_CHECK(GetScriptForDestination(*dest) == scripts.at(0));
+    BOOST_CHECK_EQUAL(vault.FindAddressBookEntry(*dest)->GetLabel(), "second");
 }
 
 // F-687 c04-17: a backup is stamped with the best block first; a failed stamp fails the backup.
@@ -1577,18 +1704,34 @@ BOOST_AUTO_TEST_CASE(backup_fails_when_best_block_write_fails)
     BOOST_CHECK(!vault.BackupVault("unstamped-backup.dat"));
 }
 
-//! The agent's key is the first key inside multi_a(2,A,C) on the public descriptor.
-static std::optional<XOnlyPubKey> DescriptorAgentKey(const std::string& funding_descriptor)
+//! The agent's key A: the 32-byte public key inside the public descriptor slh(A).
+static std::optional<uint256> DescriptorAgentKey(const std::string& funding_descriptor)
 {
-    const std::string marker{"multi_a(2,"};
-    const size_t marker_pos{funding_descriptor.find(marker)};
-    if (marker_pos == std::string::npos) return std::nullopt;
-    const size_t key_begin{marker_pos + marker.size()};
-    const size_t key_end{funding_descriptor.find(',', key_begin)};
-    if (key_end == std::string::npos || key_end == key_begin) return std::nullopt;
-    const auto bytes{ParseHex(funding_descriptor.substr(key_begin, key_end - key_begin))};
-    if (bytes.size() != 32) return std::nullopt;
-    return XOnlyPubKey{bytes};
+    static const std::regex shape{R"(^slh\(([0-9a-f]{64})\)#[0-9a-z]{8}$)"};
+    std::smatch match;
+    if (!std::regex_match(funding_descriptor, match, shape)) return std::nullopt;
+    const std::vector<unsigned char> bytes{ParseHex(match[1].str())};
+    return uint256{Span{bytes}};
+}
+
+//! The SLH-DSA key whose 48-byte seed is `seed_hex`, as an agent bundle carries it.
+static SLHDSAKey AgentKeyFromSeed(const std::string& seed_hex)
+{
+    BOOST_REQUIRE_EQUAL(seed_hex.size(), 2 * slhdsa::SEED_SIZE);
+    BOOST_REQUIRE(IsHex(seed_hex));
+    const std::vector<unsigned char> seed{ParseHex(seed_hex)};
+    return SLHDSAKey::FromSeed(std::span<const unsigned char, slhdsa::SEED_SIZE>{seed.data(), slhdsa::SEED_SIZE});
+}
+
+//! Every single SLH-DSA key seed, slh(<96 hex>), inside a private descriptor.
+static std::vector<std::string> SLHSeedsIn(const std::string& text)
+{
+    static const std::regex seed{R"(slh\(([0-9a-f]{96})\))"};
+    std::vector<std::string> found;
+    for (auto it{std::sregex_iterator(text.begin(), text.end(), seed)}; it != std::sregex_iterator(); ++it) {
+        found.push_back((*it)[1].str());
+    }
+    return found;
 }
 
 // Secret-leak checks (F-668, S0209-A-01). These used to search for "xprv", "tprv",
@@ -1628,7 +1771,8 @@ static std::vector<std::string> SecretKeysIn(std::string_view text)
 }
 
 //! The vault's spending secrets as text, read from each descriptor's private form:
-//! every extended private key and the WIF of its key, and every WIF key.
+//! every extended private key and the WIF of its key, every WIF key, and every
+//! single SLH-DSA key's seed (an allotment's key A).
 static std::vector<std::string> VaultSecrets(CVault& vault)
 {
     std::vector<std::string> secrets;
@@ -1643,6 +1787,7 @@ static std::vector<std::string> VaultSecrets(CVault& vault)
             secrets.push_back(EncodeSecret(DecodeExtKey(extkey).key));
         }
         for (std::string& wif : SecretKeysIn(private_descriptor)) secrets.push_back(std::move(wif));
+        for (std::string& seed : SLHSeedsIn(private_descriptor)) secrets.push_back(std::move(seed));
     }
     return secrets;
 }
@@ -1693,7 +1838,7 @@ BOOST_AUTO_TEST_CASE(leak_checks_catch_planted_secrets)
     BOOST_CHECK(ExtendedKeysIn("pk(" + other_priv + ")", /*priv=*/false).empty());
 }
 
-BOOST_AUTO_TEST_CASE(agent_allotment_setup_records_vault_metadata)
+BOOST_FIXTURE_TEST_CASE(agent_allotment_setup_records_vault_metadata, AllotmentVaultSetup)
 {
     CVault vault(m_node.chain.get(), "", CreateMockableVaultDatabase());
     BOOST_CHECK(vault.ListAgentAllotmentRecords().empty());
@@ -1860,22 +2005,22 @@ static void CheckAllotmentSetupRefusesUnreadableRecord(interfaces::Chain& chain,
     BOOST_CHECK_EQUAL(WITH_LOCK(vault.cs_vault, return vault.GetAllScriptPubKeyMans().size()), managers_before);
 }
 
-BOOST_AUTO_TEST_CASE(allotment_setup_refuses_newer_record)
+BOOST_FIXTURE_TEST_CASE(allotment_setup_refuses_newer_record, AllotmentVaultSetup)
 {
     CheckAllotmentSetupRefusesUnreadableRecord(*m_node.chain, /*newer=*/true, /*read_error=*/false);
 }
 
-BOOST_AUTO_TEST_CASE(allotment_setup_refuses_corrupt_record)
+BOOST_FIXTURE_TEST_CASE(allotment_setup_refuses_corrupt_record, AllotmentVaultSetup)
 {
     CheckAllotmentSetupRefusesUnreadableRecord(*m_node.chain, /*newer=*/false, /*read_error=*/false);
 }
 
-BOOST_AUTO_TEST_CASE(allotment_setup_refuses_on_read_error)
+BOOST_FIXTURE_TEST_CASE(allotment_setup_refuses_on_read_error, AllotmentVaultSetup)
 {
     CheckAllotmentSetupRefusesUnreadableRecord(*m_node.chain, /*newer=*/false, /*read_error=*/true);
 }
 
-BOOST_AUTO_TEST_CASE(agent_allotment_setup_replaces_pre_012_records)
+BOOST_FIXTURE_TEST_CASE(agent_allotment_setup_replaces_pre_012_records, AllotmentVaultSetup)
 {
     CVault vault(m_node.chain.get(), "", CreateMockableVaultDatabase());
     EnableDescriptorVault(vault);
@@ -1917,24 +2062,28 @@ BOOST_AUTO_TEST_CASE(agent_allotment_setup_replaces_pre_012_records)
     BOOST_CHECK_EQUAL(records[0].label, "new-agent");
 }
 
-BOOST_AUTO_TEST_CASE(agent_allotment_setup_imports_cosigned_taproot_descriptor)
+BOOST_FIXTURE_TEST_CASE(agent_allotment_setup_imports_slh_descriptor, AllotmentVaultSetup)
 {
     CVault vault(m_node.chain.get(), "", CreateMockableVaultDatabase());
     EnableDescriptorVault(vault);
 
-    auto record{vault.RecordAgentAllotmentSetup("taproot-agent", COIN, 0)};
+    auto record{vault.RecordAgentAllotmentSetup("slh-agent", COIN, 0)};
     BOOST_REQUIRE(record);
     const CTxDestination dest{DecodeDestination(record->funding_address)};
-    BOOST_CHECK(std::holds_alternative<WitnessV1Taproot>(dest));
+    BOOST_REQUIRE(std::holds_alternative<WitnessV2SLHDSA>(dest));
 
+    // The recorded descriptor is the public form slh(A): no private key of either kind parses out of it.
     FlatSigningProvider parsed;
     std::string error;
     const auto descs{Parse(record->funding_descriptor, parsed, error, /*require_checksum=*/true)};
     BOOST_REQUIRE_MESSAGE(descs.size() == 1, error);
     BOOST_CHECK(parsed.keys.empty());
+    BOOST_CHECK(parsed.slh_keys.empty());
     std::string private_descriptor;
     BOOST_CHECK(!descs[0]->ToPrivateString(parsed, private_descriptor));
-    BOOST_CHECK_NE(record->funding_descriptor.find("multi_a(2,"), std::string::npos);
+    const auto agent_pubkey{DescriptorAgentKey(record->funding_descriptor)};
+    BOOST_REQUIRE(agent_pubkey);
+    BOOST_CHECK(std::get<WitnessV2SLHDSA>(dest).GetPubKey() == *agent_pubkey);
     const auto leak{FindSecretIn(record->funding_descriptor, VaultSecrets(vault))};
     BOOST_CHECK_MESSAGE(!leak, "funding descriptor carries a vault secret: " << leak.value_or(""));
 
@@ -1942,7 +2091,7 @@ BOOST_AUTO_TEST_CASE(agent_allotment_setup_imports_cosigned_taproot_descriptor)
     BOOST_CHECK(vault.IsMine(dest) & ISMINE_SPENDABLE);
 }
 
-BOOST_AUTO_TEST_CASE(agent_allotment_agent_key_is_not_a_vault_child)
+BOOST_FIXTURE_TEST_CASE(agent_allotment_agent_key_is_not_a_vault_child, AllotmentVaultSetup)
 {
     CVault vault(m_node.chain.get(), "", CreateMockableVaultDatabase());
     EnableDescriptorVault(vault);
@@ -1952,10 +2101,12 @@ BOOST_AUTO_TEST_CASE(agent_allotment_agent_key_is_not_a_vault_child)
     const std::string policy_request{vault.AgentAllotmentPolicyRequest(*record, 0)};
     auto bundle{vault.ExportAgentAllotmentPolicyBundle(policy_request)};
     BOOST_REQUIRE_MESSAGE(bundle, util::ErrorString(bundle).original);
-    const CKey agent_key{DecodeSecret(bundle->agent_secret)};
-    BOOST_REQUIRE(agent_key.IsValid());
-    const XOnlyPubKey agent_pubkey{agent_key.GetPubKey()};
+    const SLHDSAKey agent_key{AgentKeyFromSeed(bundle->agent_secret)};
+    const CScript allotment_script{GetScriptForDestination(WitnessV2SLHDSA{agent_key.GetPubKey()})};
+    BOOST_REQUIRE(allotment_script == GetScriptForDestination(DecodeDestination(record->funding_address)));
 
+    // A's script belongs to the allotment's own descriptor only: no other descriptor of the
+    // vault, its own slh() pair included, derives it.
     int seen_in_allotment{0};
     int seen_elsewhere{0};
     {
@@ -1963,27 +2114,18 @@ BOOST_AUTO_TEST_CASE(agent_allotment_agent_key_is_not_a_vault_child)
         for (ScriptPubKeyMan* spk_man : vault.GetAllScriptPubKeyMans()) {
             auto* desc_spk_man{dynamic_cast<DescriptorScriptPubKeyMan*>(spk_man)};
             BOOST_REQUIRE(desc_spk_man);
-            LOCK(desc_spk_man->cs_desc_man);
-            const VaultDescriptor stored{desc_spk_man->GetVaultDescriptor()};
-            const bool allotment{stored.descriptor->ToString() == record->funding_descriptor};
-            std::set<CPubKey> pubkeys;
-            std::set<CExtPubKey> extpubs;
-            stored.descriptor->GetPubKeys(pubkeys, extpubs);
-            const auto count_match = [&](const CPubKey& pubkey) {
-                if (XOnlyPubKey{pubkey} != agent_pubkey) return;
-                if (allotment) {
-                    ++seen_in_allotment;
-                } else {
-                    ++seen_elsewhere;
-                }
-            };
-            for (const CPubKey& pubkey : pubkeys) count_match(pubkey);
-            for (const CExtPubKey& extpub : extpubs) count_match(extpub.pubkey);
+            const bool allotment{WITH_LOCK(desc_spk_man->cs_desc_man, return desc_spk_man->GetVaultDescriptor().descriptor->ToString()) == record->funding_descriptor};
+            if (!desc_spk_man->GetScriptPubKeys().contains(allotment_script)) continue;
+            if (allotment) {
+                ++seen_in_allotment;
+            } else {
+                ++seen_elsewhere;
+            }
         }
     }
-    BOOST_CHECK_GT(seen_in_allotment, 0);
+    BOOST_CHECK_EQUAL(seen_in_allotment, 1);
     BOOST_CHECK_EQUAL(seen_elsewhere, 0);
-    // The bundle exists to hand over the agent's key, so that WIF is expected in it.
+    // The bundle exists to hand over the agent's key, so A's seed is expected in it.
     // No other vault secret is, and no extended key of either kind.
     BOOST_CHECK_NE(bundle->bundle_json.find(bundle->agent_secret), std::string::npos);
     std::vector<std::string> secrets{VaultSecrets(vault)};
@@ -1996,7 +2138,7 @@ BOOST_AUTO_TEST_CASE(agent_allotment_agent_key_is_not_a_vault_child)
     BOOST_CHECK(ExtendedKeysIn(bundle->bundle_json, /*priv=*/false).empty());
 }
 
-BOOST_AUTO_TEST_CASE(agent_allotment_setup_requires_unlocked_vault)
+BOOST_FIXTURE_TEST_CASE(agent_allotment_setup_requires_unlocked_vault, AllotmentVaultSetup)
 {
     CVault vault(m_node.chain.get(), "", CreateMockableVaultDatabase());
     EnableDescriptorVault(vault);
@@ -2011,7 +2153,7 @@ BOOST_AUTO_TEST_CASE(agent_allotment_setup_requires_unlocked_vault)
     BOOST_CHECK(vault.ListAgentAllotmentRecords().empty());
 }
 
-BOOST_AUTO_TEST_CASE(agent_allotment_setup_refuses_private_keys_disabled)
+BOOST_FIXTURE_TEST_CASE(agent_allotment_setup_refuses_private_keys_disabled, AllotmentVaultSetup)
 {
     CVault vault(m_node.chain.get(), "", CreateMockableVaultDatabase());
     EnableDescriptorVault(vault);
@@ -2097,7 +2239,7 @@ BOOST_AUTO_TEST_CASE(backup_check_other_vault_is_different_vault)
     BOOST_CHECK(vault->VerifyBackup(other_backup, nullptr).result == BackupCheckResult::DIFFERENT_VAULT);
 }
 
-BOOST_AUTO_TEST_CASE(backup_check_after_agent_allotment_is_older_copy)
+BOOST_FIXTURE_TEST_CASE(backup_check_after_agent_allotment_is_older_copy, AllotmentVaultSetup)
 {
     auto vault{MakeFileVault(m_node.chain.get(), m_path_root / "allot")};
     const fs::path file{m_path_root / "allot.bak"};
@@ -2154,6 +2296,67 @@ BOOST_AUTO_TEST_CASE(passphrase_change_failed_write_keeps_old_passphrase)
     BOOST_CHECK(vault.Unlock(SecureString{"old"}));
     vault.Lock();
     BOOST_CHECK(!vault.Unlock(SecureString{"new"}));
+}
+
+// F-680: the stronger derivation needs no format change. A master-key record made at
+// the old strength (25,000 rounds, the old floor) still opens with its passphrase,
+// unlocking leaves its count alone, and the next passphrase change gives it the
+// current strength.
+BOOST_AUTO_TEST_CASE(old_strength_master_key_opens_and_upgrades_on_change)
+{
+    const fs::path dir{m_path_root / "old-strength"};
+    const SecureString passphrase{"old strength"};
+    const SecureString changed{"new strength"};
+    constexpr unsigned int old_rounds{25'000};
+    const auto reopen = [&] {
+        DatabaseOptions options;
+        options.require_existing = true;
+        options.require_format = DatabaseFormat::SQLITE;
+        DatabaseStatus status;
+        bilingual_str error;
+        auto database{MakeDatabase(dir, options, status, error)};
+        BOOST_REQUIRE_MESSAGE(database, error.original);
+        auto vault{std::make_unique<CVault>(m_node.chain.get(), "", std::move(database))};
+        BOOST_REQUIRE(vault->LoadVault() == DBErrors::LOAD_OK);
+        return vault;
+    };
+    const auto only_rounds = [](const CVault& vault) {
+        BOOST_REQUIRE_EQUAL(vault.mapMasterKeys.size(), 1U);
+        return vault.mapMasterKeys.begin()->second.nDeriveIterations;
+    };
+
+    {
+        auto vault{MakeFileVault(m_node.chain.get(), dir)};
+        BOOST_REQUIRE(vault->EncryptVault(passphrase));
+        BOOST_CHECK_GE(only_rounds(*vault), VAULT_KDF_MIN_ROUNDS);
+        // Re-wrap the same master key at the old count, as a vault encrypted before F-680 holds it.
+        LOCK(vault->cs_vault);
+        auto& [id, master] = *vault->mapMasterKeys.begin();
+        CCrypter crypter;
+        CKeyingMaterial master_secret;
+        BOOST_REQUIRE(crypter.SetKeyFromPassphrase(passphrase, master.vchSalt, master.nDeriveIterations));
+        BOOST_REQUIRE(crypter.Decrypt(master.vchCryptedKey, master_secret));
+        BOOST_REQUIRE(crypter.SetKeyFromPassphrase(passphrase, master.vchSalt, old_rounds));
+        BOOST_REQUIRE(crypter.Encrypt(master_secret, master.vchCryptedKey));
+        master.nDeriveIterations = old_rounds;
+        BOOST_REQUIRE(VaultBatch{vault->GetDatabase()}.WriteMasterKey(id, master));
+    }
+    {
+        auto vault{reopen()};
+        BOOST_CHECK_EQUAL(only_rounds(*vault), old_rounds);
+        BOOST_CHECK(!vault->Unlock(changed));
+        BOOST_CHECK(vault->Unlock(passphrase));
+        vault->Lock();
+        BOOST_CHECK_EQUAL(only_rounds(*vault), old_rounds);
+        BOOST_REQUIRE(vault->ChangeVaultPassphrase(passphrase, changed));
+        BOOST_CHECK_GE(only_rounds(*vault), VAULT_KDF_MIN_ROUNDS);
+    }
+    {
+        auto vault{reopen()};
+        BOOST_CHECK_GE(only_rounds(*vault), VAULT_KDF_MIN_ROUNDS);
+        BOOST_CHECK(!vault->Unlock(passphrase));
+        BOOST_CHECK(vault->Unlock(changed));
+    }
 }
 
 BOOST_AUTO_TEST_CASE(crypted_descriptor_key_write_checks_plaintext_erase)
@@ -2298,7 +2501,7 @@ BOOST_AUTO_TEST_CASE(restore_starts_needed_whatever_the_copy_carries)
     }
 }
 
-BOOST_AUTO_TEST_CASE(agent_allotment_setup_clears_backup_recorded)
+BOOST_FIXTURE_TEST_CASE(agent_allotment_setup_clears_backup_recorded, AllotmentVaultSetup)
 {
     CVault vault(m_node.chain.get(), "", CreateMockableVaultDatabase());
     EnableDescriptorVault(vault);
@@ -2310,7 +2513,7 @@ BOOST_AUTO_TEST_CASE(agent_allotment_setup_clears_backup_recorded)
     BOOST_CHECK(!vault.IsBackupRecorded());
 }
 
-BOOST_AUTO_TEST_CASE(agent_allotment_bundle_is_cosign_bundle)
+BOOST_FIXTURE_TEST_CASE(agent_allotment_bundle_is_single_key_bundle, AllotmentVaultSetup)
 {
     CVault vault(m_node.chain.get(), "", CreateMockableVaultDatabase());
     EnableDescriptorVault(vault);
@@ -2325,12 +2528,13 @@ BOOST_AUTO_TEST_CASE(agent_allotment_bundle_is_cosign_bundle)
 
     UniValue bundle_json{UniValue::VOBJ};
     BOOST_REQUIRE(bundle_json.read(bundle->bundle_json));
-    BOOST_CHECK_EQUAL(bundle_json.find_value("type").get_str(), "quicksilver.agent_allotment_cosign_bundle");
+    BOOST_CHECK_EQUAL(bundle_json.find_value("type").get_str(), "quicksilver.agent_allotment_bundle");
     BOOST_CHECK_EQUAL(bundle_json.find_value("version").getInt<int>(), 1);
     BOOST_CHECK(bundle_json.find_value("policy_request").isObject());
     BOOST_CHECK_EQUAL(bundle_json.find_value("funding_address").get_str(), record->funding_address);
     BOOST_CHECK_EQUAL(bundle_json.find_value("funding_descriptor").get_str(), record->funding_descriptor);
-    BOOST_CHECK_EQUAL(bundle_json.find_value("agent_secret_wif").get_str(), bundle->agent_secret);
+    BOOST_CHECK_EQUAL(bundle_json.find_value("agent_secret_seed").get_str(), bundle->agent_secret);
+    BOOST_CHECK(!bundle_json.exists("agent_secret_wif"));
     BOOST_CHECK(!bundle_json.exists("funding_secret_wif"));
     BOOST_CHECK(!bundle_json.exists("policy_enforcement"));
     BOOST_CHECK(!bundle_json.find_value("policy_request").exists("policy_status"));
@@ -2340,38 +2544,11 @@ BOOST_AUTO_TEST_CASE(agent_allotment_bundle_is_cosign_bundle)
     BOOST_CHECK_EQUAL(bundle->bundle_json.find("\"policy_status\""), std::string::npos);
     BOOST_CHECK_EQUAL(bundle->bundle_json.find("\"backend_created\""), std::string::npos);
 
-    const CKey agent_key{DecodeSecret(bundle->agent_secret)};
-    BOOST_REQUIRE(agent_key.IsValid());
+    // The seed is A's: it makes the key in slh(A).
+    const SLHDSAKey agent_key{AgentKeyFromSeed(bundle->agent_secret)};
     const auto agent_pubkey{DescriptorAgentKey(record->funding_descriptor)};
     BOOST_REQUIRE(agent_pubkey);
-    BOOST_CHECK(XOnlyPubKey{agent_key.GetPubKey()} == *agent_pubkey);
-}
-
-BOOST_AUTO_TEST_CASE(agent_allotment_stop_is_persistent)
-{
-    CVault vault(m_node.chain.get(), "", CreateMockableVaultDatabase());
-    EnableDescriptorVault(vault);
-    auto record{vault.RecordAgentAllotmentSetup("stopping-agent", COIN, 0)};
-    BOOST_REQUIRE(record);
-    BOOST_CHECK_EQUAL(record->stopped_time, 0);
-    // A second stop at a later time must not re-stamp the record (S0209-A-08).
-    constexpr int64_t first_stop{1'800'000'000};
-    SetMockTime(first_stop);
-    BOOST_CHECK(vault.StopAgentAllotment(record->id));
-    SetMockTime(first_stop + 3600);
-    BOOST_CHECK(vault.StopAgentAllotment(record->id));
-
-    const auto stopped{vault.ListAgentAllotmentRecords()};
-    BOOST_REQUIRE_EQUAL(stopped.size(), 1U);
-    BOOST_CHECK_EQUAL(stopped[0].stopped_time, first_stop);
-
-    CVault reloaded(m_node.chain.get(), "", DuplicateMockDatabase(vault.GetDatabase()));
-    BOOST_CHECK_EQUAL(reloaded.LoadVault(), DBErrors::LOAD_OK);
-    const auto records{reloaded.ListAgentAllotmentRecords()};
-    BOOST_REQUIRE_EQUAL(records.size(), 1U);
-    BOOST_CHECK_EQUAL(records[0].id, record->id);
-    BOOST_CHECK_EQUAL(records[0].stopped_time, stopped[0].stopped_time);
-    BOOST_CHECK_NE(records[0].stopped_time, 0);
+    BOOST_CHECK(agent_key.GetPubKey() == *agent_pubkey);
 }
 
 void TestLoadVault(const std::string& name, DatabaseFormat format, std::function<void(std::shared_ptr<CVault>)> f)
@@ -2430,7 +2607,7 @@ BOOST_FIXTURE_TEST_CASE(LoadReceiveRequests, TestingSetup)
 class ListCoinsTestingSetup : public TestChain100Setup
 {
 public:
-    ListCoinsTestingSetup()
+    explicit ListCoinsTestingSetup(TestOpts opts = {}) : TestChain100Setup{ChainType::SANDBOX, std::move(opts)}
     {
         CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
         vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
@@ -2456,7 +2633,9 @@ public:
             LOCK(vault->cs_vault);
             blocktx = CMutableTransaction(*vault->mapVault.at(tx->GetHash()).tx);
         }
-        CreateAndProcessBlock({CMutableTransaction(blocktx)}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+        // D8: from the post-quantum fork height a coinbase may pay only witness v2 or OP_RETURN.
+        const bool pq_only{WITH_LOCK(cs_main, return IsPQActiveAt(m_node.chainman->ActiveChain().Height() + 1, m_node.chainman->GetConsensus()))};
+        CreateAndProcessBlock({CMutableTransaction(blocktx)}, pq_only ? CScript() << OP_RETURN : GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
 
         LOCK(vault->cs_vault);
         LOCK(Assert(m_node.chainman)->GetMutex());
@@ -2468,6 +2647,13 @@ public:
     }
 
     std::unique_ptr<CVault> vault;
+};
+
+//! ListCoinsTestingSetup with the post-quantum fork at the first block after its chain (height 102),
+//! so allotments, slh(A), can be made. TestChain100Setup checks its fixed 100-block chain, so the fork
+//! cannot start earlier.
+struct AllotmentListCoinsSetup : public ListCoinsTestingSetup {
+    AllotmentListCoinsSetup() : ListCoinsTestingSetup{{.extra_args = {"-testactivationheight=pqfork@102"}}} {}
 };
 
 BOOST_FIXTURE_TEST_CASE(ListCoinsTest, ListCoinsTestingSetup)
@@ -2492,7 +2678,7 @@ BOOST_FIXTURE_TEST_CASE(ListCoinsTest, ListCoinsTestingSetup)
     // returns the coin associated with the change address underneath the
     // coinbaseKey pubkey, even though the change address has a different
     // pubkey.
-    AddTx(CRecipient{PubKeyDestination{{}}, 1 * COIN});
+    AddTx(CRecipient{PKHash{}, 1 * COIN});
     {
         LOCK(vault->cs_vault);
         list = ListCoins(*vault);
@@ -2543,6 +2729,24 @@ void TestCoinsResult(ListCoinsTest& context, OutputType out_type, CAmount amount
         BOOST_CHECK_EQUAL(size, available_coins.coins[type].size());
 }
 
+//! Import and activate a Taproot descriptor. A new vault no longer gets one (D5), so a
+//! test that needs Taproot outputs adds it as a user would.
+static void AddActiveTaprootDescriptor(CVault& vault, bool internal)
+{
+    LOCK(vault.cs_vault);
+    CExtKey master;
+    const std::vector<unsigned char> seed(32, 0x86);
+    master.SetSeed(MakeByteSpan(seed));
+    FlatSigningProvider provider;
+    std::string error;
+    auto descs{Parse("tr(" + EncodeExtKey(master) + (internal ? "/1/*)" : "/0/*)"), provider, error, /*require_checksum=*/false)};
+    BOOST_REQUIRE_EQUAL(descs.size(), 1U);
+    VaultDescriptor w_desc(std::move(descs.at(0)), /*creation_time=*/1, /*range_start=*/0, /*range_end=*/1, /*next_index=*/0);
+    auto* spkm{vault.AddVaultDescriptor(w_desc, provider, "", internal)};
+    BOOST_REQUIRE(spkm);
+    vault.AddActiveScriptPubKeyMan(spkm->GetID(), OutputType::BECH32M, internal);
+}
+
 BOOST_FIXTURE_TEST_CASE(BasicOutputTypesTest, ListCoinsTest)
 {
     std::map<OutputType, size_t> expected_coins_sizes;
@@ -2560,15 +2764,49 @@ BOOST_FIXTURE_TEST_CASE(BasicOutputTypesTest, ListCoinsTest)
     // We will create a self transfer for each of the OutputTypes and
     // verify it is put in the correct bucket after running GetAvailablecoins
     //
-    // For each OutputType, We expect 2 UTXOs in our vault following the self transfer:
+    // For Base58 and Bech32, We expect 2 UTXOs of that type following the self transfer:
     //   1. One UTXO as the recipient
     //   2. One UTXO from the change, due to payment address matching logic
-
+    // F-677: the vault no longer pays or makes Taproot addresses. A Taproot coin it already holds
+    // (made by an earlier release) still has its own bucket: one is modeled by importing a Taproot
+    // descriptor and adding a confirmed transaction that pays it.
+    AddActiveTaprootDescriptor(*vault, /*internal=*/false);
     for (const auto& out_type : OUTPUT_TYPES) {
         if (out_type == OutputType::UNKNOWN) continue;
+        if (out_type == OutputType::SLHDSA) {
+            // F-724: this chain never reaches the post-quantum fork height, and before it the vault
+            // makes no witness v2 output, so the slhdsa bucket stays empty (checked above, each pass).
+            // vault_pq_tests covers slhdsa coins after the fork.
+            BOOST_CHECK(!WITH_LOCK(vault->cs_vault, return vault->GetNewDestination(out_type, "")));
+            continue;
+        }
+        if (out_type == OutputType::BECH32M) {
+            LOCK(vault->cs_vault);
+            BOOST_CHECK(!vault->GetNewDestination(out_type, ""));
+            auto* spkm{vault->GetScriptPubKeyMan(OutputType::BECH32M, /*internal=*/false)};
+            BOOST_REQUIRE(spkm);
+            const CTxDestination taproot{*Assert(spkm->GetNewDestination(OutputType::BECH32M))};
+            BOOST_REQUIRE(std::holds_alternative<WitnessV1Taproot>(taproot));
+            CMutableTransaction earlier;
+            earlier.vin.emplace_back(Txid::FromUint256(uint256::ONE), 0);
+            earlier.vout.emplace_back(1 * COIN, GetScriptForDestination(taproot));
+            const CBlockIndex* tip{WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain().Tip())};
+            CVaultTx* wtx{vault->AddToVault(MakeTransactionRef(earlier), TxStateConfirmed{tip->GetBlockHash(), tip->nHeight, /*index=*/1})};
+            BOOST_REQUIRE(wtx);
+            vault->LockCoin({wtx->GetHash(), 0});
+            expected_coins_sizes[OutputType::BECH32M] = 1U;
+            CoinFilterParams filter;
+            filter.skip_locked = false;
+            CoinsResult available{AvailableCoins(*vault, nullptr, filter)};
+            for (const auto& [type, size] : expected_coins_sizes) BOOST_CHECK_EQUAL(size, available.coins[type].size());
+            continue;
+        }
         expected_coins_sizes[out_type] = 2U;
         TestCoinsResult(*this, out_type, 1 * COIN, expected_coins_sizes);
     }
+    // Two Bech32 coins: the recipient and its change. (The Taproot coin no longer comes from a vault
+    // transfer with Bech32 change, F-677.)
+    BOOST_CHECK_EQUAL(expected_coins_sizes[OutputType::BECH32], 2U);
 }
 
 // A thin vault cannot rescan, so the archive is the only thing standing between a lost
@@ -2947,16 +3185,28 @@ BOOST_FIXTURE_TEST_CASE(vault_archive_restores_address_without_purpose, ListCoin
     BOOST_CHECK(*payee->purpose == AddressPurpose::SEND);
 }
 
-// Exporting an agent bundle lists the outputs the agent may spend. The vault can still
-// spend them by key path, so the lock keeps ordinary coin selection away from the
-// allotment. A collision does not double-spend, but it does throw away a full
-// transaction grind. See doc/design/agent-client.md.
-BOOST_FIXTURE_TEST_CASE(agent_bundle_export_locks_funding_outputs, ListCoinsTestingSetup)
+//! The outputs of `vault` paid to `script`, locked or not.
+static std::vector<COutPoint> OutputsTo(const CVault& vault, const CScript& script) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault)
+{
+    CoinFilterParams params;
+    params.skip_locked = false;
+    std::vector<COutPoint> outpoints;
+    for (const COutput& coin : AvailableCoins(vault, /*coinControl=*/nullptr, params).All()) {
+        if (coin.txout.scriptPubKey == script) outpoints.push_back(coin.outpoint);
+    }
+    return outpoints;
+}
+
+// F-724 (D7): the vault holds a copy of A, so it can spend what is paid to the allotment.
+// Every such output is locked as it arrives, so ordinary coin selection leaves the agent's
+// funding and change alone; the bundle then lists them. A collision does not double-spend,
+// but it does throw away a full transaction grind. See doc/design/agent-client.md.
+BOOST_FIXTURE_TEST_CASE(agent_allotment_funding_outputs_lock_on_arrival, AllotmentListCoinsSetup)
 {
     auto record{vault->RecordAgentAllotmentSetup("locking-agent", COIN, COIN / 2)};
     BOOST_REQUIRE(record);
     const CTxDestination funding_dest{DecodeDestination(record->funding_address)};
-    BOOST_REQUIRE(IsValidDestination(funding_dest));
+    BOOST_REQUIRE(std::holds_alternative<WitnessV2SLHDSA>(funding_dest));
     const CScript funding_script{GetScriptForDestination(funding_dest)};
 
     AddTx(CRecipient{funding_dest, COIN / 4});
@@ -2964,43 +3214,33 @@ BOOST_FIXTURE_TEST_CASE(agent_bundle_export_locks_funding_outputs, ListCoinsTest
     std::vector<COutPoint> funding_outpoints;
     {
         LOCK(vault->cs_vault);
-        for (const COutput& coin : AvailableCoins(*vault).All()) {
-            if (coin.txout.scriptPubKey == funding_script) funding_outpoints.push_back(coin.outpoint);
-        }
-        BOOST_REQUIRE(!funding_outpoints.empty());
-        for (const COutPoint& outpoint : funding_outpoints) {
-            BOOST_CHECK(!vault->IsLockedCoin(outpoint));
-        }
-    }
-
-    const std::string policy_request{vault->AgentAllotmentPolicyRequest(*record, COIN / 4)};
-    auto policy_bundle{vault->ExportAgentAllotmentPolicyBundle(policy_request)};
-    BOOST_REQUIRE_MESSAGE(policy_bundle, util::ErrorString(policy_bundle).original);
-    BOOST_CHECK_EQUAL(policy_bundle->funding_outputs.size(), funding_outpoints.size());
-
-    {
-        LOCK(vault->cs_vault);
-        for (const COutPoint& outpoint : funding_outpoints) {
-            BOOST_CHECK(vault->IsLockedCoin(outpoint));
-        }
-        // The point of the lock: ordinary coin selection can no longer reach them.
+        funding_outpoints = OutputsTo(*vault, funding_script);
+        BOOST_REQUIRE_EQUAL(funding_outpoints.size(), 1U);
+        BOOST_CHECK(vault->IsLockedCoin(funding_outpoints[0]));
+        // The point of the lock: ordinary coin selection cannot reach them.
         for (const COutput& coin : AvailableCoins(*vault).All()) {
             BOOST_CHECK(coin.txout.scriptPubKey != funding_script);
         }
     }
 
-    // Re-exporting must still enumerate the agent's outputs, or handing the same agent a
-    // refreshed bundle would silently tell it that it has nothing to spend.
-    auto second_bundle{vault->ExportAgentAllotmentPolicyBundle(policy_request)};
-    BOOST_REQUIRE_MESSAGE(second_bundle, util::ErrorString(second_bundle).original);
-    BOOST_CHECK_EQUAL(second_bundle->funding_outputs.size(), funding_outpoints.size());
+    // The export lists the locked outputs, and a re-export still does, or handing the same
+    // agent a refreshed bundle would silently tell it that it has nothing to spend.
+    const std::string policy_request{vault->AgentAllotmentPolicyRequest(*record, COIN / 4)};
+    for (int i{0}; i < 2; ++i) {
+        auto policy_bundle{vault->ExportAgentAllotmentPolicyBundle(policy_request)};
+        BOOST_REQUIRE_MESSAGE(policy_bundle, util::ErrorString(policy_bundle).original);
+        BOOST_REQUIRE_EQUAL(policy_bundle->funding_outputs.size(), 1U);
+        BOOST_CHECK_EQUAL(policy_bundle->funding_outputs[0].txid, funding_outpoints[0].hash.ToString());
+        BOOST_CHECK_EQUAL(policy_bundle->funding_outputs[0].vout, funding_outpoints[0].n);
+        BOOST_CHECK(WITH_LOCK(vault->cs_vault, return vault->IsLockedCoin(funding_outpoints[0])));
+    }
 }
 
 // The lock takes the agent's outputs out of coin selection, so the balance reported as
-// spendable has to drop by exactly that much and reappear as delegated. Reporting them as
-// available would show a figure that a send then refuses to honour.
+// spendable drops by exactly that much as they arrive and shows as delegated. Reporting them
+// as available would show a figure that a send then refuses to honour.
 // See doc/design/agent-client.md.
-BOOST_FIXTURE_TEST_CASE(agent_bundle_export_moves_balance_to_delegated, ListCoinsTestingSetup)
+BOOST_FIXTURE_TEST_CASE(agent_allotment_funding_is_delegated_on_arrival, AllotmentListCoinsSetup)
 {
     constexpr CAmount funding_amount{COIN / 4};
 
@@ -3009,28 +3249,46 @@ BOOST_FIXTURE_TEST_CASE(agent_bundle_export_moves_balance_to_delegated, ListCoin
     const CTxDestination funding_dest{DecodeDestination(record->funding_address)};
     BOOST_REQUIRE(IsValidDestination(funding_dest));
 
+    BOOST_CHECK_EQUAL(GetBalance(*vault).m_mine_delegated, 0);
+
     AddTx(CRecipient{funding_dest, funding_amount});
 
-    const Balance before{GetBalance(*vault)};
-    BOOST_CHECK_EQUAL(before.m_mine_delegated, 0);
-
-    const std::string policy_request{vault->AgentAllotmentPolicyRequest(*record, funding_amount)};
-    auto policy_bundle{vault->ExportAgentAllotmentPolicyBundle(policy_request)};
-    BOOST_REQUIRE_MESSAGE(policy_bundle, util::ErrorString(policy_bundle).original);
-
+    // As it arrived: locked, so delegated.
     const Balance after{GetBalance(*vault)};
     BOOST_CHECK_EQUAL(after.m_mine_delegated, funding_amount);
+    // The same vault without that lock: AddTx also matured a coinbase, so compare against
+    // this, not the balance before the funding.
+    COutPoint funding_outpoint;
+    Balance before;
+    {
+        LOCK(vault->cs_vault);
+        const std::vector<COutPoint> outpoints{OutputsTo(*vault, GetScriptForDestination(funding_dest))};
+        BOOST_REQUIRE_EQUAL(outpoints.size(), 1U);
+        funding_outpoint = outpoints[0];
+        BOOST_REQUIRE(vault->IsLockedCoin(funding_outpoint));
+        BOOST_REQUIRE(vault->UnlockCoin(funding_outpoint));
+    }
+    before = GetBalance(*vault);
+    BOOST_CHECK_EQUAL(before.m_mine_delegated, 0);
+    BOOST_REQUIRE(WITH_LOCK(vault->cs_vault, return vault->LockCoin(funding_outpoint)));
     BOOST_CHECK_EQUAL(after.m_mine_trusted, before.m_mine_trusted - funding_amount);
     // Nothing left the vault, so what it owns in total is unchanged. Quicksilver is
     // feeless, so a self-send moves the money without shrinking it.
     BOOST_CHECK_EQUAL(after.m_mine_trusted + after.m_mine_delegated, before.m_mine_trusted);
+
+    // Exporting the bundle changes nothing: the funding was delegated already.
+    const std::string policy_request{vault->AgentAllotmentPolicyRequest(*record, funding_amount)};
+    BOOST_REQUIRE(vault->ExportAgentAllotmentPolicyBundle(policy_request));
+    const Balance exported{GetBalance(*vault)};
+    BOOST_CHECK_EQUAL(exported.m_mine_delegated, funding_amount);
+    BOOST_CHECK_EQUAL(exported.m_mine_trusted, after.m_mine_trusted);
 }
 
-// S0192-A-02: when the DB transaction that reserves the agent's outputs fails, the
-// export fails and no output stays locked in memory. Mutation: lock through
-// LockCoin inside RunWithinTxn with no roll-back; the outputs then stay locked
-// after the error.
-BOOST_FIXTURE_TEST_CASE(failed_agent_export_leaves_no_coin_locked, ListCoinsTestingSetup)
+// S0192-A-02: the export locks any of the agent's outputs the user unlocked in coin control.
+// When the DB transaction that locks them fails, the export fails and no output stays
+// locked in memory. Mutation: lock through LockCoin inside RunWithinTxn with no roll-back;
+// the outputs then stay locked after the error.
+BOOST_FIXTURE_TEST_CASE(failed_agent_export_leaves_no_coin_locked, AllotmentListCoinsSetup)
 {
     constexpr CAmount funding_amount{COIN / 4};
     auto record{vault->RecordAgentAllotmentSetup("failing-agent", COIN, COIN / 2)};
@@ -3039,6 +3297,12 @@ BOOST_FIXTURE_TEST_CASE(failed_agent_export_leaves_no_coin_locked, ListCoinsTest
     BOOST_REQUIRE(IsValidDestination(funding_dest));
     const CScript funding_script{GetScriptForDestination(funding_dest)};
     AddTx(CRecipient{funding_dest, funding_amount});
+    {
+        LOCK(vault->cs_vault);
+        const std::vector<COutPoint> outpoints{OutputsTo(*vault, funding_script)};
+        BOOST_REQUIRE_EQUAL(outpoints.size(), 1U);
+        BOOST_REQUIRE(vault->UnlockCoin(outpoints[0]));
+    }
 
     const std::string policy_request{vault->AgentAllotmentPolicyRequest(*record, funding_amount)};
     GetMockableDatabase(*vault).m_fail_txn_commit = true;
@@ -3056,595 +3320,310 @@ BOOST_FIXTURE_TEST_CASE(failed_agent_export_leaves_no_coin_locked, ListCoinsTest
     BOOST_CHECK(locked.empty());
 }
 
-BOOST_FIXTURE_TEST_CASE(agent_allotment_reclaim_spends_by_key_path, ListCoinsTestingSetup)
+// S0192-A-09 (F-681): exporting a bundle from a locked vault fails because no private
+// key is available. The error has to tell the user to unlock, not report the agent
+// key or the key metadata as missing: both are intact.
+BOOST_FIXTURE_TEST_CASE(locked_vault_agent_export_asks_to_unlock, AllotmentListCoinsSetup)
+{
+    constexpr CAmount funding_amount{COIN / 4};
+    auto record{vault->RecordAgentAllotmentSetup("locked-agent", COIN, COIN / 2)};
+    BOOST_REQUIRE(record);
+    const CTxDestination funding_dest{DecodeDestination(record->funding_address)};
+    BOOST_REQUIRE(IsValidDestination(funding_dest));
+    AddTx(CRecipient{funding_dest, funding_amount});
+
+    const std::string policy_request{vault->AgentAllotmentPolicyRequest(*record, funding_amount)};
+    BOOST_REQUIRE(vault->EncryptVault(SecureString{"test"}));
+    BOOST_REQUIRE(vault->Lock());
+    BOOST_REQUIRE(vault->IsLocked());
+
+    const auto bundle{vault->ExportAgentAllotmentPolicyBundle(policy_request)};
+    BOOST_REQUIRE(!bundle);
+    BOOST_CHECK_EQUAL(util::ErrorString(bundle).original, "Unlock this vault to export an agent allotment policy bundle.");
+}
+
+// F-724 (D7): the user reclaims the allotment without the agent, with a coin-control send
+// that the vault signs with its own copy of A.
+BOOST_FIXTURE_TEST_CASE(agent_allotment_reclaim_signs_with_the_vaults_copy, AllotmentListCoinsSetup)
 {
     constexpr CAmount funding_amount{COIN / 4};
     auto record{vault->RecordAgentAllotmentSetup("reclaim-agent", COIN, 0)};
     BOOST_REQUIRE(record);
     const CTxDestination funding_dest{DecodeDestination(record->funding_address)};
-    BOOST_REQUIRE(std::holds_alternative<WitnessV1Taproot>(funding_dest));
+    BOOST_REQUIRE(std::holds_alternative<WitnessV2SLHDSA>(funding_dest));
+    const CScript funding_script{GetScriptForDestination(funding_dest)};
 
     AddTx(CRecipient{funding_dest, funding_amount});
 
     COutPoint funding_outpoint;
     {
         LOCK(vault->cs_vault);
-        for (const COutput& coin : AvailableCoins(*vault).All()) {
-            if (coin.txout.scriptPubKey == GetScriptForDestination(funding_dest)) {
-                funding_outpoint = coin.outpoint;
-                break;
-            }
-        }
+        const std::vector<COutPoint> outpoints{OutputsTo(*vault, funding_script)};
+        BOOST_REQUIRE_EQUAL(outpoints.size(), 1U);
+        funding_outpoint = outpoints[0];
     }
-    BOOST_REQUIRE(!funding_outpoint.IsNull());
 
-    const CTxDestination fresh{*Assert(vault->GetNewDestination(OutputType::BECH32, ""))};
+    const CTxDestination fresh{*Assert(vault->GetNewDestination(OutputType::SLHDSA, ""))};
     CCoinControl coin_control;
     coin_control.m_allow_other_inputs = false;
     coin_control.Select(funding_outpoint);
     auto created{CreateTransaction(*vault, {CRecipient{fresh, funding_amount}}, /*change_pos=*/std::nullopt, coin_control)};
     BOOST_REQUIRE_MESSAGE(created, util::ErrorString(created).original);
-    BOOST_REQUIRE_EQUAL(created->tx->vin.size(), 1U);
-    BOOST_CHECK(created->tx->vin[0].prevout == funding_outpoint);
-    const CScriptWitness& witness{created->tx->vin[0].scriptWitness};
-    BOOST_REQUIRE_EQUAL(witness.stack.size(), 1U);
-    BOOST_CHECK(witness.stack[0].size() == 64 || witness.stack[0].size() == 65);
+    const CTransaction& tx{*created->tx};
+    BOOST_REQUIRE_EQUAL(tx.vin.size(), 1U);
+    BOOST_CHECK(tx.vin[0].prevout == funding_outpoint);
+    BOOST_REQUIRE_EQUAL(tx.vin[0].scriptWitness.stack.size(), 1U);
+    BOOST_CHECK_EQUAL(tx.vin[0].scriptWitness.stack[0].size(), SLHDSA_SIGNATURE_SIZE);
+    PrecomputedTransactionData txdata;
+    txdata.Init(tx, std::vector<CTxOut>{CTxOut{funding_amount, funding_script}});
+    ScriptError serror;
+    BOOST_CHECK(VerifyScript(tx.vin[0].scriptSig, funding_script, &tx.vin[0].scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_PQ,
+                             TransactionSignatureChecker{&tx, 0, funding_amount, txdata, MissingDataBehavior::FAIL}, &serror));
+    BOOST_CHECK_EQUAL(serror, SCRIPT_ERR_OK);
 }
 
-// Agent requests carry public descriptor metadata and only the agent's private key.
-struct AgentCosignTestingSetup : ListCoinsTestingSetup {
-    ScopedTxPowNoCycle m_no_cycle;
+namespace {
+//! Sets TxPowSecondsPerCycle() for one case: sandbox's graph needs no estimate, so it is zero there.
+struct SecondsPerCycleForTesting {
+    explicit SecondsPerCycleForTesting(int64_t seconds) { SetTxPowSecondsPerCycleForTesting(seconds); }
+    ~SecondsPerCycleForTesting() { SetTxPowSecondsPerCycleForTesting(std::nullopt); }
+};
 
-    AgentCosignTestingSetup()
-    {
-        vault->SetBroadcastTransactions(true);
-    }
+//! A v2 coin of the vault's own, confirmed, and one of the coinbase's secp256k1 coins.
+std::pair<COutPoint, COutPoint> FundV2AndSecpCoins(ListCoinsTestingSetup& setup)
+{
+    CVault& vault{*setup.vault};
+    const CTxDestination v2_dest{*Assert(vault.GetNewDestination(OutputType::SLHDSA, ""))};
+    const CScript v2_script{GetScriptForDestination(v2_dest)};
+    setup.AddTx(CRecipient{v2_dest, COIN});
+    LOCK(vault.cs_vault);
+    const std::vector<COutPoint> v2{OutputsTo(vault, v2_script)};
+    BOOST_REQUIRE_EQUAL(v2.size(), 1U);
+    const std::vector<COutPoint> secp{OutputsTo(vault, GetScriptForRawPubKey(setup.coinbaseKey.GetPubKey()))};
+    BOOST_REQUIRE(!secp.empty());
+    return {v2[0], secp[0]};
+}
 
-    //! Funds the allotment with `outputs` coins of COIN / 4 each.
-    AgentAllotmentPolicyBundle FundAgent(CAmount daily_limit = 0, size_t outputs = 1)
-    {
-        auto record{vault->RecordAgentAllotmentSetup("cosigned-agent", COIN, daily_limit)};
-        BOOST_REQUIRE(record);
-        std::optional<AgentAllotmentPolicyBundle> bundle;
-        for (size_t i = 1; i <= outputs; ++i) {
-            AddTx(CRecipient{DecodeDestination(record->funding_address), COIN / 4});
-            // Each export locks the coins funded so far, so the next funding does not spend them.
-            auto exported{vault->ExportAgentAllotmentPolicyBundle(vault->AgentAllotmentPolicyRequest(*record, i * (COIN / 4)))};
-            BOOST_REQUIRE_MESSAGE(exported, util::ErrorString(exported).original);
-            bundle = std::move(*exported);
-        }
-        BOOST_REQUIRE(bundle);
-        BOOST_REQUIRE_EQUAL(bundle->funding_outputs.size(), outputs);
-        return *bundle;
-    }
+util::Result<CreatedTransactionResult> SpendOne(CVault& vault, const COutPoint& coin, bool sign = true, bool signs_after_proof = false)
+{
+    CCoinControl coin_control;
+    coin_control.m_allow_other_inputs = false;
+    coin_control.m_signs_after_proof = signs_after_proof;
+    coin_control.Select(coin);
+    const CTxDestination to{WitnessV2SLHDSA{uint256::ONE}};
+    return CreateTransaction(vault, {CRecipient{to, COIN / 2}}, /*change_pos=*/std::nullopt, coin_control, sign);
+}
 
-    //! A nonzero change returns that much to the allotment's own address, as the agent does.
-    //! `input` picks one funding output; the default spends the first.
-    PartiallySignedQuicksilverTransaction AgentRequest(const AgentAllotmentPolicyBundle& bundle, bool sign = true, CAmount change = 0, size_t input = 0)
-    {
-        FlatSigningProvider provider;
-        std::string error;
-        auto descriptors{Parse(bundle.funding_descriptor, provider, error, true)};
-        BOOST_REQUIRE_EQUAL(descriptors.size(), 1U);
-        std::vector<CScript> scripts;
-        BOOST_REQUIRE(descriptors[0]->Expand(0, provider, scripts, provider));
-        const CKey agent{DecodeSecret(bundle.agent_secret)};
-        provider.keys.emplace(agent.GetPubKey().GetID(), agent);
+void SetRelockIn(CVault& vault, int64_t seconds)
+{
+    LOCK(vault.cs_vault);
+    vault.nRelockTime = seconds == 0 ? 0 : TicksSinceEpoch<std::chrono::seconds>(NodeClock::now()) + seconds;
+}
+
+constexpr std::string_view LOCKS_AGAIN{"The vault locks again in "};
+} // namespace
+
+// F-623: every spend the vault signs is proved first and signed second, whatever its inputs. A grind
+// that outlives a timed unlock (vaultpassphrase) ends with the vault locked and the work lost, hours of
+// it on mainnet, so the vault refuses to start one: at the boundary, the remaining unlock must be at
+// least the expected grind. Both numbers are in the message. The same for a v2 and a secp256k1 input.
+BOOST_FIXTURE_TEST_CASE(timed_unlock_must_outlast_the_proof_boundary, AllotmentListCoinsSetup)
+{
+    const auto [v2_coin, secp_coin]{FundV2AndSecpCoins(*this)};
+    BOOST_REQUIRE(vault->EncryptVault(SecureString{"test"}));
+    BOOST_REQUIRE(vault->Unlock(SecureString{"test"}));
+    const SecondsPerCycleForTesting per_cycle{600};
+    SetMockTime(GetTime<std::chrono::seconds>() + std::chrono::seconds{1});
+
+    constexpr uint64_t bytes{300'000};
+    const int anchor{*Assert(TxPowAnchorHeight(*vault))};
+    const uint64_t cycles{ExpectedTxPowCycles(vault->chain().txPowTarget(anchor, bytes, /*nout=*/1, /*nin=*/1))};
+    // Big enough that minutes and seconds both show.
+    BOOST_REQUIRE_GT(cycles, 1U);
+    const int64_t expected{static_cast<int64_t>(cycles) * 600};
+
+    LOCK(vault->cs_vault);
+    const int64_t now{TicksSinceEpoch<std::chrono::seconds>(NodeClock::now())};
+    const auto duration{[](int64_t s) {
+        const auto unit{[](int64_t n, const char* name) { return strprintf("%d %s%s", n, name, n == 1 ? "" : "s"); }};
+        if (s < 60) return unit(s, "second");
+        if (s < 3600) return unit(s / 60, "minute") + (s % 60 ? " " + unit(s % 60, "second") : "");
+        return unit(s / 3600, "hour") + ((s % 3600) / 60 ? " " + unit((s % 3600) / 60, "minute") : "");
+    }};
+    for (const COutPoint& coin : {v2_coin, secp_coin}) {
         CMutableTransaction tx;
-        const auto& coin{bundle.funding_outputs.at(input)};
-        tx.vin.emplace_back(Txid::FromHex(coin.txid).value(), coin.vout);
-        tx.vout.emplace_back(COIN / 4 - change, GetScriptForDestination(PKHash(GenerateRandomKey().GetPubKey())));
-        if (change > 0) tx.vout.emplace_back(change, scripts.at(0));
-        PartiallySignedQuicksilverTransaction psqt{tx};
-        for (auto& input : psqt.inputs) input.witness_utxo = CTxOut(COIN / 4, scripts.at(0));
-        auto data{PrecomputePSQTData(psqt)};
-        for (size_t i = 0; i < psqt.inputs.size(); ++i) {
-            SignPSQTInput(provider, psqt, i, &data, SIGHASH_DEFAULT, nullptr, false);
-            BOOST_REQUIRE_EQUAL(psqt.inputs[i].m_tap_script_sigs.size(), 1U);
-        }
-        // Prove against the maximum final witness, as the agent must do before C signs.
-        CMutableTransaction maximum{*psqt.tx};
-        for (size_t i = 0; i < maximum.vin.size(); ++i) {
-            const auto& leaf{*psqt.inputs[i].m_tap_scripts.begin()};
-            maximum.vin[i].scriptWitness.stack = {std::vector<unsigned char>(65), std::vector<unsigned char>(65), leaf.first.first, *leaf.second.begin()};
-        }
-        {
-            LOCK(::cs_main);
-            ProveTxPowForTest(maximum, *Assert(m_node.chainman->ActiveChain().Tip()), Params().GetConsensus());
-        }
-        psqt.tx->nAnchorHeight = maximum.nAnchorHeight;
-        psqt.tx->nCycle = maximum.nCycle;
-        psqt.tx->nPowNonce = maximum.nPowNonce;
-        if (!sign) for (auto& input : psqt.inputs) input.m_tap_script_sigs.clear();
-        return psqt;
-    }
+        tx.vin.emplace_back(coin);
+        tx.vout.emplace_back(COIN, GetScriptForDestination(WitnessV2SLHDSA{uint256::ONE}));
+        vault->nRelockTime = now + expected - 1;
+        const auto refused{CheckUnlockOutlastsProof(*vault, tx, bytes, anchor)};
+        BOOST_REQUIRE(refused);
+        BOOST_CHECK_EQUAL(refused->original, strprintf("The vault locks again in %s, but proving this transfer is expected to take about %s. Unlock the vault for longer, then try again.",
+                                                       duration(expected - 1), duration(expected)));
+        vault->nRelockTime = now + expected;
+        BOOST_CHECK(!CheckUnlockOutlastsProof(*vault, tx, bytes, anchor));
 
-    //! Replace the agent's signature after a test has edited the transaction.
-    void ResignAgent(const AgentAllotmentPolicyBundle& bundle, PartiallySignedQuicksilverTransaction& psqt)
+        // Unlocked without a timer: nothing runs out.
+        vault->nRelockTime = 0;
+        BOOST_CHECK(!CheckUnlockOutlastsProof(*vault, tx, bytes, anchor));
+    }
+    SetMockTime(std::chrono::seconds{0});
+}
+
+// The same check, on the paths that grind and then sign: CreateTransaction signing itself (sendtoaddress,
+// the desktop), and CreateTransaction for a caller that signs right after (send), for a v2 and a
+// secp256k1-only spend. An unencrypted vault, one unlocked without a timer, one whose unlock outlasts the
+// grind and a spend that nobody signs right after it (a funded PSQT) go ahead.
+BOOST_FIXTURE_TEST_CASE(timed_unlock_must_outlast_the_proof_create_transaction, AllotmentListCoinsSetup)
+{
+    const auto [v2_coin, secp_coin]{FundV2AndSecpCoins(*this)};
+    // Each cycle a week: no unlock below outlasts this grind except the one set to. The clock
+    // stands still, so the time left is exactly what was set.
+    const SecondsPerCycleForTesting per_cycle{7 * 24 * 3600};
+    SetMockTime(GetTime<std::chrono::seconds>() + std::chrono::seconds{1});
+
+    // Unencrypted: there is no unlock to run out, whatever the timer field says.
+    SetRelockIn(*vault, 60);
     {
-        FlatSigningProvider provider;
-        std::string error;
-        auto parsed{Parse(bundle.funding_descriptor, provider, error, true)};
-        BOOST_REQUIRE_EQUAL(parsed.size(), 1U);
-        std::vector<CScript> scripts;
-        BOOST_REQUIRE(parsed[0]->Expand(0, provider, scripts, provider));
-        const auto agent{DecodeSecret(bundle.agent_secret)};
-        provider.keys.emplace(agent.GetPubKey().GetID(), agent);
-        psqt.inputs[0].m_tap_script_sigs.clear();
-        const auto data{PrecomputePSQTData(psqt)};
-        BOOST_CHECK(!SignPSQTInput(provider, psqt, 0, &data, SIGHASH_DEFAULT, nullptr, false));
-        BOOST_REQUIRE_EQUAL(psqt.inputs[0].m_tap_script_sigs.size(), 1U);
+        const auto res{SpendOne(*vault, v2_coin)};
+        BOOST_CHECK_MESSAGE(res, util::ErrorString(res).original);
     }
 
-    static std::string Encode(const PartiallySignedQuicksilverTransaction& psqt)
+    BOOST_REQUIRE(vault->EncryptVault(SecureString{"test"}));
+    BOOST_REQUIRE(vault->Unlock(SecureString{"test"}));
+
+    SetRelockIn(*vault, 60);
+    for (const auto& [coin, sign] : {std::pair{v2_coin, true}, std::pair{v2_coin, false}, std::pair{secp_coin, true}, std::pair{secp_coin, false}}) {
+        const auto res{SpendOne(*vault, coin, sign, /*signs_after_proof=*/!sign)};
+        BOOST_REQUIRE(!res);
+        const std::string error{util::ErrorString(res).original};
+        BOOST_CHECK_MESSAGE(error.starts_with(std::string{LOCKS_AGAIN} + "1 minute, but proving this transfer is expected to take about "), error);
+        // Whole weeks: a number of hours.
+        BOOST_CHECK_MESSAGE(error.ends_with(" hours. Unlock the vault for longer, then try again."), error);
+        BOOST_CHECK(!vault->IsLocked());
+    }
+
+    // Nobody signs after the grind: a funded PSQT is signed later, by whoever holds it.
+    for (const COutPoint& coin : {v2_coin, secp_coin}) {
+        const auto res{SpendOne(*vault, coin, /*sign=*/false)};
+        BOOST_CHECK_MESSAGE(res, util::ErrorString(res).original);
+    }
+    // Long enough: a thousand years.
+    SetRelockIn(*vault, int64_t{1000} * 365 * 24 * 3600);
+    for (const COutPoint& coin : {v2_coin, secp_coin}) {
+        const auto res{SpendOne(*vault, coin)};
+        BOOST_CHECK_MESSAGE(res, util::ErrorString(res).original);
+    }
+    // No timer.
+    SetRelockIn(*vault, 0);
     {
-        DataStream stream;
-        stream << psqt;
-        return EncodeBase64(stream.str());
+        const auto res{SpendOne(*vault, v2_coin)};
+        BOOST_REQUIRE_MESSAGE(res, util::ErrorString(res).original);
+        BOOST_REQUIRE_EQUAL(res->tx->vin.size(), 1U);
+        BOOST_CHECK_EQUAL(res->tx->vin[0].scriptWitness.stack.at(0).size(), SLHDSA_SIGNATURE_SIZE);
     }
-
-    void Refuses(const PartiallySignedQuicksilverTransaction& psqt, const std::string& message)
-    {
-        const auto txid{psqt.tx->GetHash()};
-        auto result{vault->CosignAgentAllotmentSpend(Encode(psqt))};
-        BOOST_REQUIRE(!result);
-        BOOST_CHECK_EQUAL(util::ErrorString(result).original, message);
-        BOOST_CHECK(!m_node.chain->isInRelayPool(txid));
-        LOCK(vault->cs_vault);
-        BOOST_CHECK_EQUAL(vault->mapVault.count(txid), 0U);
-        for (const auto& input : psqt.tx->vin) BOOST_CHECK(!vault->IsSpent(input.prevout));
-    }
-};
-
-struct AgentCosignRetreatTestingSetup : AgentCosignTestingSetup {
-    AgentCosignRetreatTestingSetup() : proxy{*m_node.chain}
-    {
-        vault.reset();
-        vault = CreateSyncedVault(proxy, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
-        vault->SetBroadcastTransactions(true);
-    }
-    ~AgentCosignRetreatTestingSetup() { vault.reset(); }
-    RetreatingChain proxy;
-};
-
-BOOST_FIXTURE_TEST_CASE(agent_cosign_refuses_tip_retreat_after_snapshot, AgentCosignRetreatTestingSetup)
-{
-    const auto psqt{AgentRequest(FundAgent())};
-    proxy.armed = true;
-    proxy.retreat_at = RetreatingChain::RetreatAt::TIP_METADATA;
-    Refuses(psqt, "Agent spend request's proof has expired. Ask the agent for a fresh request.");
-    BOOST_CHECK_EQUAL(proxy.tip_snapshots, 1U);
-    BOOST_CHECK_EQUAL(proxy.retreat_observations, 1U);
-    BOOST_CHECK_EQUAL(proxy.unsafe_height_lookups, 0U);
+    SetMockTime(std::chrono::seconds{0});
 }
 
-BOOST_FIXTURE_TEST_CASE(agent_cosign_refuses_anchor_retreat_after_tip_metadata, AgentCosignRetreatTestingSetup)
+// The same check on sendall, which builds its own body and proves and signs it in FinishTransaction:
+// refused when the unlock runs out first, for a v2 and a secp256k1 input, and made when it does not.
+BOOST_FIXTURE_TEST_CASE(timed_unlock_must_outlast_the_proof_sendall, AllotmentListCoinsSetup)
 {
-    const auto psqt{AgentRequest(FundAgent())};
-    proxy.armed = true;
-    proxy.retreat_at = RetreatingChain::RetreatAt::ANCESTOR_METADATA;
-    Refuses(psqt, "Agent spend request's proof has expired. Ask the agent for a fresh request.");
-    BOOST_CHECK_EQUAL(proxy.tip_snapshots, 1U);
-    BOOST_CHECK_EQUAL(proxy.retreat_observations, 1U);
-    BOOST_CHECK_EQUAL(proxy.unsafe_height_lookups, 0U);
-}
-
-BOOST_FIXTURE_TEST_CASE(agent_cosign_broadcasts_cosigned_spend, AgentCosignTestingSetup)
-{
-    const auto bundle{FundAgent()};
-    const auto psqt{AgentRequest(bundle)};
-    auto result{vault->CosignAgentAllotmentSpend(Encode(psqt))};
-    BOOST_REQUIRE_MESSAGE(result, util::ErrorString(result).original);
-    BOOST_CHECK(m_node.chain->isInRelayPool(result->tx->GetHash()));
-    BOOST_REQUIRE_EQUAL(result->tx->vin[0].scriptWitness.stack.size(), 4U);
-    LOCK(vault->cs_vault);
-    BOOST_REQUIRE_EQUAL(vault->mapVault.count(result->tx->GetHash()), 1U);
-    BOOST_CHECK_EQUAL(vault->mapVault.at(result->tx->GetHash()).mapValue.at("agent_allotment"), bundle.metadata.id);
-}
-
-// The agent spends its next request from this change, so the vault must not count it as
-// treasury balance or let ordinary coin selection spend it by the reclaim key.
-BOOST_FIXTURE_TEST_CASE(agent_cosign_locks_change_returned_to_the_allotment, AgentCosignTestingSetup)
-{
-    constexpr CAmount change{COIN / 8};
-    const auto bundle{FundAgent()};
-    const Balance before{GetBalance(*vault)};
-    BOOST_CHECK_EQUAL(before.m_mine_delegated, COIN / 4);
-
-    const auto psqt{AgentRequest(bundle, /*sign=*/true, change)};
-    auto result{vault->CosignAgentAllotmentSpend(Encode(psqt))};
-    BOOST_REQUIRE_MESSAGE(result, util::ErrorString(result).original);
-    const CTransactionRef& tx{result->tx};
-    BOOST_REQUIRE_EQUAL(tx->vout.size(), 2U);
-    BOOST_REQUIRE(tx->vout[1].scriptPubKey == GetScriptForDestination(DecodeDestination(bundle.metadata.funding_address)));
-    const COutPoint change_outpoint{tx->GetHash(), 1};
-
-    const Balance after{GetBalance(*vault)};
-    BOOST_CHECK_EQUAL(after.m_mine_delegated, change);
-    BOOST_CHECK_EQUAL(after.m_mine_trusted, before.m_mine_trusted);
-
-    LOCK(vault->cs_vault);
-    BOOST_CHECK(vault->IsLockedCoin(change_outpoint));
-    for (const COutput& coin : AvailableCoins(*vault).All()) {
-        BOOST_CHECK(coin.outpoint != change_outpoint);
-    }
-}
-
-// F-661 (ruled 2026-11-20, option B): the vault enforces the allotment's daily limit as well as
-// the agent, over the agent's UTC day, and the count survives the vault being closed and reopened.
-BOOST_FIXTURE_TEST_CASE(agent_cosign_enforces_the_daily_limit, AgentCosignTestingSetup)
-{
-    const std::string over_limit{"This spend would take the agent allotment over its daily limit. The limit resets at 00:00 UTC."};
-    // 10:00 UTC on the day after the test chain's clock, so the next day is 14 hours away.
-    const int64_t day{GetTime<std::chrono::seconds>().count() / 86400 + 1};
-    SetMockTime(day * 86400 + 10 * 3600);
-    // Limit: one funding coin a day. Two coins are funded.
-    const auto bundle{FundAgent(/*daily_limit=*/COIN / 4, /*outputs=*/2)};
-
-    // A spend up to the limit, here exactly at it, is co-signed.
-    auto first{vault->CosignAgentAllotmentSpend(Encode(AgentRequest(bundle, true, 0, /*input=*/0)))};
-    BOOST_REQUIRE_MESSAGE(first, util::ErrorString(first).original);
-
-    // A second spend the same day would take the total over the limit: refused, nothing signed.
-    Refuses(AgentRequest(bundle, true, 0, /*input=*/1), over_limit);
-
-    // Closed and reopened, the vault still knows what it co-signed today.
-    {
-        auto reopened{std::make_unique<CVault>(m_node.chain.get(), "", DuplicateMockDatabase(vault->GetDatabase()))};
-        BOOST_REQUIRE_EQUAL(reopened->LoadVault(), DBErrors::LOAD_OK);
-        LOCK2(reopened->cs_vault, ::cs_main);
-        const CChain& active{m_node.chainman->ActiveChain()};
-        reopened->SetLastBlockProcessed(active.Height(), active.Tip()->GetBlockHash());
-        vault = std::move(reopened);
-    }
-    {
-        // Catch up with the chain, as a restarted node does: the funding is confirmed again.
-        VaultRescanReserver reserver(*vault);
-        BOOST_REQUIRE(reserver.reserve());
-        const auto scanned{vault->ScanForVaultTransactions(
-            WITH_LOCK(::cs_main, return m_node.chainman->ActiveChain().Genesis()->GetBlockHash()), /*start_height=*/0,
-            /*max_height=*/{}, reserver, /*fUpdate=*/true, /*save_progress=*/false)};
-        BOOST_REQUIRE(scanned.status == CVault::ScanResult::SUCCESS);
-    }
-    vault->SetBroadcastTransactions(true);
-    Refuses(AgentRequest(bundle, true, 0, /*input=*/1), over_limit);
-
-    // Still the same UTC day at 23:59:59: refused.
-    SetMockTime(day * 86400 + 86399);
-    Refuses(AgentRequest(bundle, true, 0, /*input=*/1), over_limit);
-
-    // The limit resets at 00:00 UTC.
-    SetMockTime((day + 1) * 86400);
-    auto next_day{vault->CosignAgentAllotmentSpend(Encode(AgentRequest(bundle, true, 0, /*input=*/1)))};
-    BOOST_CHECK_MESSAGE(next_day, util::ErrorString(next_day).original);
-}
-
-// Change back to the allotment is not spent: only what leaves counts against the limit.
-BOOST_FIXTURE_TEST_CASE(agent_cosign_daily_limit_counts_only_what_leaves, AgentCosignTestingSetup)
-{
-    SetMockTime((GetTime<std::chrono::seconds>().count() / 86400 + 1) * 86400 + 3600);
-    const auto bundle{FundAgent(/*daily_limit=*/COIN / 4, /*outputs=*/2)};
-    // COIN / 8 leaves, COIN / 8 returns as change.
-    auto first{vault->CosignAgentAllotmentSpend(Encode(AgentRequest(bundle, true, /*change=*/COIN / 8, /*input=*/0)))};
-    BOOST_REQUIRE_MESSAGE(first, util::ErrorString(first).original);
-    // Another COIN / 8 brings the day to the limit exactly: co-signed.
-    auto second{vault->CosignAgentAllotmentSpend(Encode(AgentRequest(bundle, true, /*change=*/COIN / 8, /*input=*/1)))};
-    BOOST_CHECK_MESSAGE(second, util::ErrorString(second).original);
-}
-
-// A daily limit of 0 means no cap.
-BOOST_FIXTURE_TEST_CASE(agent_cosign_zero_daily_limit_is_no_cap, AgentCosignTestingSetup)
-{
-    SetMockTime((GetTime<std::chrono::seconds>().count() / 86400 + 1) * 86400 + 3600);
-    const auto bundle{FundAgent(/*daily_limit=*/0, /*outputs=*/2)};
-    for (size_t input : {0U, 1U}) {
-        auto result{vault->CosignAgentAllotmentSpend(Encode(AgentRequest(bundle, true, 0, input)))};
-        BOOST_CHECK_MESSAGE(result, util::ErrorString(result).original);
-    }
-}
-
-BOOST_FIXTURE_TEST_CASE(agent_cosign_transaction_matches_the_rpc_result_docs, AgentCosignTestingSetup)
-{
-    // A co-signed transaction is tagged "agent_allotment" with the allotment it spent.
-    // gettransaction, listtransactions and listsinceblock show that tag, so it must match
-    // their result docs: with the doc check on, a field missing from the docs is an internal bug.
-    SetMockTime((GetTime<std::chrono::seconds>().count() / 86400 + 1) * 86400 + 3600);
-    const auto bundle{FundAgent()};
-    auto cosigned{vault->CosignAgentAllotmentSpend(Encode(AgentRequest(bundle)))};
-    BOOST_REQUIRE_MESSAGE(cosigned, util::ErrorString(cosigned).original);
-    const std::string txid{cosigned->tx->GetHash().GetHex()};
-    const std::string allotment{WITH_LOCK(vault->cs_vault, return vault->mapVault.at(cosigned->tx->GetHash()).mapValue.at("agent_allotment"))};
+    const auto [v2_coin, secp_coin]{FundV2AndSecpCoins(*this)};
+    BOOST_REQUIRE(vault->EncryptVault(SecureString{"test"}));
+    BOOST_REQUIRE(vault->Unlock(SecureString{"test"}));
+    const SecondsPerCycleForTesting per_cycle{7 * 24 * 3600};
+    SetMockTime(GetTime<std::chrono::seconds>() + std::chrono::seconds{1});
 
     VaultContext context;
     context.args = &m_args;
     context.chain = m_node.chain.get();
-    // The context shares the fixture's vault without owning it.
-    BOOST_REQUIRE(AddVault(context, std::shared_ptr<CVault>(vault.get(), [](CVault*) {})));
-    const bool doc_check{gArgs.GetBoolArg("-rpcdoccheck", DEFAULT_RPC_DOC_CHECK)};
-    gArgs.ForceSetArg("-rpcdoccheck", "1");
-    const auto call{[&](const RPCHelpMan& rpc, UniValue params) {
+    // Not owned here: the fixture destroys the vault.
+    const std::shared_ptr<CVault> shared{vault.get(), [](CVault*) {}};
+    BOOST_REQUIRE(AddVault(context, shared));
+    const auto call_sendall{[&](const COutPoint& coin) -> std::optional<std::string> {
         JSONRPCRequest request;
         request.context = &context;
-        request.params = std::move(params);
+        request.mode = JSONRPCRequest::EXECUTE;
+        UniValue recipients{UniValue::VARR};
+        recipients.push_back(EncodeDestination(WitnessV2SLHDSA{uint256::ONE}));
+        UniValue input{UniValue::VOBJ};
+        input.pushKV("txid", coin.hash.GetHex());
+        input.pushKV("vout", static_cast<int>(coin.n));
+        UniValue inputs{UniValue::VARR};
+        inputs.push_back(std::move(input));
+        UniValue options{UniValue::VOBJ};
+        options.pushKV("inputs", std::move(inputs));
+        options.pushKV("add_to_vault", false);
+        request.params = UniValue{UniValue::VARR};
+        request.params.push_back(std::move(recipients));
+        request.params.push_back(std::move(options));
         try {
-            return rpc.HandleRequest(request);
-        } catch (const std::exception& e) {
-            BOOST_ERROR(e.what());
+            const UniValue result{sendall().HandleRequest(request)};
+            BOOST_CHECK(result["complete"].get_bool());
+            return std::nullopt;
         } catch (const UniValue& error) {
-            BOOST_ERROR(error.write());
+            return error["message"].get_str();
         }
-        return UniValue{};
     }};
-    std::vector<UniValue> entries;
-    UniValue params{UniValue::VARR};
-    params.push_back(txid);
-    const UniValue got{call(gettransaction(), params)};
-    if (got.isObject()) entries.push_back(got);
-    const UniValue listed{call(listtransactions(), UniValue{UniValue::VARR})};
-    const UniValue since{call(listsinceblock(), UniValue{UniValue::VARR})};
-    gArgs.ForceSetArg("-rpcdoccheck", doc_check ? "1" : "0");
-    WITH_LOCK(context.vaults_mutex, context.vaults.clear());
 
-    if (listed.isArray()) {
-        for (const UniValue& entry : listed.getValues()) {
-            if (entry["txid"].get_str() == txid) entries.push_back(entry);
-        }
+    SetRelockIn(*vault, 60);
+    for (const COutPoint& coin : {v2_coin, secp_coin}) {
+        const auto error{call_sendall(coin)};
+        BOOST_REQUIRE(error);
+        BOOST_CHECK_MESSAGE(error->starts_with(std::string{LOCKS_AGAIN} + "1 minute, but proving this transfer is expected to take about "), *error);
+        BOOST_CHECK_MESSAGE(error->ends_with(" hours. Unlock the vault for longer, then try again."), *error);
     }
-    if (since.isObject()) {
-        for (const UniValue& entry : since["transactions"].getValues()) {
-            if (entry["txid"].get_str() == txid) entries.push_back(entry);
-        }
+    SetRelockIn(*vault, int64_t{1000} * 365 * 24 * 3600);
+    for (const COutPoint& coin : {v2_coin, secp_coin}) {
+        const auto error{call_sendall(coin)};
+        BOOST_CHECK_MESSAGE(!error, error.value_or(""));
     }
-    BOOST_CHECK_EQUAL(entries.size(), 3U);
-    for (const UniValue& entry : entries) {
-        BOOST_CHECK_EQUAL(entry["agent_allotment"].get_str(), allotment);
-    }
+    WITH_LOCK(context.vaults_mutex, context.vaults.clear());
+    SetMockTime(std::chrono::seconds{0});
 }
 
-// G-01: a node that refuses every broadcast for a reason that may not hold later.
-struct AgentCosignNotAcceptedTestingSetup : AgentCosignTestingSetup {
-    AgentCosignNotAcceptedTestingSetup() : proxy{*m_node.chain, node::TransactionError::RELAYPOOL_REJECTED, "relaypool full"}
-    {
-        vault.reset();
-        vault = CreateSyncedVault(proxy, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
-        vault->SetBroadcastTransactions(true);
-    }
-    ~AgentCosignNotAcceptedTestingSetup() { vault.reset(); }
-    RejectingChain proxy;
-};
-
-// The vault keeps a co-signed spend the node did not accept yet, says why, and keeps the
-// agent's change reserved for the agent: unlocking it would let the treasury spend
-// change the kept transaction still pays out.
-BOOST_FIXTURE_TEST_CASE(agent_cosign_kept_spend_carries_refusal_and_keeps_change_locked, AgentCosignNotAcceptedTestingSetup)
+BOOST_FIXTURE_TEST_CASE(unconfirmed_delegated_output_is_not_pending, AllotmentListCoinsSetup)
 {
-    constexpr CAmount change{COIN / 8};
-    const auto bundle{FundAgent()};
-    const auto psqt{AgentRequest(bundle, /*sign=*/true, change)};
-    auto result{vault->CosignAgentAllotmentSpend(Encode(psqt))};
-    BOOST_REQUIRE_MESSAGE(result, util::ErrorString(result).original);
-    BOOST_CHECK_EQUAL(result->commit.not_accepted_error, node::TransactionError::RELAYPOOL_REJECTED);
-    BOOST_CHECK_EQUAL(result->commit.not_accepted_reason, "relaypool full");
-    const CTransactionRef& tx{result->tx};
-    BOOST_CHECK(!m_node.chain->isInRelayPool(tx->GetHash()));
-    BOOST_REQUIRE_EQUAL(tx->vout.size(), 2U);
-    const COutPoint change_outpoint{tx->GetHash(), 1};
+    constexpr CAmount funding_amount{COIN / 4};
+    auto record{vault->RecordAgentAllotmentSetup("pending-agent", COIN, COIN / 2)};
+    BOOST_REQUIRE(record);
+    const CTxDestination funding_dest{DecodeDestination(record->funding_address)};
+    BOOST_REQUIRE(IsValidDestination(funding_dest));
+    const CScript funding_script{GetScriptForDestination(funding_dest)};
+
+    CTransactionRef tx;
+    {
+        CCoinControl dummy;
+        auto res = CreateTransaction(*vault, {CRecipient{funding_dest, funding_amount}}, /*change_pos=*/std::nullopt, dummy);
+        BOOST_REQUIRE_MESSAGE(res, util::ErrorString(res).original);
+        tx = res->tx;
+    }
+    vault->CommitTransaction(tx, {}, {});
 
     LOCK(vault->cs_vault);
-    BOOST_CHECK_EQUAL(vault->mapVault.count(tx->GetHash()), 1U);
-    BOOST_CHECK(vault->IsLockedCoin(change_outpoint));
-}
-
-// F-579 on the Agents page: the kept co-signed spend took the whole allotment out of
-// Delegated and put its change nowhere. The change counts as Pending until accepted.
-BOOST_FIXTURE_TEST_CASE(agent_cosign_kept_spend_change_counts_as_pending, AgentCosignNotAcceptedTestingSetup)
-{
-    constexpr CAmount change{COIN / 8};
-    const auto bundle{FundAgent()};
+    CVaultTx& wtx{vault->mapVault.at(tx->GetHash())};
+    std::optional<COutPoint> funding_outpoint;
+    for (unsigned int i = 0; i < tx->vout.size(); ++i) {
+        if (tx->vout[i].scriptPubKey == funding_script) funding_outpoint = COutPoint{tx->GetHash(), i};
+    }
+    BOOST_REQUIRE(funding_outpoint);
+    // The output was locked as it arrived. Unlock it to measure the balance without the lock.
+    BOOST_REQUIRE(vault->IsLockedCoin(*funding_outpoint));
+    BOOST_REQUIRE(vault->UnlockCoin(*funding_outpoint));
+    // Kept: saved, not accepted by the node, so untrusted and counted as pending.
+    wtx.m_state = TxStateInactive{};
+    wtx.MarkDirty();
     const Balance before{GetBalance(*vault)};
-    BOOST_REQUIRE_EQUAL(before.m_mine_delegated, COIN / 4);
-    BOOST_REQUIRE_EQUAL(before.m_mine_untrusted_pending, 0);
+    BOOST_REQUIRE_GE(before.m_mine_untrusted_pending, funding_amount);
 
-    const auto psqt{AgentRequest(bundle, /*sign=*/true, change)};
-    auto result{vault->CosignAgentAllotmentSpend(Encode(psqt))};
-    BOOST_REQUIRE_MESSAGE(result, util::ErrorString(result).original);
-    BOOST_REQUIRE_EQUAL(result->commit.not_accepted_error, node::TransactionError::RELAYPOOL_REJECTED);
+    // The lock on arrival is what makes a confirmed output delegated.
+    BOOST_REQUIRE(vault->LockCoin(*funding_outpoint));
+    wtx.MarkDirty();
 
     const Balance after{GetBalance(*vault)};
+    BOOST_CHECK_EQUAL(after.m_mine_untrusted_pending, before.m_mine_untrusted_pending - funding_amount);
     BOOST_CHECK_EQUAL(after.m_mine_delegated, 0);
-    BOOST_CHECK_EQUAL(after.m_mine_untrusted_pending, change);
     BOOST_CHECK_EQUAL(after.m_mine_trusted, before.m_mine_trusted);
-}
-
-BOOST_FIXTURE_TEST_CASE(agent_cosign_refuses_after_stop, AgentCosignTestingSetup)
-{
-    const auto bundle{FundAgent()};
-    const auto psqt{AgentRequest(bundle)};
-    BOOST_REQUIRE(vault->StopAgentAllotment(bundle.metadata.id));
-    Refuses(psqt, "This agent allotment is stopped. The vault no longer co-signs for it.");
-}
-
-BOOST_FIXTURE_TEST_CASE(agent_cosign_refuses_expired_anchor, AgentCosignTestingSetup)
-{
-    auto psqt{AgentRequest(FundAgent())};
-    psqt.tx->nAnchorHeight -= Params().GetConsensus().nMaxAnchorAge + 1;
-    Refuses(psqt, "Agent spend request's proof has expired. Ask the agent for a fresh request.");
-}
-
-BOOST_FIXTURE_TEST_CASE(agent_cosign_refuses_expired_genesis_anchor, AgentCosignTestingSetup)
-{
-    auto psqt{AgentRequest(FundAgent())};
-    psqt.tx->nAnchorHeight = 0;
-    Refuses(psqt, "Agent spend request's proof has expired. Ask the agent for a fresh request.");
-}
-
-BOOST_FIXTURE_TEST_CASE(agent_cosign_refuses_unproved_request, AgentCosignTestingSetup)
-{
-    auto psqt{AgentRequest(FundAgent())};
-    psqt.tx->nCycle.fill(0);
-    Refuses(psqt, "Agent spend request carries no proof of work; the agent proves before it hands the request over.");
-}
-
-BOOST_FIXTURE_TEST_CASE(agent_cosign_refuses_unsigned_request, AgentCosignTestingSetup)
-{
-    Refuses(AgentRequest(FundAgent(), false), "Agent spend request is not signed by the agent's key.");
-}
-
-BOOST_FIXTURE_TEST_CASE(agent_cosign_refuses_invalid_agent_signature, AgentCosignTestingSetup)
-{
-    auto psqt{AgentRequest(FundAgent())};
-    psqt.inputs[0].m_tap_script_sigs.begin()->second[0] ^= 1;
-    Refuses(psqt, "Agent spend request is not signed by the agent's key.");
-}
-
-BOOST_FIXTURE_TEST_CASE(agent_cosign_refuses_foreign_input, AgentCosignTestingSetup)
-{
-    auto psqt{AgentRequest(FundAgent())};
-    const auto ordinary{WITH_LOCK(vault->cs_vault, return COutput{AvailableCoins(*vault).All().at(0)})};
-    psqt.tx->vin.emplace_back(ordinary.outpoint);
-    psqt.inputs.emplace_back();
-    psqt.inputs.back().witness_utxo = ordinary.txout;
-    Refuses(psqt, "Agent spend request spends an output that is not this vault's agent allotment.");
-}
-
-BOOST_FIXTURE_TEST_CASE(agent_cosign_refuses_two_allotments, AgentCosignTestingSetup)
-{
-    auto psqt{AgentRequest(FundAgent())};
-    const auto other{AgentRequest(FundAgent())};
-    psqt.tx->vin.push_back(other.tx->vin[0]);
-    psqt.inputs.push_back(other.inputs[0]);
-    Refuses(psqt, "Agent spend request mixes inputs from more than one allotment.");
-}
-
-BOOST_FIXTURE_TEST_CASE(agent_cosign_refuses_unknown_output, AgentCosignTestingSetup)
-{
-    auto psqt{AgentRequest(FundAgent())};
-    psqt.tx->vin[0].prevout.n += 100;
-    Refuses(psqt, "Agent spend request spends an output this vault does not hold unspent.");
-}
-
-BOOST_FIXTURE_TEST_CASE(agent_cosign_signs_script_path_with_cosigner_only, AgentCosignTestingSetup)
-{
-    const auto bundle{FundAgent()};
-    const auto psqt{AgentRequest(bundle)};
-    auto result{vault->CosignAgentAllotmentSpend(Encode(psqt))};
-    BOOST_REQUIRE_MESSAGE(result, util::ErrorString(result).original);
-    const auto& witness{result->tx->vin[0].scriptWitness};
-    BOOST_REQUIRE_EQUAL(witness.stack.size(), 4U);
-    const auto& leaf{*psqt.inputs[0].m_tap_scripts.begin()};
-    BOOST_CHECK(witness.stack[2] == leaf.first.first);
-    BOOST_CHECK(witness.stack[3] == *leaf.second.begin());
-    BOOST_CHECK(witness.stack[1] == psqt.inputs[0].m_tap_script_sigs.begin()->second);
-    // This exact 2-of-2 script and successful verification require precisely A and C.
-    auto data{PrecomputePSQTData(psqt)};
-    BOOST_CHECK(VerifyScript({}, psqt.inputs[0].witness_utxo.scriptPubKey, &witness, STANDARD_SCRIPT_VERIFY_FLAGS,
-                            TransactionSignatureChecker{result->tx.get(), 0, psqt.inputs[0].witness_utxo.nValue, data, MissingDataBehavior::FAIL}));
-}
-
-BOOST_FIXTURE_TEST_CASE(agent_only_spend_fails_script_verification, AgentCosignTestingSetup)
-{
-    auto psqt{AgentRequest(FundAgent())};
-    const auto data{PrecomputePSQTData(psqt)};
-    const auto leaf{*psqt.inputs[0].m_tap_scripts.begin()};
-    const auto signature{psqt.inputs[0].m_tap_script_sigs.begin()->second};
-    BOOST_CHECK(!FinalizePSQT(psqt));
-    CMutableTransaction forced{*psqt.tx};
-    forced.vin[0].scriptWitness.stack = {{}, signature, leaf.first.first, *leaf.second.begin()};
-    BOOST_REQUIRE_EQUAL(forced.vin[0].scriptWitness.stack.size(), 4U);
-    BOOST_REQUIRE(forced.vin[0].scriptWitness.stack[0].empty());
-    BOOST_REQUIRE_EQUAL(forced.vin[0].scriptWitness.stack[1].size(), 64U);
-    ScriptError error;
-    BOOST_CHECK(!VerifyScript({}, psqt.inputs[0].witness_utxo.scriptPubKey, &forced.vin[0].scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS,
-                             MutableTransactionSignatureChecker{&forced, 0, psqt.inputs[0].witness_utxo.nValue, data, MissingDataBehavior::FAIL}, &error));
-    // A valid A signature reaches the threshold check; it is C that is missing.
-    BOOST_CHECK_EQUAL(error, SCRIPT_ERR_EVAL_FALSE);
-}
-
-BOOST_FIXTURE_TEST_CASE(agent_cosign_refuses_prefinalized_key_path, AgentCosignTestingSetup)
-{
-    const auto bundle{FundAgent()};
-    auto psqt{AgentRequest(bundle)};
-    FlatSigningProvider parsed_provider;
-    std::string error;
-    auto parsed{Parse(bundle.funding_descriptor, parsed_provider, error, true)};
-    BOOST_REQUIRE_EQUAL(parsed.size(), 1U);
-    VaultDescriptor stored{std::shared_ptr<Descriptor>{std::move(parsed[0])}, 0, 0, 0, 0};
-    std::unique_ptr<FlatSigningProvider> keys;
-    {
-        LOCK(vault->cs_vault);
-        auto* manager{vault->GetDescriptorScriptPubKeyMan(stored)};
-        BOOST_REQUIRE(manager);
-        keys = manager->GetPrivateSigningProvider(psqt.inputs[0].witness_utxo.scriptPubKey);
-    }
-    BOOST_REQUIRE(keys);
-    const auto data{PrecomputePSQTData(psqt)};
-    BOOST_REQUIRE(SignPSQTInput(*keys, psqt, 0, &data, SIGHASH_DEFAULT));
-    BOOST_REQUIRE_EQUAL(psqt.inputs[0].final_script_witness.stack.size(), 1U);
-    BOOST_REQUIRE(PSQTInputSignedAndVerified(psqt, 0, &data));
-    Refuses(psqt, "Agent spend request is not signed by the agent's key.");
-}
-
-BOOST_FIXTURE_TEST_CASE(agent_cosign_refuses_cosigner_signature_without_agent, AgentCosignTestingSetup)
-{
-    const auto bundle{FundAgent()};
-    auto psqt{AgentRequest(bundle)};
-    FlatSigningProvider provider;
-    std::string error;
-    auto parsed{Parse(bundle.funding_descriptor, provider, error, true)};
-    BOOST_REQUIRE_EQUAL(parsed.size(), 1U);
-    VaultDescriptor stored{std::shared_ptr<Descriptor>{std::move(parsed[0])}, 0, 0, 0, 0};
-    std::vector<CScript> scripts;
-    BOOST_REQUIRE(stored.descriptor->Expand(0, provider, scripts, provider));
-    std::unique_ptr<FlatSigningProvider> all_keys;
-    {
-        LOCK(vault->cs_vault);
-        all_keys = Assert(vault->GetDescriptorScriptPubKeyMan(stored))->GetPrivateSigningProvider(scripts[0]);
-    }
-    BOOST_REQUIRE(all_keys);
-    const XOnlyPubKey agent{DecodeSecret(bundle.agent_secret).GetPubKey()};
-    const auto reclaim{provider.tr_trees.begin()->second.GetSpendData().internal_key};
-    for (const auto& [id, key] : all_keys->keys) {
-        const XOnlyPubKey pubkey{key.GetPubKey()};
-        if (pubkey != agent && pubkey != reclaim) provider.keys.emplace(id, key);
-    }
-    BOOST_REQUIRE_EQUAL(provider.keys.size(), 1U);
-    psqt.inputs[0].m_tap_script_sigs.clear();
-    const auto data{PrecomputePSQTData(psqt)};
-    BOOST_CHECK(!SignPSQTInput(provider, psqt, 0, &data, SIGHASH_DEFAULT, nullptr, false));
-    BOOST_REQUIRE_EQUAL(psqt.inputs[0].m_tap_script_sigs.size(), 1U);
-    BOOST_CHECK(psqt.inputs[0].m_tap_script_sigs.begin()->first.first != agent);
-    Refuses(psqt, "Agent spend request is not signed by the agent's key.");
-}
-
-BOOST_FIXTURE_TEST_CASE(agent_cosign_refuses_future_anchor, AgentCosignTestingSetup)
-{
-    auto psqt{AgentRequest(FundAgent())};
-    psqt.tx->nAnchorHeight += 1;
-    Refuses(psqt, "Agent spend request's proof has expired. Ask the agent for a fresh request.");
-}
-
-BOOST_FIXTURE_TEST_CASE(agent_cosign_consensus_rejection_leaves_no_vault_transaction, AgentCosignTestingSetup)
-{
-    const auto bundle{FundAgent()};
-    auto psqt{AgentRequest(bundle)};
-    // A correctly signed request can still be consensus-invalid. The permissive
-    // sandbox target cannot supply a proof-threshold rejection for this small tx.
-    psqt.tx->vout[0].nValue = -1;
-    ResignAgent(bundle, psqt);
-    Refuses(psqt, "bad-txns-vout-negative");
-}
-
-BOOST_FIXTURE_TEST_CASE(agent_cosign_consensus_rejection_releases_change_lock, AgentCosignTestingSetup)
-{
-    const auto bundle{FundAgent()};
-    auto psqt{AgentRequest(bundle, /*sign=*/true, /*change=*/COIN / 8)};
-    psqt.tx->vout[0].nValue = -1;
-    ResignAgent(bundle, psqt);
-    Refuses(psqt, "bad-txns-vout-negative");
-    const COutPoint change_outpoint{psqt.tx->GetHash(), 1};
-    LOCK(vault->cs_vault);
-    BOOST_CHECK(!vault->IsLockedCoin(change_outpoint));
-    BOOST_CHECK(!vault->GetDatabase().MakeBatch()->Exists(std::make_pair(DBKeys::LOCKED_UTXO, std::make_pair(change_outpoint.hash, change_outpoint.n))));
 }
 
 BOOST_FIXTURE_TEST_CASE(vault_disableprivkeys, TestChain100Setup)
@@ -3733,11 +3712,13 @@ BOOST_FIXTURE_TEST_CASE(CreateVault, VaultTxPowTestSetup)
         promise.get_future().wait();
     });
     std::string error;
+    // The relay pool takes only P2PKH, P2WPKH and OP_RETURN outputs before the fork (F-677), so the
+    // relay-pool transactions pay the key's P2PKH address (the combo() descriptor covers it).
     m_coinbase_txns.push_back(CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey())).vtx[0]);
     auto block_tx = TestSimpleSpend(*m_coinbase_txns[0], 0, coinbaseKey, GetScriptForRawPubKey(key.GetPubKey()));
     ProveTxPowAtTip(block_tx);
     m_coinbase_txns.push_back(CreateAndProcessBlock({block_tx}, GetScriptForRawPubKey(coinbaseKey.GetPubKey())).vtx[0]);
-    auto relaypool_tx = TestSimpleSpend(*m_coinbase_txns[1], 0, coinbaseKey, GetScriptForRawPubKey(key.GetPubKey()));
+    auto relaypool_tx = TestSimpleSpend(*m_coinbase_txns[1], 0, coinbaseKey, GetScriptForDestination(PKHash(key.GetPubKey())));
     ProveTxPowAtTip(relaypool_tx);
     BOOST_CHECK_EQUAL(m_node.chain->broadcastTransaction(MakeTransactionRef(relaypool_tx), false, error), node::TransactionError::OK);
 
@@ -3781,7 +3762,7 @@ BOOST_FIXTURE_TEST_CASE(CreateVault, VaultTxPowTestSetup)
         block_tx = TestSimpleSpend(*m_coinbase_txns[2], 0, coinbaseKey, GetScriptForRawPubKey(key.GetPubKey()));
         ProveTxPowAtTip(block_tx);
         m_coinbase_txns.push_back(CreateAndProcessBlock({block_tx}, GetScriptForRawPubKey(coinbaseKey.GetPubKey())).vtx[0]);
-        relaypool_tx = TestSimpleSpend(*m_coinbase_txns[3], 0, coinbaseKey, GetScriptForRawPubKey(key.GetPubKey()));
+        relaypool_tx = TestSimpleSpend(*m_coinbase_txns[3], 0, coinbaseKey, GetScriptForDestination(PKHash(key.GetPubKey())));
         ProveTxPowAtTip(relaypool_tx);
         BOOST_CHECK_EQUAL(m_node.chain->broadcastTransaction(MakeTransactionRef(relaypool_tx), false, error), node::TransactionError::OK);
         m_node.validation_signals->SyncWithValidationInterfaceQueue();
@@ -3825,12 +3806,15 @@ BOOST_FIXTURE_TEST_CASE(get_new_destination_reports_a_misfiled_descriptor, Testi
         vault.SetupDescriptorScriptPubKeyMans();
     }
 
-    // Sanity: as set up, both types serve their own addresses.
-    BOOST_REQUIRE(vault.GetNewDestination(OutputType::BECH32, ""));
-    BOOST_REQUIRE(vault.GetNewDestination(OutputType::BECH32M, ""));
+    // A new vault has no Taproot descriptor (D5); import one to misfile.
+    AddActiveTaprootDescriptor(vault, /*internal=*/false);
 
+    // Sanity: as set up, both managers serve their own addresses. (The vault itself refuses
+    // bech32m addresses, F-677, so the Taproot manager is asked directly.)
+    BOOST_REQUIRE(vault.GetNewDestination(OutputType::BECH32, ""));
     ScriptPubKeyMan* bech32m{vault.GetScriptPubKeyMan(OutputType::BECH32M, /*internal=*/false)};
     BOOST_REQUIRE(bech32m);
+    BOOST_REQUIRE(bech32m->GetNewDestination(OutputType::BECH32M));
     // Re-file it under BECH32 to model a corrupt active-manager registration.
     WITH_LOCK(vault.cs_vault, vault.LoadActiveScriptPubKeyMan(bech32m->GetID(), OutputType::BECH32, /*internal=*/false));
 
@@ -3842,6 +3826,166 @@ BOOST_FIXTURE_TEST_CASE(get_new_destination_reports_a_misfiled_descriptor, Testi
     BOOST_CHECK_NE(message.find("bech32"), std::string::npos);
     BOOST_CHECK_NE(message.find("bech32m"), std::string::npos);
     BOOST_CHECK_NE(message.find("numbered address types differently"), std::string::npos);
+}
+
+/**
+ * F-677: a vault hands out no address or change from an active descriptor whose outputs the relay
+ * pool refuses (here wsh(), filed as bech32), and the refusal does not use up the index. The vault
+ * still holds the descriptor, so it keeps tracking its coins.
+ */
+BOOST_FIXTURE_TEST_CASE(no_address_from_a_refused_descriptor, TestingSetup)
+{
+    CVault vault(m_node.chain.get(), "", CreateMockableVaultDatabase());
+    {
+        LOCK(vault.cs_vault);
+        vault.SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
+        vault.SetupDescriptorScriptPubKeyMans();
+    }
+    std::vector<CScript> first_scripts;
+    for (const bool internal : {false, true}) {
+        LOCK(vault.cs_vault);
+        CExtKey master;
+        const std::vector<unsigned char> seed(32, 0x87);
+        master.SetSeed(MakeByteSpan(seed));
+        FlatSigningProvider provider;
+        std::string error;
+        auto descs{Parse("wsh(pk(" + EncodeExtKey(master) + (internal ? "/1/*))" : "/0/*))"), provider, error, /*require_checksum=*/false)};
+        BOOST_REQUIRE_EQUAL(descs.size(), 1U);
+        std::vector<CScript> scripts;
+        FlatSigningProvider out;
+        BOOST_REQUIRE(descs.at(0)->Expand(0, provider, scripts, out));
+        first_scripts.push_back(scripts.at(0));
+        VaultDescriptor w_desc(std::move(descs.at(0)), /*creation_time=*/1, /*range_start=*/0, /*range_end=*/1, /*next_index=*/0);
+        auto* spkm{vault.AddVaultDescriptor(w_desc, provider, "", internal)};
+        BOOST_REQUIRE(spkm);
+        vault.AddActiveScriptPubKeyMan(spkm->GetID(), OutputType::BECH32, internal);
+    }
+    const auto named{[](const CScript& script) {
+        CTxDestination dest;
+        BOOST_REQUIRE(ExtractDestination(script, dest));
+        return "Error: Only base58, bech32 and slhdsa addresses are accepted. " + EncodeDestination(dest) + " is not one.";
+    }};
+    for (int attempt = 0; attempt < 2; ++attempt) {  // the second attempt names the same address: no index was used up
+        const auto address{vault.GetNewDestination(OutputType::BECH32, "")};
+        BOOST_REQUIRE(!address);
+        BOOST_CHECK_EQUAL(util::ErrorString(address).original, named(first_scripts.at(0)));
+        const auto change{vault.GetNewChangeDestination(OutputType::BECH32)};
+        BOOST_REQUIRE(!change);
+        BOOST_CHECK_EQUAL(util::ErrorString(change).original, named(first_scripts.at(1)));
+    }
+    // The descriptor's scripts stay the vault's own.
+    BOOST_CHECK(WITH_LOCK(vault.cs_vault, return vault.IsMine(first_scripts.at(0))) != ISMINE_NO);
+    // A key-hash type the vault set up itself still hands out addresses.
+    BOOST_CHECK(vault.GetNewDestination(OutputType::BASE58, ""));
+}
+
+/**
+ * D5: Taproot outputs show their key on the chain, so the vault never picks Taproot
+ * unasked. A new vault gets no tr() descriptor, and change for a Taproot recipient,
+ * alone or mixed with P2WPKH, is P2WPKH, even in a vault that holds a Taproot
+ * change descriptor. F-677: nor does it make Taproot when asked (see
+ * taproot_is_never_created).
+ */
+BOOST_FIXTURE_TEST_CASE(taproot_is_never_a_default, TestingSetup)
+{
+    CVault vault(m_node.chain.get(), "", CreateMockableVaultDatabase());
+    {
+        LOCK(vault.cs_vault);
+        vault.SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
+        vault.SetupDescriptorScriptPubKeyMans();
+    }
+
+    for (bool internal : {false, true}) {
+        BOOST_CHECK(vault.GetScriptPubKeyMan(OutputType::BECH32, internal));
+        BOOST_CHECK(vault.GetScriptPubKeyMan(OutputType::BASE58, internal));
+        BOOST_CHECK(!vault.GetScriptPubKeyMan(OutputType::BECH32M, internal));
+    }
+    for (const auto* spkm : vault.GetAllScriptPubKeyMans()) {
+        const auto* desc_spkm{dynamic_cast<const DescriptorScriptPubKeyMan*>(spkm)};
+        BOOST_REQUIRE(desc_spkm);
+        BOOST_CHECK(!WITH_LOCK(desc_spkm->cs_desc_man, return desc_spkm->GetVaultDescriptor().descriptor->ToString()).starts_with("tr("));
+    }
+    BOOST_CHECK(!vault.GetNewDestination(OutputType::BECH32M, ""));
+
+    const CTxDestination taproot{WitnessV1Taproot{XOnlyPubKey{GenerateRandomKey().GetPubKey()}}};
+    const CTxDestination wpkh{WitnessV0KeyHash{GenerateRandomKey().GetPubKey()}};
+    const std::vector<CRecipient> to_taproot{{taproot, COIN}};
+    const std::vector<CRecipient> mixed{{taproot, COIN}, {wpkh, COIN}};
+    BOOST_CHECK(vault.TransactionChangeType(std::nullopt, to_taproot) == OutputType::BECH32);
+    BOOST_CHECK(vault.TransactionChangeType(std::nullopt, mixed) == OutputType::BECH32);
+
+    // A vault that already holds a Taproot change descriptor keeps it, but still
+    // gives P2WPKH change.
+    AddActiveTaprootDescriptor(vault, /*internal=*/true);
+    BOOST_REQUIRE(vault.GetScriptPubKeyMan(OutputType::BECH32M, /*internal=*/true));
+    BOOST_CHECK(vault.TransactionChangeType(std::nullopt, to_taproot) == OutputType::BECH32);
+    BOOST_CHECK(vault.TransactionChangeType(std::nullopt, mixed) == OutputType::BECH32);
+}
+
+/**
+ * F-677: the vault makes no Taproot (bech32m) address or change at any height, even
+ * holding active Taproot descriptors, and -addresstype / -changetype=bech32m are ignored
+ * with a warning in the log rather than refused at startup.
+ */
+BOOST_FIXTURE_TEST_CASE(taproot_is_never_created, TestingSetup)
+{
+    CVault vault(m_node.chain.get(), "", CreateMockableVaultDatabase());
+    {
+        LOCK(vault.cs_vault);
+        vault.SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
+        vault.SetupDescriptorScriptPubKeyMans();
+    }
+    AddActiveTaprootDescriptor(vault, /*internal=*/false);
+    AddActiveTaprootDescriptor(vault, /*internal=*/true);
+    BOOST_REQUIRE(vault.GetScriptPubKeyMan(OutputType::BECH32M, /*internal=*/false));
+    BOOST_REQUIRE(vault.GetScriptPubKeyMan(OutputType::BECH32M, /*internal=*/true));
+
+    const std::string refused{"Error: bech32m addresses cannot be created."};
+    BOOST_CHECK_EQUAL(vault.RefuseBech32m(OutputType::BECH32M)->original, refused);
+    BOOST_CHECK(!vault.RefuseBech32m(OutputType::BECH32));
+    BOOST_CHECK(!vault.RefuseBech32m(OutputType::BASE58));
+    const auto receive{vault.GetNewDestination(OutputType::BECH32M, "")};
+    BOOST_REQUIRE(!receive);
+    BOOST_CHECK_EQUAL(util::ErrorString(receive).original, refused);
+    const auto change{vault.GetNewChangeDestination(OutputType::BECH32M)};
+    BOOST_REQUIRE(!change);
+    BOOST_CHECK_EQUAL(util::ErrorString(change).original, refused);
+    // Holding only a Taproot change descriptor gives no Taproot change by default either.
+    BOOST_CHECK(vault.TransactionChangeType(std::nullopt, {}) != OutputType::BECH32M);
+    // The other types are still made.
+    BOOST_CHECK(vault.GetNewDestination(OutputType::BECH32, ""));
+    BOOST_CHECK(vault.GetNewChangeDestination(OutputType::BASE58));
+
+    // A vault file that holds active Taproot descriptors (as one written by an earlier release
+    // may) still loads with them, and still makes no Taproot address.
+    CVault reloaded(m_node.chain.get(), "", DuplicateMockDatabase(vault.GetDatabase()));
+    BOOST_REQUIRE_EQUAL(reloaded.LoadVault(), DBErrors::LOAD_OK);
+    for (bool internal : {false, true}) {
+        auto* spkm{dynamic_cast<DescriptorScriptPubKeyMan*>(reloaded.GetScriptPubKeyMan(OutputType::BECH32M, internal))};
+        BOOST_REQUIRE(spkm);
+        BOOST_CHECK(WITH_LOCK(spkm->cs_desc_man, return spkm->GetVaultDescriptor().descriptor->ToString()).starts_with("tr("));
+    }
+    BOOST_CHECK_EQUAL(util::ErrorString(reloaded.GetNewDestination(OutputType::BECH32M, "")).original, refused);
+    BOOST_CHECK(reloaded.GetNewDestination(OutputType::BECH32, ""));
+}
+
+BOOST_FIXTURE_TEST_CASE(bech32m_address_and_change_type_settings_are_ignored, TestChain100Setup)
+{
+    ASSERT_DEBUG_LOG("Warning: -addresstype=bech32m is ignored: bech32m addresses cannot be created.");
+    ASSERT_DEBUG_LOG("Warning: -changetype=bech32m is ignored: bech32m addresses cannot be created.");
+    m_args.ForceSetArg("-addresstype", "bech32m");
+    m_args.ForceSetArg("-changetype", "bech32m");
+    m_args.ForceSetArg("-unsafesqlitesync", "1");
+    VaultContext context;
+    context.args = &m_args;
+    context.chain = m_node.chain.get();
+    auto vault{TestLoadVault(context)};
+    BOOST_REQUIRE(vault);
+    BOOST_CHECK(vault->GetDefaultAddressType() == DEFAULT_ADDRESS_TYPE);
+    BOOST_CHECK(!vault->m_default_change_type);
+    BOOST_CHECK(vault->TransactionChangeType(vault->m_default_change_type, {}) != OutputType::BECH32M);
+    BOOST_CHECK(vault->GetNewDestination(vault->GetDefaultAddressType(), ""));
+    TestUnloadVault(std::move(vault));
 }
 
 BOOST_FIXTURE_TEST_CASE(RemoveTxs, VaultTxPowTestSetup)
@@ -3870,7 +4014,7 @@ BOOST_FIXTURE_TEST_CASE(RemoveTxs, VaultTxPowTestSetup)
         BOOST_CHECK(vault->HasVaultSpend(prev_tx));
         BOOST_CHECK_EQUAL(vault->mapVault.count(block_hash), 1u);
 
-        std::vector<uint256> vHashIn{block_hash};
+        std::vector<Txid> vHashIn{block_hash};
         BOOST_CHECK(vault->RemoveTxs(vHashIn));
 
         BOOST_CHECK(!vault->HasVaultSpend(prev_tx));
@@ -3911,7 +4055,7 @@ BOOST_FIXTURE_TEST_CASE(remove_txs_keeps_a_conflicting_spend, TestChain100Setup)
     // the outpoint then reads as unspent.
     CVault vault{m_node.chain.get(), "", CreateMockableVaultDatabase()};
     const COutPoint shared{Txid::FromUint256(m_rng.rand256()), 0};
-    std::vector<uint256> txids;
+    std::vector<Txid> txids;
     for (int i = 0; i < 2; ++i) {
         CMutableTransaction mtx;
         mtx.vin.emplace_back(shared);
@@ -3922,7 +4066,7 @@ BOOST_FIXTURE_TEST_CASE(remove_txs_keeps_a_conflicting_spend, TestChain100Setup)
     }
     LOCK(vault.cs_vault);
     BOOST_REQUIRE(vault.IsSpent(shared));
-    std::vector<uint256> remove{txids[0]};
+    std::vector<Txid> remove{txids[0]};
     BOOST_REQUIRE(vault.RemoveTxs(remove));
     BOOST_CHECK_EQUAL(vault.mapVault.count(txids[0]), 0u);
     BOOST_CHECK(vault.IsSpent(shared));
@@ -3942,7 +4086,7 @@ BOOST_FIXTURE_TEST_CASE(vault_sync_tx_invalid_state_test, TestingSetup)
     }
 
     // Add tx to vault
-    const auto op_dest{*Assert(vault.GetNewDestination(OutputType::BECH32M, ""))};
+    const auto op_dest{*Assert(vault.GetNewDestination(OutputType::BECH32, ""))};
 
     CMutableTransaction mtx;
     mtx.vout.emplace_back(COIN, GetScriptForDestination(op_dest));
@@ -3968,7 +4112,7 @@ BOOST_FIXTURE_TEST_CASE(vault_sync_tx_invalid_state_test, TestingSetup)
     {
         // Verify balance update for the new tx and the old one
         LOCK(vault.cs_vault);
-        const CVaultTx* new_wtx = vault.GetVaultTx(good_tx_id.ToUint256());
+        const CVaultTx* new_wtx = vault.GetVaultTx(good_tx_id);
         BOOST_CHECK_EQUAL(CachedTxGetAvailableCredit(vault, *new_wtx), 1 * COIN);
 
         // Now the old wtx
@@ -4056,7 +4200,7 @@ BOOST_FIXTURE_TEST_CASE(load_confirmed_tx_without_chainstate_keeps_depth_unresol
     BOOST_REQUIRE_EQUAL(vault.LoadVault(), DBErrors::LOAD_OK);
 
     LOCK(vault.cs_vault);
-    const CVaultTx* loaded = vault.GetVaultTx(stored.GetHash().ToUint256());
+    const CVaultTx* loaded = vault.GetVaultTx(stored.GetHash());
     BOOST_REQUIRE(loaded);
     // A serialized block reference is only a historical claim until an active
     // chain resolves it. It must not enter the confirmed/conflicted variants
@@ -4099,7 +4243,7 @@ BOOST_FIXTURE_TEST_CASE(load_confirmed_tx_with_chainstate_resolves_stored_block,
     BOOST_REQUIRE_EQUAL(vault.LoadVault(), DBErrors::LOAD_OK);
 
     LOCK(vault.cs_vault);
-    const CVaultTx* loaded = vault.GetVaultTx(stored.GetHash().ToUint256());
+    const CVaultTx* loaded = vault.GetVaultTx(stored.GetHash());
     BOOST_REQUIRE(loaded);
     const TxStateConfirmed* confirmed = loaded->state<TxStateConfirmed>();
     BOOST_REQUIRE(confirmed);
@@ -4243,6 +4387,125 @@ BOOST_FIXTURE_TEST_CASE(far_receive_writes_skipped_addresses_in_one_transaction,
     BOOST_TEST_MESSAGE("commits for 101 skipped: " << near_ahead.commits << ", for 201 skipped: " << far_ahead.commits);
 }
 
+// F-721: a transaction paying hundreds of this vault's addresses held block connection for
+// over a minute. Every owned output topped its keypool up in a database transaction of its
+// own (one SQLite commit, several fdatasync), whether or not anything changed. The number of
+// commits must not depend on how many of the vault's outputs one transaction carries, for
+// addresses already handed out and for addresses the payment reveals, and the keypool state
+// must come back the same from the database.
+BOOST_FIXTURE_TEST_CASE(many_owned_outputs_cost_a_fixed_number_of_commits, TestChain100Setup)
+{
+    struct Outcome {
+        size_t commits;
+        int32_t next_index;
+        int32_t next_index_after_reload;
+        int32_t range_end_after_reload;
+    };
+    // handed_out: the addresses were given out by GetNewDestination before the payment
+    // (a payout to a list of fresh receive addresses). Otherwise the payment reveals them,
+    // as a restored backup sees them.
+    const auto run = [&](int outputs, bool handed_out) {
+        auto database = CreateMockableVaultDatabase();
+        MockableDatabase& mock = dynamic_cast<MockableDatabase&>(*database);
+        CVault vault(m_node.chain.get(), "", std::move(database));
+        LOCK(vault.cs_vault);
+        vault.SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
+        vault.SetupDescriptorScriptPubKeyMans();
+        auto* spk_man = dynamic_cast<DescriptorScriptPubKeyMan*>(vault.GetScriptPubKeyMan(OutputType::BECH32, /*internal=*/false));
+        BOOST_REQUIRE(spk_man);
+
+        std::vector<CScript> scripts;
+        if (handed_out) {
+            for (int i = 0; i < outputs; ++i) {
+                auto dest{spk_man->GetNewDestination(OutputType::BECH32)};
+                BOOST_REQUIRE(dest);
+                scripts.push_back(GetScriptForDestination(*dest));
+            }
+        } else {
+            const auto script_at = [&](int i) {
+                auto from_i = spk_man->GetScriptPubKeys(i);
+                const auto after = spk_man->GetScriptPubKeys(i + 1);
+                for (const CScript& script : after) from_i.erase(script);
+                BOOST_REQUIRE_EQUAL(from_i.size(), 1U);
+                return *from_i.begin();
+            };
+            for (int i = 0; i < outputs; ++i) scripts.push_back(script_at(i));
+        }
+
+        CMutableTransaction tx;
+        tx.vin.emplace_back(Txid::FromUint256(uint256{7}), 0);
+        for (const CScript& script : scripts) tx.vout.emplace_back(COIN, script);
+
+        mock.m_commits = {};
+        vault.transactionAddedToRelayPool(MakeTransactionRef(tx));
+        const size_t commits = mock.m_commits.Total();
+        BOOST_REQUIRE(vault.mapVault.count(tx.GetHash()));
+        const int32_t next_index{WITH_LOCK(spk_man->cs_desc_man, return spk_man->GetVaultDescriptor().next_index)};
+
+        CVault reloaded(m_node.chain.get(), "", DuplicateMockDatabase(vault.GetDatabase()));
+        BOOST_REQUIRE_EQUAL(reloaded.LoadVault(), DBErrors::LOAD_OK);
+        LOCK(reloaded.cs_vault);
+        auto* reloaded_spk_man = dynamic_cast<DescriptorScriptPubKeyMan*>(reloaded.GetScriptPubKeyMan(OutputType::BECH32, /*internal=*/false));
+        BOOST_REQUIRE(reloaded_spk_man);
+        const VaultDescriptor reloaded_desc{WITH_LOCK(reloaded_spk_man->cs_desc_man, return reloaded_spk_man->GetVaultDescriptor())};
+        return Outcome{commits, next_index, reloaded_desc.next_index, reloaded_desc.range_end};
+    };
+
+    for (const bool handed_out : {true, false}) {
+        const Outcome few{run(20, handed_out)};
+        const Outcome many{run(60, handed_out)};
+        BOOST_TEST_MESSAGE("handed_out=" << handed_out << " commits for 20 outputs: " << few.commits << ", for 60: " << many.commits);
+        // 40 more owned outputs must not cost a single extra commit.
+        BOOST_CHECK_EQUAL(many.commits, few.commits);
+        BOOST_CHECK_EQUAL(few.next_index, 20);
+        BOOST_CHECK_EQUAL(many.next_index, 60);
+        BOOST_CHECK_EQUAL(few.next_index_after_reload, 20);
+        BOOST_CHECK_EQUAL(many.next_index_after_reload, 60);
+        BOOST_CHECK_EQUAL(few.range_end_after_reload, 20 + DEFAULT_KEYPOOL_SIZE);
+        BOOST_CHECK_EQUAL(many.range_end_after_reload, 60 + DEFAULT_KEYPOOL_SIZE);
+    }
+}
+
+// F-721 keeps this: an output beyond the look-ahead window is found when an earlier output of
+// the same transaction moves the window over it, because the keypool tops up as each output is
+// marked, not once at the end.
+BOOST_FIXTURE_TEST_CASE(earlier_output_widens_window_for_later_output_of_same_tx, TestChain100Setup)
+{
+    constexpr int64_t keypool{10};
+    auto database = CreateMockableVaultDatabase();
+    CVault vault(m_node.chain.get(), "", std::move(database));
+    vault.m_keypool_size = keypool;
+    LOCK(vault.cs_vault);
+    vault.SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
+    vault.SetupDescriptorScriptPubKeyMans();
+    auto* spk_man = dynamic_cast<DescriptorScriptPubKeyMan*>(vault.GetScriptPubKeyMan(OutputType::BECH32, /*internal=*/false));
+    BOOST_REQUIRE(spk_man);
+
+    // Derive the scripts at indexes 8, 17 and 26 from a scratch copy of the same descriptor,
+    // so this vault's window (10 wide) only reaches 17 once 8 is marked, and 26 once 17 is.
+    const VaultDescriptor desc{WITH_LOCK(spk_man->cs_desc_man, return spk_man->GetVaultDescriptor())};
+    const auto script_at = [&](int i) {
+        std::vector<CScript> scripts;
+        FlatSigningProvider out;
+        BOOST_REQUIRE(desc.descriptor->ExpandFromCache(i, desc.cache, scripts, out) ||
+                      desc.descriptor->Expand(i, DUMMY_SIGNING_PROVIDER, scripts, out));
+        BOOST_REQUIRE_EQUAL(scripts.size(), 1U);
+        return scripts[0];
+    };
+    const std::vector<int> indexes{8, 17, 26};
+    CMutableTransaction tx;
+    tx.vin.emplace_back(Txid::FromUint256(uint256{7}), 0);
+    for (int i : indexes) tx.vout.emplace_back(COIN, script_at(i));
+    BOOST_REQUIRE(!vault.IsMine(tx.vout[1].scriptPubKey));
+    BOOST_REQUIRE(!vault.IsMine(tx.vout[2].scriptPubKey));
+
+    vault.transactionAddedToRelayPool(MakeTransactionRef(tx));
+    BOOST_REQUIRE(vault.mapVault.count(tx.GetHash()));
+    for (const CTxOut& out : tx.vout) BOOST_CHECK(vault.IsMine(out.scriptPubKey));
+    BOOST_CHECK_EQUAL(WITH_LOCK(spk_man->cs_desc_man, return spk_man->GetVaultDescriptor().next_index), 27);
+    BOOST_CHECK_EQUAL(CachedTxGetCredit(vault, vault.mapVault.at(tx.GetHash()), ISMINE_SPENDABLE), 3 * COIN);
+}
+
 BOOST_FIXTURE_TEST_CASE(coinbase_matures_at_101_confirmations, TestChain100Setup)
 {
     // F-676 (ruled 2026-11-21): consensus lets a coinbase output be spent at 100 confirmations,
@@ -4268,6 +4531,36 @@ BOOST_FIXTURE_TEST_CASE(coinbase_matures_at_101_confirmations, TestChain100Setup
     check(/*depth=*/COINBASE_MATURITY, /*to_go=*/1);
     CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
     check(/*depth=*/COINBASE_MATURITY + 1, /*to_go=*/0);
+}
+
+// S0203-B-05: the same window for every caller of a transaction's depth (balances,
+// listtransactions, gettransaction, coin listing): a vault that holds confirmed and
+// conflicted transactions but has processed no block yet reports no depth, not an
+// assertion abort.
+BOOST_AUTO_TEST_CASE(tx_depth_is_zero_before_the_first_block)
+{
+    CVault vault{m_node.chain.get(), "", CreateMockableVaultDatabase()};
+    CMutableTransaction confirmed;
+    confirmed.vin.emplace_back(Txid::FromUint256(uint256::ONE), 0);
+    confirmed.vout.emplace_back(COIN, CScript() << OP_TRUE);
+    CMutableTransaction conflicted{confirmed};
+    conflicted.vout[0].nValue = 2 * COIN;
+    LOCK(vault.cs_vault);
+    uint256 no_block;
+    BOOST_REQUIRE(!vault.TryGetLastBlockHash(no_block));
+    const CVaultTx* wtx_confirmed{vault.AddToVault(MakeTransactionRef(confirmed), TxStateConfirmed{uint256::ONE, /*height=*/5, /*index=*/0})};
+    const CVaultTx* wtx_conflicted{vault.AddToVault(MakeTransactionRef(conflicted), TxStateBlockConflicted{uint256::ONE, /*height=*/5})};
+    BOOST_REQUIRE(wtx_confirmed);
+    BOOST_REQUIRE(wtx_conflicted);
+    BOOST_CHECK_EQUAL(vault.GetTxDepthInMainChain(*wtx_confirmed), 0);
+    BOOST_CHECK_EQUAL(vault.GetTxDepthInMainChain(*wtx_conflicted), 0);
+
+    // Calls that need the vault's tip (listsinceblock, rescanblockchain, importprunedfunds,
+    // importdescriptors) refuse with a warm-up error instead.
+    BOOST_CHECK_EXCEPTION(EnsureVaultHasProcessedABlock(vault), UniValue,
+                          [](const UniValue& e) { return e.find_value("code").getInt<int>() == RPC_IN_WARMUP; });
+    vault.SetLastBlockProcessed(0, uint256::ONE);
+    BOOST_CHECK_NO_THROW(EnsureVaultHasProcessedABlock(vault));
 }
 
 BOOST_AUTO_TEST_CASE(last_processed_block_is_absent_before_the_first_block)

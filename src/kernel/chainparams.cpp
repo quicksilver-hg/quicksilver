@@ -22,6 +22,8 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <utility>
 
 static CBlock CreateGenesisBlock(const char* pszTimestamp, const CScript& genesisOutputScript, uint32_t nTime, uint32_t nNonce, uint32_t nBits, int32_t nVersion, const CAmount& genesisReward)
@@ -101,6 +103,14 @@ public:
         consensus.nInitialSubsidy  = 50 * COIN;   // S0: top of the bootstrap ramp
         consensus.nTailSubsidy     = 1 * COIN;    // perpetual ~1-coin tail
         consensus.nBootstrapBlocks = 1'051'920;   // 10 yr @ 5-min (288 blk/day * 365.25 * 10)
+        // Post-quantum fork (F-724), fixed in 1.0 (owner, 2026-12-14): from this height witness v2
+        // (SLH-DSA) rules apply, new outputs must be witness v2 or OP_RETURN, and the subsidy follows
+        // curve I, falling geometrically from nForkSubsidy to the tail at nBootstrapBlocks.
+        consensus.nPQForkHeight = 27'000;
+        consensus.nForkSubsidy  = 5 * COIN;
+        // secp256k1 sunset (F-724): from this height, spends authorised only by secp256k1
+        // signatures are invalid. S - F = 288 blocks, one day (owner, 2026-12-08).
+        consensus.nSecpSunsetHeight = 27'288;
         // Quicksilver mainnet: SHORT retarget window (2026-07-20 launch roadmap).
         // A 2016-block window leaves a low-hashrate chain mis-targeted for months
         // in both directions: ~87 days to recover from a 10x hashrate loss, versus
@@ -136,16 +146,20 @@ public:
         // 17000: provisional, read 2026-11-16 (tip 18220).
         // 21000: the v0.1.10 release anchor, read 2026-11-30 (tip 21725).
         // 21100: the v0.1.11 release anchor, read 2026-12-01 (tip 22178).
+        // 24600: the v1.0.0 release anchor, read 2026-12-14 (tip 25602).
         const uint256 anchor_17000_hash{"ff79c0ed2df2c3156141aeb0fe507a0d616218fe5eef55d694fd172ac38c439e"};
         const uint256 anchor_17000_work{"0000000000000000000000000000000000000000000000000000000000020553"};
         const uint256 anchor_21000_hash{"323fa4c1cce8d1259c46fc1624fb2fb0b813fd41e2124eedf361f62d9dd77d72"};
         const uint256 anchor_21000_work{"000000000000000000000000000000000000000000000000000000000002a15c"};
         const uint256 anchor_21100_hash{"5471da680201a4458b194a5ca4a178c8fa053cb3301f8d2a8980deada4fa1b05"};
         const uint256 anchor_21100_work{"000000000000000000000000000000000000000000000000000000000002a43e"};
+        const uint256 anchor_24600_hash{"463d380ee1e585ff93c216bab51e0c3b02027dc50aee4b3fef586e2a1c047202"};
+        const uint256 anchor_24600_work{"00000000000000000000000000000000000000000000000000000000000320ef"};
         SetTrustAnchors({
             {17000, anchor_17000_hash, anchor_17000_work},
             {21000, anchor_21000_hash, anchor_21000_work},
             {21100, anchor_21100_hash, anchor_21100_work},
+            {24600, anchor_24600_hash, anchor_24600_work},
         });
 
         // The mainnet message prefix is the ASCII sequence HGQS.
@@ -204,12 +218,12 @@ public:
         fDefaultConsistencyChecks = false;
         m_is_mockable_chain = false;
 
-        // Data from RPC: getchaintxstats 4096 5471da680201a4458b194a5ca4a178c8fa053cb3301f8d2a8980deada4fa1b05
-        // height 21100
+        // Data from RPC: getchaintxstats 4096 463d380ee1e585ff93c216bab51e0c3b02027dc50aee4b3fef586e2a1c047202
+        // height 24600
         chainTxData = ChainTxData{
-            .nTime    = 1795825984,
-            .tx_count = 21124,
-            .dTxRate  = 0.003115404595678137,
+            .nTime    = 1796916638,
+            .tx_count = 24675,
+            .dTxRate  = 0.003262056314718033,
         };
     }
 };
@@ -262,6 +276,14 @@ public:
         consensus.nInitialSubsidy  = 50 * COIN;   // S0: top of the bootstrap ramp
         consensus.nTailSubsidy     = 1 * COIN;    // perpetual ~1-coin tail
         consensus.nBootstrapBlocks = 1'051'920;   // 10 yr @ 5-min (288 blk/day * 365.25 * 10)
+        // Curve I (F-724): from the 1.0 fork height the subsidy falls geometrically from
+        // nForkSubsidy to the tail at nBootstrapBlocks. The real height is set at the 1.0
+        // candidate (F-724); until then the fork never activates.
+        consensus.nPQForkHeight = std::numeric_limits<int>::max();
+        consensus.nForkSubsidy  = 5 * COIN;
+        // secp256k1 sunset (F-724): from this height, spends authorised only by secp256k1
+        // signatures are invalid. The height is set at the 1.0 candidate (F-724); until then never.
+        consensus.nSecpSunsetHeight = std::numeric_limits<int>::max();
         consensus.nPowTargetTimespan = 144 * 5 * 60; // = mainnet: retarget interval 144 blocks (12h)
         consensus.nPowTargetSpacing = 5 * 60; // Quicksilver: 5-minute block target
         consensus.fPowAllowMinDifficultyBlocks = false; // = mainnet. The min-difficulty walk-back is what masked the genesis nBits defect; a rehearsal must not carry a valve mainnet lacks.
@@ -385,6 +407,11 @@ public:
         consensus.nInitialSubsidy  = 50 * COIN;
         consensus.nTailSubsidy     = 1 * COIN;
         consensus.nBootstrapBlocks = 150;
+        // Curve I (F-724): off unless -testactivationheight=pqfork@<height> sets it.
+        consensus.nPQForkHeight = opts.pq_fork_height.value_or(std::numeric_limits<int>::max());
+        consensus.nForkSubsidy  = 5 * COIN;
+        // secp256k1 sunset (F-724): off unless -testactivationheight=secpsunset@<height> sets it.
+        consensus.nSecpSunsetHeight = opts.secp_sunset_height.value_or(std::numeric_limits<int>::max());
         consensus.nPowTargetTimespan = 24 * 60 * 60; // one day
         consensus.nPowTargetSpacing = 5 * 60; // Quicksilver: 5-minute block target
         consensus.fPowAllowMinDifficultyBlocks = true;
@@ -481,17 +508,29 @@ public:
     }
 };
 
+/** F-724: the secp256k1 sunset must come after the witness v2 fork, or coins held only by secp256k1
+ *  keys could not be moved to a post-quantum output at all. An unset sunset (the maximum) always passes. */
+static std::unique_ptr<const CChainParams> CheckSunsetAfterFork(std::unique_ptr<const CChainParams> params)
+{
+    const Consensus::Params& consensus{params->GetConsensus()};
+    if (consensus.nSecpSunsetHeight != std::numeric_limits<int>::max() &&
+        consensus.nSecpSunsetHeight <= consensus.nPQForkHeight) {
+        throw std::runtime_error("Invalid chain parameters: the secp256k1 sunset height must be above the witness v2 fork height.");
+    }
+    return params;
+}
+
 std::unique_ptr<const CChainParams> CChainParams::Sandbox(const SandboxOptions& options)
 {
-    return std::make_unique<const CSandboxParams>(options);
+    return CheckSunsetAfterFork(std::make_unique<const CSandboxParams>(options));
 }
 
 std::unique_ptr<const CChainParams> CChainParams::Main()
 {
-    return std::make_unique<const CMainParams>();
+    return CheckSunsetAfterFork(std::make_unique<const CMainParams>());
 }
 
 std::unique_ptr<const CChainParams> CChainParams::PublicTest()
 {
-    return std::make_unique<const CPublicTestParams>();
+    return CheckSunsetAfterFork(std::make_unique<const CPublicTestParams>());
 }

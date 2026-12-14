@@ -155,6 +155,20 @@ struct Params {
      *  = 1'051'920 (10 yr @ 5-min: 288 blk/day × 365.25 × 10). sandbox uses a small N
      *  (150) as a deliberate test convenience so functional tests cross the tail fast. */
     int nBootstrapBlocks;
+    /** Quicksilver 1.0 fork height F (F-724). From F on, the block subsidy follows curve I
+     *  (see nForkSubsidy); the same height will start the post-quantum witness-v2 rules.
+     *  Default: never (int max), so a params block that does not set it keeps the old curve. */
+    int nPQForkHeight{std::numeric_limits<int>::max()};
+    /** Quicksilver secp256k1 sunset height (F-724). From this height on, any attempt to verify a
+     *  non-empty ECDSA or Schnorr signature fails the script (SCRIPT_VERIFY_NO_SECP), so coins locked
+     *  only by secp256k1 keys can no longer move. Must be above nPQForkHeight when set.
+     *  Default: never (int max). */
+    int nSecpSunsetHeight{std::numeric_limits<int>::max()};
+    /** Quicksilver curve I: the subsidy at the fork height F. For F <= h < nBootstrapBlocks the
+     *  subsidy is min(ramp(h), I(h)), where I falls geometrically from nForkSubsidy at F to
+     *  nTailSubsidy at nBootstrapBlocks. Never above the ramp, so the fork is a soft fork.
+     *  See GetBlockSubsidy and doc/design/tail-emission.md. */
+    CAmount nForkSubsidy{0};
     bool fPowAllowMinDifficultyBlocks;
     bool fPowNoRetargeting;
     /** Quicksilver: when true, BLOCK PoW does not require a real Cuckatoo 42-cycle —

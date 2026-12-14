@@ -73,6 +73,24 @@ struct TxPackageTest : TestChain100Setup {
         return MakeTransactionRef(mtx);
     }
 
+    // A second valid witness for P2WPKH input n_in of mtx: the same key signs the same hash
+    // with another nonce. The witness is outside the txid and the proof, so a copy of mtx
+    // with this witness keeps the txid and gets another wtxid.
+    CScriptWitness ResignedP2WPKHWitness(const CMutableTransaction& mtx, unsigned int n_in, const CKey& key, CAmount amount)
+    {
+        const CScript script_code{GetScriptForDestination(PKHash(key.GetPubKey()))};
+        const uint256 hash{SignatureHash(script_code, mtx, n_in, SIGHASH_ALL, amount, SigVersion::WITNESS_V0)};
+        std::vector<unsigned char> sig;
+        // test_case adds nonce entropy only without grinding. A low value would repeat the entropy the
+        // grinding signer tries first (counter 1, 2, ...), giving the same signature.
+        BOOST_REQUIRE(key.Sign(hash, sig, /*grind=*/false, /*test_case=*/0x5157ab1e));
+        sig.push_back(SIGHASH_ALL);
+        CScriptWitness witness;
+        witness.stack = {sig, ToByteVector(key.GetPubKey())};
+        BOOST_REQUIRE(witness.stack != mtx.vin[n_in].scriptWitness.stack);
+        return witness;
+    }
+
     // Like MakeFeelessProvenTx, but grinds a strictly stronger proof (actual work >= 16x the
     // per-tx target), giving the tx a high surplus so it deterministically out-ranks a
     // bare-proof conflict under #6 replace-by-surplus-work. Used to pin the incumbent so a
@@ -331,6 +349,9 @@ BOOST_AUTO_TEST_CASE(package_validation_tests)
     // Give it a valid anchored proof so it clears the per-tx PoW check and the rejection is
     // the intended tx-size policy failure, not a missing/stale anchor.
     CMutableTransaction giant_mtx{*create_placeholder_tx(999, 999)};
+    // Key-hash outputs: the relay pool refuses any other output type before the size check (F-677).
+    const CScript giant_spk{GetScriptForDestination(WitnessV0KeyHash(GenerateRandomKey().GetPubKey()))};
+    for (auto& out : giant_mtx.vout) out.scriptPubKey = giant_spk;
     ProveTxPow(giant_mtx);
     CTransactionRef giant_ptx = MakeTransactionRef(giant_mtx);
     BOOST_CHECK(GetVirtualTransactionSize(*giant_ptx) > DEFAULT_ANCESTOR_SIZE_LIMIT_KVB * 1000);
@@ -706,36 +727,25 @@ BOOST_AUTO_TEST_CASE(package_witness_swap_tests)
 
     // Transactions with a same-txid-different-witness transaction in the relaypool should be ignored,
     // and the relaypool entry's wtxid returned.
-    CScript witnessScript = CScript() << OP_DROP << OP_TRUE;
-    CScript scriptPubKey = GetScriptForDestination(WitnessV0ScriptHash(witnessScript));
+    // The parent pays a P2WPKH output (the relay pool takes no P2WSH output, F-677); the two
+    // children spend it with two different valid signatures.
+    CKey parent_key = GenerateRandomKey();
+    CScript scriptPubKey = GetScriptForDestination(WitnessV0KeyHash(parent_key.GetPubKey()));
     CTransactionRef ptx_parent = MakeFeelessProvenTx(/*input_tx=*/m_coinbase_txns[0], /*vout=*/0,
                                                      /*signing_key=*/coinbaseKey, /*out_spk=*/scriptPubKey);
 
     // Make two children with the same txid but different witnesses.
-    CScriptWitness witness1;
-    witness1.stack.emplace_back(1);
-    witness1.stack.emplace_back(witnessScript.begin(), witnessScript.end());
-
-    CScriptWitness witness2(witness1);
-    witness2.stack.emplace_back(2);
-    witness2.stack.emplace_back(witnessScript.begin(), witnessScript.end());
-
     CKey child_key = GenerateRandomKey();
     CScript child_locking_script = GetScriptForDestination(WitnessV0KeyHash(child_key.GetPubKey()));
-    CMutableTransaction mtx_child1;
-    mtx_child1.version = 1;
-    mtx_child1.vin.resize(1);
-    mtx_child1.vin[0].prevout.hash = ptx_parent->GetHash();
-    mtx_child1.vin[0].prevout.n = 0;
-    mtx_child1.vin[0].scriptSig = CScript();
-    mtx_child1.vin[0].scriptWitness = witness1;
-    mtx_child1.vout.resize(1);
-    mtx_child1.vout[0].nValue = ptx_parent->vout[0].nValue; // feeless: in == out
-    mtx_child1.vout[0].scriptPubKey = child_locking_script;
+    CMutableTransaction mtx_child1 = CreateValidTransaction(
+        /*input_transactions=*/{ptx_parent}, /*inputs=*/{COutPoint(ptx_parent->GetHash(), 0)},
+        /*input_height=*/0, /*input_signing_keys=*/{parent_key},
+        /*outputs=*/{CTxOut(ptx_parent->vout[0].nValue, child_locking_script)}); // feeless: in == out
     ProveTxPow(mtx_child1); // anchor + proof on the base variant only
 
     CMutableTransaction mtx_child2{mtx_child1};
-    mtx_child2.vin[0].scriptWitness = witness2; // same txid + proof, different wtxid
+    // same txid + proof, different wtxid
+    mtx_child2.vin[0].scriptWitness = ResignedP2WPKHWitness(mtx_child1, 0, parent_key, ptx_parent->vout[0].nValue);
 
     CTransactionRef ptx_child1 = MakeTransactionRef(mtx_child1);
     CTransactionRef ptx_child2 = MakeTransactionRef(mtx_child2);
@@ -818,11 +828,10 @@ BOOST_AUTO_TEST_CASE(package_witness_swap_tests)
     // identical-tx-in-relaypool, same-txid-different-witness-in-relaypool, and new transactions.
     Package package_mixed;
 
-    // Give all the parents anyone-can-spend scripts so we don't have to deal with signing the child.
-    CScript acs_script = CScript() << OP_TRUE;
-    CScript acs_spk = GetScriptForDestination(WitnessV0ScriptHash(acs_script));
-    CScriptWitness acs_witness;
-    acs_witness.stack.emplace_back(acs_script.begin(), acs_script.end());
+    // All the parents pay one P2WPKH key, which signs the child (the relay pool takes no
+    // P2WSH output, F-677).
+    CKey acs_key = GenerateRandomKey();
+    CScript acs_spk = GetScriptForDestination(WitnessV0KeyHash(acs_key.GetPubKey()));
 
     // parent1 will already be in the relaypool
     CTransactionRef ptx_parent1 = MakeFeelessProvenTx(/*input_tx=*/m_coinbase_txns[1], /*vout=*/0,
@@ -831,34 +840,23 @@ BOOST_AUTO_TEST_CASE(package_witness_swap_tests)
     package_mixed.push_back(ptx_parent1);
 
     // parent2 will have a same-txid-different-witness tx already in the relaypool
-    CScript grandparent2_script = CScript() << OP_DROP << OP_TRUE;
-    CScript grandparent2_spk = GetScriptForDestination(WitnessV0ScriptHash(grandparent2_script));
-    CScriptWitness parent2_witness1;
-    parent2_witness1.stack.emplace_back(1);
-    parent2_witness1.stack.emplace_back(grandparent2_script.begin(), grandparent2_script.end());
-    CScriptWitness parent2_witness2;
-    parent2_witness2.stack.emplace_back(2);
-    parent2_witness2.stack.emplace_back(grandparent2_script.begin(), grandparent2_script.end());
+    CKey grandparent2_key = GenerateRandomKey();
+    CScript grandparent2_spk = GetScriptForDestination(WitnessV0KeyHash(grandparent2_key.GetPubKey()));
 
     // Create grandparent2 creating an output with multiple spending paths. Submit to relaypool.
     CTransactionRef ptx_grandparent2 = MakeFeelessProvenTx(/*input_tx=*/m_coinbase_txns[2], /*vout=*/0,
                                                            /*signing_key=*/coinbaseKey, /*out_spk=*/grandparent2_spk);
     BOOST_CHECK(m_node.chainman->ProcessTransaction(ptx_grandparent2).m_result_type == RelayPoolAcceptResult::ResultType::VALID);
 
-    CMutableTransaction mtx_parent2_v1;
-    mtx_parent2_v1.version = 1;
-    mtx_parent2_v1.vin.resize(1);
-    mtx_parent2_v1.vin[0].prevout.hash = ptx_grandparent2->GetHash();
-    mtx_parent2_v1.vin[0].prevout.n = 0;
-    mtx_parent2_v1.vin[0].scriptSig = CScript();
-    mtx_parent2_v1.vin[0].scriptWitness = parent2_witness1;
-    mtx_parent2_v1.vout.resize(1);
-    mtx_parent2_v1.vout[0].nValue = ptx_grandparent2->vout[0].nValue; // feeless: in == out
-    mtx_parent2_v1.vout[0].scriptPubKey = acs_spk;
+    CMutableTransaction mtx_parent2_v1 = CreateValidTransaction(
+        /*input_transactions=*/{ptx_grandparent2}, /*inputs=*/{COutPoint(ptx_grandparent2->GetHash(), 0)},
+        /*input_height=*/0, /*input_signing_keys=*/{grandparent2_key},
+        /*outputs=*/{CTxOut(ptx_grandparent2->vout[0].nValue, acs_spk)}); // feeless: in == out
     ProveTxPow(mtx_parent2_v1); // anchor + proof on the base variant only
 
     CMutableTransaction mtx_parent2_v2{mtx_parent2_v1};
-    mtx_parent2_v2.vin[0].scriptWitness = parent2_witness2; // same txid + proof, different wtxid
+    // same txid + proof, different wtxid
+    mtx_parent2_v2.vin[0].scriptWitness = ResignedP2WPKHWitness(mtx_parent2_v1, 0, grandparent2_key, ptx_grandparent2->vout[0].nValue);
 
     CTransactionRef ptx_parent2_v1 = MakeTransactionRef(mtx_parent2_v1);
     CTransactionRef ptx_parent2_v2 = MakeTransactionRef(mtx_parent2_v2);
@@ -876,15 +874,12 @@ BOOST_AUTO_TEST_CASE(package_witness_swap_tests)
     CKey mixed_grandchild_key = GenerateRandomKey();
     CScript mixed_child_spk = GetScriptForDestination(WitnessV0KeyHash(mixed_grandchild_key.GetPubKey()));
 
-    CMutableTransaction mtx_mixed_child;
-    mtx_mixed_child.vin.emplace_back(COutPoint(ptx_parent1->GetHash(), 0));
-    mtx_mixed_child.vin.emplace_back(COutPoint(ptx_parent2_v1->GetHash(), 0));
-    mtx_mixed_child.vin.emplace_back(COutPoint(ptx_parent3->GetHash(), 0));
-    mtx_mixed_child.vin[0].scriptWitness = acs_witness;
-    mtx_mixed_child.vin[1].scriptWitness = acs_witness;
-    mtx_mixed_child.vin[2].scriptWitness = acs_witness;
     // feeless: in == out (sum of the three parents' outputs).
-    mtx_mixed_child.vout.emplace_back(ptx_parent1->vout[0].nValue + ptx_parent2_v1->vout[0].nValue + ptx_parent3->vout[0].nValue, mixed_child_spk);
+    CMutableTransaction mtx_mixed_child = CreateValidTransaction(
+        /*input_transactions=*/{ptx_parent1, ptx_parent2_v1, ptx_parent3},
+        /*inputs=*/{COutPoint(ptx_parent1->GetHash(), 0), COutPoint(ptx_parent2_v1->GetHash(), 0), COutPoint(ptx_parent3->GetHash(), 0)},
+        /*input_height=*/0, /*input_signing_keys=*/{acs_key},
+        /*outputs=*/{CTxOut(ptx_parent1->vout[0].nValue + ptx_parent2_v1->vout[0].nValue + ptx_parent3->vout[0].nValue, mixed_child_spk)});
     ProveTxPow(mtx_mixed_child);
     CTransactionRef ptx_mixed_child = MakeTransactionRef(mtx_mixed_child);
     package_mixed.push_back(ptx_mixed_child);

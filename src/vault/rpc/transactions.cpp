@@ -47,11 +47,11 @@ static void VaultTxToJSON(const CVault& vault, const CVaultTx& wtx, UniValue& en
             entry.pushKV("unconfirmed_change", text.original);
         }
     }
-    uint256 hash = wtx.GetHash();
+    const Txid& hash = wtx.GetHash();
     entry.pushKV("txid", hash.GetHex());
     entry.pushKV("wtxid", wtx.GetWitnessHash().GetHex());
     UniValue conflicts(UniValue::VARR);
-    for (const uint256& conflict : vault.GetTxConflicts(wtx))
+    for (const Txid& conflict : vault.GetTxConflicts(wtx))
         conflicts.push_back(conflict.GetHex());
     entry.pushKV("vaultconflicts", std::move(conflicts));
     UniValue relaypool_conflicts(UniValue::VARR);
@@ -72,7 +72,7 @@ struct tallyitem
 {
     CAmount nAmount{0};
     int nConf{std::numeric_limits<int>::max()};
-    std::vector<uint256> txids;
+    std::vector<Txid> txids;
     tallyitem() = default;
 };
 
@@ -100,7 +100,7 @@ static UniValue ListReceived(const CVault& vault, const UniValue& params, const 
 
     // Tally
     std::map<CTxDestination, tallyitem> mapTally;
-    for (const std::pair<const uint256, CVaultTx>& pairWtx : vault.mapVault) {
+    for (const std::pair<const Txid, CVaultTx>& pairWtx : vault.mapVault) {
         const CVaultTx& wtx = pairWtx.second;
 
         int nDepth = vault.GetTxDepthInMainChain(wtx);
@@ -163,7 +163,7 @@ static UniValue ListReceived(const CVault& vault, const UniValue& params, const 
             obj.pushKV("label", label);
             UniValue transactions(UniValue::VARR);
             if (it != mapTally.end()) {
-                for (const uint256& _item : (*it).second.txids) {
+                for (const Txid& _item : (*it).second.txids) {
                     transactions.push_back(_item.GetHex());
                 }
             }
@@ -409,8 +409,8 @@ static std::vector<RPCResult> TransactionDescriptionString()
            {RPCResult::Type::NUM_TIME, "time", "The transaction time expressed in " + UNIX_EPOCH_TIME + "."},
            {RPCResult::Type::NUM_TIME, "timereceived", "The time received expressed in " + UNIX_EPOCH_TIME + "."},
            {RPCResult::Type::STR, "comment", /*optional=*/true, "If a comment is associated with the transaction, only present if not empty."},
-           {RPCResult::Type::STR, "agent_allotment", /*optional=*/true, "Only present on a spend this vault co-signed for an agent allotment: the ID of that allotment."},
-           {RPCResult::Type::ARR, "parent_descs", /*optional=*/true, "Only if 'category' is 'received'. List of parent descriptors for the output script of this coin.", {
+           {RPCResult::Type::STR, "agent_allotment", /*optional=*/true, "Only present on an agent allotment spend that an earlier version of this vault signed with the agent: the ID of that allotment."},
+           {RPCResult::Type::ARR, "parent_descs", /*optional=*/true, "Only if 'category' is 'receive'. List of parent descriptors for the output script of this coin.", {
                {RPCResult::Type::STR, "desc", "The descriptor string."},
            }},
            };
@@ -563,8 +563,8 @@ RPCHelpMan listsinceblock()
                 },
                 RPCExamples{
                     HelpExampleCli("listsinceblock", "")
-            + HelpExampleCli("listsinceblock", "\"000000000000000bacf66f7497b7dc45ef753ee9a7d38571037cdb1a57f663ad\" 6")
-            + HelpExampleRpc("listsinceblock", "\"000000000000000bacf66f7497b7dc45ef753ee9a7d38571037cdb1a57f663ad\", 6")
+            + HelpExampleCli("listsinceblock", "\"c9144acae20212e57e9e59f34a681bd25f55d81438001c424ebb95cd4869bcf3\" 6")
+            + HelpExampleRpc("listsinceblock", "\"c9144acae20212e57e9e59f34a681bd25f55d81438001c424ebb95cd4869bcf3\", 6")
                 },
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
@@ -577,6 +577,7 @@ RPCHelpMan listsinceblock()
     vault.BlockUntilSyncedToCurrentChain();
 
     LOCK(vault.cs_vault);
+    EnsureVaultHasProcessedABlock(vault);
 
     std::optional<int> height;    // Height of the specified block or the common ancestor, if the block provided was in a deactivated chain.
     std::optional<int> altheight; // Height of the specified block, even if it's in a deactivated chain.
@@ -612,7 +613,7 @@ RPCHelpMan listsinceblock()
 
     UniValue transactions(UniValue::VARR);
 
-    for (const std::pair<const uint256, CVaultTx>& pairWtx : vault.mapVault) {
+    for (const std::pair<const Txid, CVaultTx>& pairWtx : vault.mapVault) {
         const CVaultTx& tx = pairWtx.second;
 
         if (depth == -1 || abs(vault.GetTxDepthInMainChain(tx)) < depth) {
@@ -685,7 +686,7 @@ RPCHelpMan gettransaction()
                                 {RPCResult::Type::STR, "label", /*optional=*/true, "A comment for the address/transaction, if any"},
                                 {RPCResult::Type::NUM, "vout", "the vout value"},
                                 {RPCResult::Type::BOOL, "abandoned", "'true' if the transaction has been abandoned (inputs are respendable)."},
-                                {RPCResult::Type::ARR, "parent_descs", /*optional=*/true, "Only if 'category' is 'received'. List of parent descriptors for the output script of this coin.", {
+                                {RPCResult::Type::ARR, "parent_descs", /*optional=*/true, "Only if 'category' is 'receive'. List of parent descriptors for the output script of this coin.", {
                                     {RPCResult::Type::STR, "desc", "The descriptor string."},
                                 }},
                             }},
@@ -699,9 +700,9 @@ RPCHelpMan gettransaction()
                     })
                 },
                 RPCExamples{
-                    HelpExampleCli("gettransaction", "\"1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d\"")
-            + HelpExampleCli("gettransaction", "\"1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d\" true")
-            + HelpExampleRpc("gettransaction", "\"1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d\"")
+                    HelpExampleCli("gettransaction", "\"1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48da\"")
+            + HelpExampleCli("gettransaction", "\"1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48da\" true")
+            + HelpExampleRpc("gettransaction", "\"1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48da\"")
                 },
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
@@ -714,7 +715,7 @@ RPCHelpMan gettransaction()
 
     LOCK(pvault->cs_vault);
 
-    uint256 hash(ParseHashV(request.params[0], "txid"));
+    const Txid hash{Txid::FromUint256(ParseHashV(request.params[0], "txid"))};
 
     const isminefilter filter = ISMINE_SPENDABLE;
 
@@ -798,6 +799,7 @@ RPCHelpMan rescanblockchain()
     {
         LOCK(pvault->cs_vault);
         EnsureVaultIsUnlocked(*pvault);
+        EnsureVaultHasProcessedABlock(*pvault);
         int tip_height = pvault->GetLastBlockHeight();
 
         if (!request.params[0].isNull()) {
@@ -812,7 +814,7 @@ RPCHelpMan rescanblockchain()
             if (*stop_height < 0 || *stop_height > tip_height) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid stop_height");
             } else if (*stop_height < start_height) {
-                throw JSONRPCError(RPC_INVALID_PARAMETER, "stop_height must be greater than start_height");
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "stop_height must be greater than or equal to start_height");
             }
         }
 

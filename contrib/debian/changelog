@@ -1,3 +1,15 @@
+quicksilver (1.0.0-1) unstable; urgency=low
+
+  * Quicksilver 1.0: post-quantum slhdsa addresses (SLH-DSA-SHA2-128s) from
+    block 27,000, and no more secp256k1 spending from block 27,288;
+    `migrationplan` and `migrateaddress` move older coins in between. From
+    block 27,000 the block subsidy falls smoothly from 5 Hg to the 1 Hg tail.
+    Agent allotments become single-key post-quantum addresses, and the co-sign
+    flow is removed. Every node must run 1.0 before block 27,000. Ubuntu
+    22.04, Ubuntu 24.04 and Windows x64, from public tag v1.0.0.
+
+ -- The Quicksilver developers <quicksilver.maintainers@gmail.com>  Mon, 14 Dec 2026 00:00:00 +0000
+
 quicksilver (0.1.11-1) unstable; urgency=low
 
   * Quicksilver 0.1.11: the first-run screen now offers Enable Consensus,

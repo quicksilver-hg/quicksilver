@@ -18,6 +18,8 @@ the trigger conditions attached to everything deliberately left out.
 - [Delegated grinding](delegation.md) — decided, scoped out of v1
 - [Who stores the chain](chain-storage.md) — decided; the full chain is the default, pruning is one checkbox away
 - [Vault backup](vault-backup.md) — decided; encrypted history export ships in v1
+- [The post-quantum fork](pq-fork.md) — witness v2 (SLH-DSA) from the fork height, secp256k1 retired at the sunset (F-724)
+- [SLH-DSA key derivation](slhdsa-key-derivation.md) — the vault's post-quantum (witness v2) keys and the `slh()` descriptor (F-724)
 - [Work-based relay](work-based-relay.md)
 - [Vault mining](vault-mining.md)
 - [MAX_MONEY](max-money.md)

@@ -38,6 +38,13 @@ code under other terms, and those terms govern those files:
                                Noto Sans Symbols, (c) 2016 Google LLC,
                                SIL Open Font License 1.1. Subset to U+1F713
                                and renamed; the source has no Reserved Font Name.
+  src/test/data/slhdsa_sha2_128s.json
+                               Test vectors selected from NIST ACVP-Server
+                               (github.com/usnistgov/ACVP-Server); source:
+                               National Institute of Standards and Technology.
+                               Not subject to copyright in the United States;
+                               NIST's notice is kept in the file's first entries,
+                               with the changes made to the selection.
   src/test/fuzz/FuzzedDataProvider.h
                                The LLVM Project, Apache-2.0 with LLVM exception.
 

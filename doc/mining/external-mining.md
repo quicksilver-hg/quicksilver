@@ -132,6 +132,11 @@ afterwards invalidates the cycle.
   `coinbasevalue`; paying exactly `coinbasevalue` claims the full mint allowance.
 - `mintvalue` is the sum of the per-tx mint (`nTxPowMint`) over the template's
   anchor-valid transactions — it grows with the number of included minting txs.
+- From the post-quantum fork height (block 27,000) the coinbase may pay the
+  block reward only to an slhdsa address, or to a data (`OP_RETURN`) output for
+  a miner who claims no reward. A block that pays anything else is invalid.
+  From that height the subsidy starts at 5 Hg and falls smoothly to the 1 Hg
+  tail; the JSON above is a pre-fork example.
 
 ### 5.1 The witness commitment — the node will not fill it in for you
 

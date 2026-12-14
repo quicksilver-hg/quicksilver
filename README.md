@@ -5,10 +5,9 @@ no transaction fees: senders provide verifiable proof-of-work instead, and
 recipients receive the full amount sent.
 
 > [!WARNING]
-> Quicksilver is a pre-1.0 development project. The current 0.1.x series is
-> published for source review, testing, and early network operation. It does
-> not provide a stable API, vault format, consensus contract, upgrade path, or
-> supported binary-release channel.
+> Quicksilver is experimental software on a live network. Back up your vaults.
+> Every node must run 1.0 or later before block 27,000, the post-quantum fork
+> height.
 
 ## What is different
 
@@ -112,7 +111,7 @@ to network selection, peer discovery, and first health checks.
 - [Transaction relay policy](doc/policy/README.md)
 - [Mining integration](doc/mining/README.md)
 - [Founding vault and developer vault](doc/founding-vault-and-developer-vault.md)
-- [0.1.x release notes](doc/release-notes.md)
+- [Release notes](doc/release-notes.md)
 - [Source publication procedure](doc/source-publication.md)
 - [Verifying a binary release](doc/release-verification.md)
 

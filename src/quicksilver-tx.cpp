@@ -58,15 +58,8 @@ static void SetupQuicksilverTxArgs(ArgsManager &argsman)
     argsman.AddArg("nversion=N", "Set TX version to N", ArgsManager::ALLOW_ANY, OptionsCategory::COMMANDS);
     argsman.AddArg("outaddr=VALUE:ADDRESS", "Add address-based output to TX", ArgsManager::ALLOW_ANY, OptionsCategory::COMMANDS);
     argsman.AddArg("outdata=[VALUE:]DATA", "Add data-based output to TX", ArgsManager::ALLOW_ANY, OptionsCategory::COMMANDS);
-    argsman.AddArg("outmultisig=VALUE:REQUIRED:PUBKEYS:PUBKEY1:PUBKEY2:....[:FLAGS]", "Add Pay To n-of-m Multi-sig output to TX. n = REQUIRED, m = PUBKEYS. "
-        "Optionally add the \"W\" flag to produce a P2WSH output. "
-        "Optionally add the \"S\" flag to wrap a non-witness output in P2SH. The flags are mutually exclusive.", ArgsManager::ALLOW_ANY, OptionsCategory::COMMANDS);
-    argsman.AddArg("outpubkey=VALUE:PUBKEY[:FLAGS]", "Add pay-to-pubkey output to TX. "
-        "Optionally add the \"W\" flag to produce a P2WPKH output. "
-        "Optionally add the \"S\" flag to wrap a non-witness output in P2SH. The flags are mutually exclusive.", ArgsManager::ALLOW_ANY, OptionsCategory::COMMANDS);
-    argsman.AddArg("outscript=VALUE:SCRIPT[:FLAGS]", "Add raw script output to TX. "
-        "Optionally add the \"W\" flag to produce a P2WSH output. "
-        "Optionally add the \"S\" flag to wrap a non-witness output in P2SH. The flags are mutually exclusive.", ArgsManager::ALLOW_ANY, OptionsCategory::COMMANDS);
+    argsman.AddArg("outpubkey=VALUE:PUBKEY", "Add a P2WPKH output for PUBKEY to TX.", ArgsManager::ALLOW_ANY, OptionsCategory::COMMANDS);
+    argsman.AddArg("outscript=VALUE:SCRIPT", "Add raw script output to TX.", ArgsManager::ALLOW_ANY, OptionsCategory::COMMANDS);
     argsman.AddArg("sign=SIGHASH-FLAGS", "Add zero or more signatures to transaction. "
         "This command requires JSON registers:"
         "prevtxs=JSON object, "
@@ -233,19 +226,6 @@ static T TrimAndParse(const std::string& int_str, const std::string& err)
     return parsed.value();
 }
 
-// S0043-A-02: an output's FLAGS field is empty, W or S. Any other character, or a
-// repeated one, is refused rather than ignored; W with S keeps its own error below.
-static void ParseOutputFlags(const std::string& flags, bool& segwit, bool& script_hash)
-{
-    segwit = false;
-    script_hash = false;
-    for (const char c : flags) {
-        bool& flag = c == 'W' ? segwit : script_hash;
-        if ((c != 'W' && c != 'S') || flag) throw std::runtime_error("invalid TX output flags '" + flags + "'");
-        flag = true;
-    }
-}
-
 static void MutateTxAddInput(CMutableTransaction& tx, const std::string& strInput)
 {
     std::vector<std::string> vStrInputParts = SplitString(strInput, ':');
@@ -306,12 +286,14 @@ static void MutateTxAddOutAddr(CMutableTransaction& tx, const std::string& strIn
     tx.vout.push_back(txout);
 }
 
+// F-677: the output is always P2WPKH. The pay-to-pubkey default and the FLAGS field were removed:
+// from the post-quantum fork no node relays a bare pubkey output.
 static void MutateTxAddOutPubKey(CMutableTransaction& tx, const std::string& strInput)
 {
-    // Separate into VALUE:PUBKEY[:FLAGS]
+    // Separate into VALUE:PUBKEY
     std::vector<std::string> vStrInputParts = SplitString(strInput, ':');
 
-    if (vStrInputParts.size() < 2 || vStrInputParts.size() > 3)
+    if (vStrInputParts.size() != 2)
         throw std::runtime_error("TX output missing or too many separators");
 
     // Extract and validate VALUE
@@ -321,108 +303,12 @@ static void MutateTxAddOutPubKey(CMutableTransaction& tx, const std::string& str
     CPubKey pubkey(ParseHex(vStrInputParts[1]));
     if (!pubkey.IsFullyValid())
         throw std::runtime_error("invalid TX output pubkey");
-    CScript scriptPubKey = GetScriptForRawPubKey(pubkey);
-
-    // Extract and validate FLAGS
-    bool bSegWit = false;
-    bool bScriptHash = false;
-    if (vStrInputParts.size() == 3) {
-        ParseOutputFlags(vStrInputParts[2], bSegWit, bScriptHash);
-    }
-
-    if (bSegWit && bScriptHash) {
-        throw std::runtime_error("W and S output flags cannot be combined");
-    }
-
-    if (bSegWit) {
-        if (!pubkey.IsCompressed()) {
-            throw std::runtime_error("Uncompressed pubkeys are not useable for witness outputs");
-        }
-        // Build a P2WPKH script
-        scriptPubKey = GetScriptForDestination(WitnessV0KeyHash(pubkey));
-    }
-    if (bScriptHash) {
-        // Get the ID for the script, and then construct a P2SH destination for it.
-        scriptPubKey = GetScriptForDestination(ScriptHash(scriptPubKey));
+    if (!pubkey.IsCompressed()) {
+        throw std::runtime_error("Uncompressed pubkeys are not useable for witness outputs");
     }
 
     // construct TxOut, append to transaction output list
-    CTxOut txout(value, scriptPubKey);
-    tx.vout.push_back(txout);
-}
-
-static void MutateTxAddOutMultiSig(CMutableTransaction& tx, const std::string& strInput)
-{
-    // Separate into VALUE:REQUIRED:NUMKEYS:PUBKEY1:PUBKEY2:....[:FLAGS]
-    std::vector<std::string> vStrInputParts = SplitString(strInput, ':');
-
-    // Check that there are enough parameters
-    if (vStrInputParts.size()<3)
-        throw std::runtime_error("Not enough multisig parameters");
-
-    // Extract and validate VALUE
-    CAmount value = ExtractAndValidateValue(vStrInputParts[0]);
-
-    // Extract REQUIRED
-    const uint32_t required{TrimAndParse<uint32_t>(vStrInputParts.at(1), "invalid multisig required number")};
-
-    // Extract NUMKEYS
-    const uint32_t numkeys{TrimAndParse<uint32_t>(vStrInputParts.at(2), "invalid multisig total number")};
-
-    // Validate there are the correct number of pubkeys
-    if (vStrInputParts.size() < numkeys + 3)
-        throw std::runtime_error("incorrect number of multisig pubkeys");
-
-    if (required < 1 || required > MAX_PUBKEYS_PER_MULTISIG || numkeys < 1 || numkeys > MAX_PUBKEYS_PER_MULTISIG || numkeys < required)
-        throw std::runtime_error("multisig parameter mismatch. Required " \
-                            + ToString(required) + " of " + ToString(numkeys) + "signatures.");
-
-    // extract and validate PUBKEYs
-    std::vector<CPubKey> pubkeys;
-    for(int pos = 1; pos <= int(numkeys); pos++) {
-        CPubKey pubkey(ParseHex(vStrInputParts[pos + 2]));
-        if (!pubkey.IsFullyValid())
-            throw std::runtime_error("invalid TX output pubkey");
-        pubkeys.push_back(pubkey);
-    }
-
-    // Extract FLAGS
-    bool bSegWit = false;
-    bool bScriptHash = false;
-    if (vStrInputParts.size() == numkeys + 4) {
-        ParseOutputFlags(vStrInputParts.back(), bSegWit, bScriptHash);
-    }
-    else if (vStrInputParts.size() > numkeys + 4) {
-        // Validate that there were no more parameters passed
-        throw std::runtime_error("Too many parameters");
-    }
-
-    if (bSegWit && bScriptHash) {
-        throw std::runtime_error("W and S output flags cannot be combined");
-    }
-
-    CScript scriptPubKey = GetScriptForMultisig(required, pubkeys);
-
-    if (bSegWit) {
-        for (const CPubKey& pubkey : pubkeys) {
-            if (!pubkey.IsCompressed()) {
-                throw std::runtime_error("Uncompressed pubkeys are not useable for witness outputs");
-            }
-        }
-        // Build a P2WSH with the multisig script
-        scriptPubKey = GetScriptForDestination(WitnessV0ScriptHash(scriptPubKey));
-    }
-    if (bScriptHash) {
-        if (scriptPubKey.size() > MAX_SCRIPT_ELEMENT_SIZE) {
-            throw std::runtime_error(strprintf(
-                        "redeemScript exceeds size limit: %d > %d", scriptPubKey.size(), MAX_SCRIPT_ELEMENT_SIZE));
-        }
-        // Get the ID for the script, and then construct a P2SH destination for it.
-        scriptPubKey = GetScriptForDestination(ScriptHash(scriptPubKey));
-    }
-
-    // construct TxOut, append to transaction output list
-    CTxOut txout(value, scriptPubKey);
+    CTxOut txout(value, GetScriptForDestination(WitnessV0KeyHash(pubkey)));
     tx.vout.push_back(txout);
 }
 
@@ -458,11 +344,11 @@ static void MutateTxAddOutData(CMutableTransaction& tx, const std::string& strIn
 
 static void MutateTxAddOutScript(CMutableTransaction& tx, const std::string& strInput)
 {
-    // separate VALUE:SCRIPT[:FLAGS]
+    // separate VALUE:SCRIPT
     std::vector<std::string> vStrInputParts = SplitString(strInput, ':');
     if (vStrInputParts.size() < 2)
         throw std::runtime_error("TX output missing separator");
-    if (vStrInputParts.size() > 3)
+    if (vStrInputParts.size() > 2)
         throw std::runtime_error("Too many parameters");
 
     // Extract and validate VALUE
@@ -472,31 +358,9 @@ static void MutateTxAddOutScript(CMutableTransaction& tx, const std::string& str
     const std::string& strScript = vStrInputParts[1];
     CScript scriptPubKey = ParseScript(strScript);
 
-    // Extract FLAGS
-    bool bSegWit = false;
-    bool bScriptHash = false;
-    if (vStrInputParts.size() == 3) {
-        ParseOutputFlags(vStrInputParts.back(), bSegWit, bScriptHash);
-    }
-
-    if (bSegWit && bScriptHash) {
-        throw std::runtime_error("W and S output flags cannot be combined");
-    }
-
     if (scriptPubKey.size() > MAX_SCRIPT_SIZE) {
         throw std::runtime_error(strprintf(
                     "script exceeds size limit: %d > %d", scriptPubKey.size(), MAX_SCRIPT_SIZE));
-    }
-
-    if (bSegWit) {
-        scriptPubKey = GetScriptForDestination(WitnessV0ScriptHash(scriptPubKey));
-    }
-    if (bScriptHash) {
-        if (scriptPubKey.size() > MAX_SCRIPT_ELEMENT_SIZE) {
-            throw std::runtime_error(strprintf(
-                        "redeemScript exceeds size limit: %d > %d", scriptPubKey.size(), MAX_SCRIPT_ELEMENT_SIZE));
-        }
-        scriptPubKey = GetScriptForDestination(ScriptHash(scriptPubKey));
     }
 
     // construct TxOut, append to transaction output list
@@ -752,9 +616,6 @@ static void MutateTx(CMutableTransaction& tx, const std::string& command,
     else if (command == "outpubkey") {
         ecc.reset(new ECC_Context());
         MutateTxAddOutPubKey(tx, commandVal);
-    } else if (command == "outmultisig") {
-        ecc.reset(new ECC_Context());
-        MutateTxAddOutMultiSig(tx, commandVal);
     } else if (command == "outscript")
         MutateTxAddOutScript(tx, commandVal);
     else if (command == "outdata")

@@ -18,6 +18,7 @@
 class ClientModel;
 class OptionsModel;
 class GpuDeviceList;
+class TorSetupAdvice;
 
 QT_BEGIN_NAMESPACE
 class QDataWidgetMapper;
@@ -105,6 +106,9 @@ Q_SIGNALS:
     void consensusOptInRequested();
 
 private:
+    //! Size the dialog to its tallest tab's contents, within the screen. grow_only
+    //! never shrinks it, for contents that arrive after it shows.
+    void fitToContents(bool grow_only);
     void applyConsensusChoice();
     bool savedConsensusEnabled() const;
     Ui::OptionsDialog *ui;
@@ -113,6 +117,7 @@ private:
     QDataWidgetMapper* mapper{nullptr};
     QProcess* m_gpu_solver_probe{nullptr};
     GpuDeviceList* m_gpu_device_list{nullptr};
+    TorSetupAdvice* m_tor_setup_advice{nullptr};
     std::optional<cuckatoo::GpuDiscovery> m_gpu_discovery;
     bool m_proxy_valid{true};
     QLabel* m_gpu_choice_hint{nullptr};

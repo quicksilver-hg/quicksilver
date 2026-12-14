@@ -9,12 +9,14 @@
 #include <chainparamsbase.h>
 #include <clientversion.h>
 #include <common/args.h>
+#include <common/lockedmemory.h>
 #include <common/system.h>
 #include <compat/compat.h>
 #include <key.h>
 #include <logging.h>
 #include <pubkey.h>
 #include <random.h>
+#include <support/lockedpool.h>
 #include <tinyformat.h>
 #include <util/exception.h>
 #include <util/translation.h>
@@ -125,6 +127,9 @@ MAIN_FUNCTION
         PrintExceptionContinue(nullptr, "VaultAppInit()");
         return EXIT_FAILURE;
     }
+    // F-622: vault keys and passphrases live in the locked pool; say so once if
+    // the OS would not lock it.
+    common::PrintLockedMemoryFailure(LockedPoolManager::Instance(), std::cerr);
 
     const auto command = args.GetCommand();
     if (!command) {

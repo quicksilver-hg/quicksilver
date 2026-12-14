@@ -750,7 +750,7 @@ BOOST_AUTO_TEST_CASE(quicksilver_main_trust_anchor_is_pinned)
     const auto main = CreateChainParams(*m_node.args, ChainType::MAIN);
     const auto& anchors = main->TrustAnchors();
     // Exact values, re-pinned every release.
-    BOOST_REQUIRE_EQUAL(anchors.size(), 3U);
+    BOOST_REQUIRE_EQUAL(anchors.size(), 4U);
     BOOST_CHECK_EQUAL(anchors[0].height, 17000);
     BOOST_CHECK_EQUAL(anchors[0].hash.ToString(), "ff79c0ed2df2c3156141aeb0fe507a0d616218fe5eef55d694fd172ac38c439e");
     BOOST_CHECK_EQUAL(anchors[0].chain_work.ToString(), "0000000000000000000000000000000000000000000000000000000000020553");
@@ -760,6 +760,9 @@ BOOST_AUTO_TEST_CASE(quicksilver_main_trust_anchor_is_pinned)
     BOOST_CHECK_EQUAL(anchors[2].height, 21100);
     BOOST_CHECK_EQUAL(anchors[2].hash.ToString(), "5471da680201a4458b194a5ca4a178c8fa053cb3301f8d2a8980deada4fa1b05");
     BOOST_CHECK_EQUAL(anchors[2].chain_work.ToString(), "000000000000000000000000000000000000000000000000000000000002a43e");
+    BOOST_CHECK_EQUAL(anchors[3].height, 24600);
+    BOOST_CHECK_EQUAL(anchors[3].hash.ToString(), "463d380ee1e585ff93c216bab51e0c3b02027dc50aee4b3fef586e2a1c047202");
+    BOOST_CHECK_EQUAL(anchors[3].chain_work.ToString(), "00000000000000000000000000000000000000000000000000000000000320ef");
     BOOST_CHECK_EQUAL(main->GetConsensus().defaultAssumeValid, anchors.back().hash);
     BOOST_CHECK_EQUAL(main->GetConsensus().nMinimumChainWork, anchors.back().chain_work);
 }

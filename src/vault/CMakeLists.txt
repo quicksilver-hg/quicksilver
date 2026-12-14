@@ -15,11 +15,13 @@ add_library(quicksilver_vault STATIC EXCLUDE_FROM_ALL
   dump.cpp
   interfaces.cpp
   load.cpp
+  migration.cpp
   receive.cpp
   rpc/addresses.cpp
   rpc/backup.cpp
   rpc/coins.cpp
   rpc/encrypt.cpp
+  rpc/migration.cpp
   rpc/signmessage.cpp
   rpc/spend.cpp
   rpc/transactions.cpp

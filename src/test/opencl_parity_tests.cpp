@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cuckatoo { bool Solve19Bytes(const unsigned char*, size_t, uint32_t, uint32_t, Cycle&, uint32_t&, const SolverProgressCallback&, const SolverCancelCallback&); }
@@ -32,9 +33,9 @@ bool ParseSolution(const std::string& out, uint32_t& nonce, cuckatoo::Cycle& cyc
     return true;
 }
 struct ChildResult { int exit_code; bool timed_out; std::string out; };
-ChildResult RunWithDeadline(const std::vector<std::string>& args, std::chrono::milliseconds timeout)
+ChildResult RunWithDeadline(const std::vector<std::string>& args, std::chrono::milliseconds timeout, std::string input = {})
 {
-    auto child = util::ContainedChild::Spawn(args, util::ChildStdout::kPipe);
+    auto child = util::ContainedChild::Spawn(args, util::ChildStdout::kPipe, util::SpawnFault::kNone, std::move(input));
     BOOST_REQUIRE(child);
     std::string out;
     char buf[4096];
@@ -79,8 +80,8 @@ BOOST_AUTO_TEST_CASE(matches_cpu_solver_e19, *boost::unit_test::precondition(ope
         std::vector<unsigned char> pre(84); for (size_t i = 0; i < pre.size(); ++i) pre[i] = static_cast<unsigned char>(seed * 31 + i);
         cuckatoo::Cycle cpu{}; uint32_t cpu_nonce{0};
         const bool cpu_found = cuckatoo::Solve19Bytes(pre.data(), pre.size(), 0, kWindow, cpu, cpu_nonce, {}, {});
-        const auto result = RunWithDeadline({QSGPUSOLVE_OPENCL_E19_PATH, "--device", device, "19", Hex(pre), "0", Dec(kWindow)},
-                                            std::chrono::seconds{120});
+        const auto result = RunWithDeadline({QSGPUSOLVE_OPENCL_E19_PATH, "--device", device, "19", "0", Dec(kWindow)},
+                                            std::chrono::seconds{120}, Hex(pre) + "\n");
         BOOST_REQUIRE(!result.timed_out);
         BOOST_REQUIRE_EQUAL(result.exit_code, 0);
         cuckatoo::Cycle gpu{}; uint32_t gpu_nonce{0}; const bool gpu_found = ParseSolution(result.out, gpu_nonce, gpu);

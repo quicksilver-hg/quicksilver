@@ -47,7 +47,7 @@
         <item row="6" column="0">
          <widget class="QLabel" name="label_3">
           <property name="toolTip">
-           <string>An optional note to attach to the address request. The note stays local and is not sent over the Quicksilver network.</string>
+           <string>An optional note to attach to the address request. The note is written into the request, so whoever opens the request can read it.</string>
           </property>
           <property name="text">
            <string>&amp;Message</string>

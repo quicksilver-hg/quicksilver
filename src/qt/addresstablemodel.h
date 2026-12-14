@@ -50,7 +50,8 @@ public:
         INVALID_ADDRESS,        /**< Unparseable address */
         DUPLICATE_ADDRESS,      /**< Address already in address book */
         VAULT_UNLOCK_FAILURE,  /**< Vault could not be unlocked to create new receiving address */
-        KEY_GENERATION_FAILURE  /**< Generating a new public key for a receiving address failed */
+        KEY_GENERATION_FAILURE, /**< Generating a new public key for a receiving address failed */
+        VAULT_WRITE_FAILURE     /**< The vault did not save the change to its address book */
     };
 
     static const QString Send;      /**< Specifies send address */

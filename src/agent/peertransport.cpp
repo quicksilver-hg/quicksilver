@@ -10,10 +10,12 @@
 #include <clientversion.h>
 #include <common/system.h>
 #include <compat/compat.h>
+#include <consensus/merkle.h>
 #include <hash.h>
 #include <netbase.h>
 #include <netmessagemaker.h>
 #include <node/protocol_version.h>
+#include <primitives/block.h>
 #include <protocol.h>
 #include <random.h>
 #include <streams.h>
@@ -32,6 +34,7 @@
 #include <memory>
 #include <optional>
 #include <limits>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -336,6 +339,69 @@ PeerTransactionRelayResult RelayTransactionOnSocket(const Sock& sock,
     }
     result.error = "peer did not acknowledge the transaction within the timeout";
     return result;
+}
+
+//! Blocks asked for in one getdata. Each may be up to MAX_PROTOCOL_MESSAGE_LENGTH, so
+//! a small batch keeps the peer's send buffer, not the agent, the limit.
+static constexpr size_t MAX_AGENT_BLOCK_BATCH{16};
+//! Messages other than the blocks asked for (inv, addr, ping, ...) tolerated per batch.
+static constexpr int MAX_AGENT_BLOCK_BATCH_OTHER_MESSAGES{1000};
+
+util::Result<void> FetchBlocksOnSocket(const Sock& sock,
+                                       const std::vector<uint256>& hashes,
+                                       std::chrono::milliseconds timeout,
+                                       const std::function<void(const CBlock&)>& on_block)
+{
+    for (size_t start{0}; start < hashes.size(); start += MAX_AGENT_BLOCK_BATCH) {
+        const size_t end{std::min(hashes.size(), start + MAX_AGENT_BLOCK_BATCH)};
+        std::vector<CInv> request;
+        std::set<uint256> outstanding;
+        for (size_t i{start}; i < end; ++i) {
+            if (outstanding.insert(hashes[i]).second) request.emplace_back(MSG_WITNESS_BLOCK, hashes[i]);
+        }
+        auto sent{SendWireMessage(sock, NetMsg::Make(NetMsgType::GETDATA, request), timeout)};
+        if (!sent) return util::Error{util::ErrorString(sent)};
+
+        int other_messages{0};
+        while (!outstanding.empty()) {
+            auto message{ReceiveWireMessage(sock, timeout)};
+            if (!message) return util::Error{util::ErrorString(message)};
+            if (message->m_type == NetMsgType::BLOCK) {
+                CBlock block;
+                try {
+                    DataStream stream{MakeByteSpan(message->data)};
+                    stream >> TX_WITH_WITNESS(block);
+                } catch (const std::ios_base::failure&) {
+                    return util::Error{Untranslated("peer sent a malformed block")};
+                }
+                const uint256 hash{block.GetHash()};
+                if (!outstanding.contains(hash)) {
+                    return util::Error{Untranslated(strprintf("peer sent block %s, which was not requested", hash.ToString()))};
+                }
+                bool mutated{false};
+                if (BlockMerkleRoot(block, &mutated) != block.hashMerkleRoot || mutated) {
+                    return util::Error{Untranslated(strprintf("peer sent block %s with transactions its header does not commit to", hash.ToString()))};
+                }
+                on_block(block);
+                outstanding.erase(hash);
+                continue;
+            }
+            if (message->m_type == NetMsgType::NOTFOUND) {
+                return util::Error{Untranslated("peer does not have a requested block")};
+            }
+            if (message->m_type == NetMsgType::PING && message->data.size() == sizeof(uint64_t)) {
+                CSerializedNetMsg pong;
+                pong.m_type = NetMsgType::PONG;
+                pong.data = message->data;
+                auto sent_pong{SendWireMessage(sock, pong, timeout)};
+                if (!sent_pong) return util::Error{util::ErrorString(sent_pong)};
+            }
+            if (++other_messages > MAX_AGENT_BLOCK_BATCH_OTHER_MESSAGES) {
+                return util::Error{Untranslated("peer sent too many other messages before the requested blocks")};
+            }
+        }
+    }
+    return {};
 }
 
 PeerTransactionRelayResult SendTransactionToOnePeer(const CService& peer,

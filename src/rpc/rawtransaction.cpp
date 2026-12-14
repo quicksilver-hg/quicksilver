@@ -314,10 +314,11 @@ static RPCHelpMan getrawtransaction()
     const NodeContext& node = EnsureAnyNodeContext(request.context);
     ChainstateManager& chainman = EnsureChainman(node);
 
-    uint256 hash = ParseHashV(request.params[0], "parameter 1");
+    const Txid hash{Txid::FromUint256(ParseHashV(request.params[0], "parameter 1"))};
     const CBlockIndex* blockindex = nullptr;
 
-    if (hash == chainman.GetParams().GenesisBlock().hashMerkleRoot) {
+    // The genesis block has a single transaction, so its merkle root is that coinbase's txid.
+    if (hash.ToUint256() == chainman.GetParams().GenesisBlock().hashMerkleRoot) {
         // Special exception for the genesis block coinbase transaction
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "The genesis block coinbase is not considered an ordinary transaction and cannot be retrieved");
     }
@@ -533,7 +534,7 @@ static RPCHelpMan decodescript()
         case TxoutType::WITNESS_V0_KEYHASH:
         case TxoutType::WITNESS_V0_SCRIPTHASH:
         case TxoutType::WITNESS_V1_TAPROOT:
-        case TxoutType::ANCHOR:
+        case TxoutType::WITNESS_V2_SLHDSA:
             // Should not be wrapped
             return false;
         } // no default case, so the compiler can warn about missing cases
@@ -575,7 +576,7 @@ static RPCHelpMan decodescript()
             case TxoutType::WITNESS_V0_KEYHASH:
             case TxoutType::WITNESS_V0_SCRIPTHASH:
             case TxoutType::WITNESS_V1_TAPROOT:
-            case TxoutType::ANCHOR:
+            case TxoutType::WITNESS_V2_SLHDSA:
                 // Should not be wrapped
                 return false;
             } // no default case, so the compiler can warn about missing cases
@@ -868,6 +869,7 @@ const RPCResult decodepsqt_inputs{
                 {RPCResult::Type::STR, "hash", "The hash and preimage that corresponds to it."},
             }},
             {RPCResult::Type::STR_HEX, "taproot_key_path_sig", /*optional=*/ true, "hex-encoded signature for the Taproot key path spend"},
+            {RPCResult::Type::STR_HEX, "slhdsa_sig", /*optional=*/ true, "hex-encoded witness v2 (SLH-DSA) signature"},
             {RPCResult::Type::ARR, "taproot_script_path_sigs", /*optional=*/ true, "",
             {
                 {RPCResult::Type::OBJ, "signature", /*optional=*/ true, "The signature for the pubkey and leaf hash combination",
@@ -1210,6 +1212,9 @@ static RPCHelpMan decodepsqt()
         // Taproot key path signature
         if (!input.m_tap_key_sig.empty()) {
             in.pushKV("taproot_key_path_sig", HexStr(input.m_tap_key_sig));
+        }
+        if (!input.m_slhdsa_sig.empty()) {
+            in.pushKV("slhdsa_sig", HexStr(input.m_slhdsa_sig));
         }
 
         // Taproot script path signatures

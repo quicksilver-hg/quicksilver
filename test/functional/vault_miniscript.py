@@ -9,7 +9,10 @@ from test_framework.descriptors import descsum_create
 from test_framework.psqt import PSQT, PSQT_IN_SHA256
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.txpow import prove_raw_tx_pow
-from test_framework.util import assert_equal
+from test_framework.address import address_to_scriptpubkey
+from test_framework.messages import COIN
+from test_framework.util import assert_equal, assert_raises_rpc_error
+from test_framework.vault import MiniVault
 
 
 TPRVS = [
@@ -217,6 +220,30 @@ class VaultMiniscriptTest(QuicksilverTestFramework):
         self.skip_if_no_vault()
         self.skip_if_no_sqlite()
 
+    def fund(self, addr, amount):
+        """Mine a coin of amount (in Hg) at addr. The vault pays no P2WSH or Taproot address and
+        the relay pool takes no such output (F-677), so the coin is mined directly. Returns the txid."""
+        tx = self.minivault.create_to(scriptPubKey=address_to_scriptpubkey(addr), amount=int(amount * COIN))
+        self.generateblock(self.nodes[0], self.funder.getnewaddress(), [tx["hex"]])
+        self.minivault.scan_tx(self.nodes[0].decoderawtransaction(tx["hex"]))
+        return tx["txid"]
+
+    def new_address(self, vault, desc, index):
+        """The vault's next address for desc; for Taproot and P2WSH, which the vault no longer hands
+        out (F-677), the address the descriptor derives at index."""
+        derive_range = [index, index] if self.funder.getdescriptorinfo(desc)["isrange"] else None
+        derived = self.funder.deriveaddresses(desc, derive_range)[0]
+        if desc.startswith("tr("):
+            assert_raises_rpc_error(-12, "Error: bech32m addresses cannot be created.", vault.getnewaddress, address_type="bech32m")
+            return derived
+        if len(address_to_scriptpubkey(derived)) == 22:  # P2WPKH: still handed out
+            return vault.getnewaddress(address_type="bech32")
+        # A refusal uses up no index: it names the address at the descriptor's next_index.
+        next_index = next(d["next_index"] for d in vault.listdescriptors()["descriptors"] if d["active"] and not d["internal"] and d["desc"].startswith("wsh("))
+        first = self.funder.deriveaddresses(desc, [next_index, next_index] if derive_range else None)[0]
+        assert_raises_rpc_error(-12, f"Error: Only base58, bech32 and slhdsa addresses are accepted. {first} is not one.", vault.getnewaddress, address_type="bech32")
+        return derived
+
     def tracking_vault_test(self, desc):
         self.log.info(f"Importing descriptor '{desc}'")
         desc = descsum_create(f"{desc}")
@@ -233,19 +260,18 @@ class VaultMiniscriptTest(QuicksilverTestFramework):
         )[0]["success"]
 
         self.log.info("Testing we derive new addresses for it")
-        addr_type = "bech32m" if desc.startswith("tr(") else "bech32"
         assert_equal(
-            self.ms_wo_vault.getnewaddress(address_type=addr_type),
+            self.new_address(self.ms_wo_vault, desc, 0),
             self.funder.deriveaddresses(desc, 0)[0],
         )
         assert_equal(
-            self.ms_wo_vault.getnewaddress(address_type=addr_type),
+            self.new_address(self.ms_wo_vault, desc, 1),
             self.funder.deriveaddresses(desc, 1)[1],
         )
 
         self.log.info("Testing we detect funds sent to one of them")
-        addr = self.ms_wo_vault.getnewaddress()
-        txid = self.funder.sendtoaddress(addr, 0.01)
+        addr = self.new_address(self.ms_wo_vault, desc, 2)
+        txid = self.fund(addr, 0.01)
         self.wait_until(
             lambda: len(self.ms_wo_vault.listunspent(minconf=0, addresses=[addr])) == 1
         )
@@ -272,11 +298,8 @@ class VaultMiniscriptTest(QuicksilverTestFramework):
         assert res[0]["success"], res
 
         self.log.info("Generating an address for it and testing it detects funds")
-        addr_type = "bech32m" if is_taproot else "bech32"
-        addr = self.ms_sig_vault.getnewaddress(address_type=addr_type)
-        txid = self.funder.sendtoaddress(addr, 0.01)
-        self.wait_until(lambda: txid in self.funder.getrawrelaypool())
-        self.funder.generatetoaddress(1, self.funder.getnewaddress())
+        addr = self.new_address(self.ms_sig_vault, desc, 0)
+        txid = self.fund(addr, 0.01)
         utxo = self.ms_sig_vault.listunspent(addresses=[addr])[0]
         assert txid == utxo["txid"] and utxo["solvable"]
 
@@ -328,6 +351,7 @@ class VaultMiniscriptTest(QuicksilverTestFramework):
     def run_test(self):
         self.log.info("Making a vault")
         self.funder = self.nodes[0].get_vault_rpc(self.default_vault_name)
+        self.minivault = MiniVault(self.nodes[0])
         self.nodes[0].createvault(
             vault_name="ms_wo", disable_private_keys=True
         )

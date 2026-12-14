@@ -1,17 +1,14 @@
-Quicksilver 0.1.x release notes
-===============================
+Quicksilver release notes
+=========================
 
-These notes describe the public pre-1.0 Quicksilver source series. The 0.1.x
-series is intended for source builds, review, testing, and early network
-bring-up; it is not a stable release series.
+These notes describe each Quicksilver release, newest first.
 
 Release status
 ==============
 
-- This repository is a public pre-1.0 development source tree.
-- The 0.1.x version line identifies development snapshots, not a stable API,
-  vault, consensus, or packaging contract.
-- From 0.1.1, tagged releases are published as signed binaries (Ubuntu
+- 1.0 is the first release that is not a test release. The 0.1.x releases
+  before it were test releases.
+- Tagged releases are published as signed binaries (Ubuntu
   packages and a Windows installer) on the repository's Releases page. Verify
   them as described in [release-verification.md](release-verification.md),
   which also gives the release signing key. There is no update-notification
@@ -22,17 +19,19 @@ Release status
 How to upgrade
 ==============
 
-No stable upgrade path is promised for 0.1.x development snapshots. Before
-moving between snapshots, stop Quicksilver cleanly, back up vaults and
-configuration, and review the changed consensus, vault, RPC, and data-directory
-notes in the target source tree.
+Run 1.0 before block 27,000, the post-quantum fork height. A node older than
+1.0 does not check the post-quantum rules, and the blocks an older miner makes
+from that height are invalid. To upgrade, stop Quicksilver cleanly, back up
+your vaults, then install 1.0 over the earlier release. Vaults, configuration
+and the data directory carry over; no reindex is needed.
 
 Compatibility
 =============
 
 GitHub Actions workflows run for repository pushes and pull requests. Source
-builds are expected to follow the platform build notes in `doc/build-*.md`, but
-0.1.x does not yet promise a stable supported-platform matrix.
+builds are expected to follow the platform build notes in `doc/build-*.md`.
+Release binaries are built for Ubuntu 22.04 and 24.04 and for 64-bit Windows.
+macOS is not supported.
 
 Notable changes
 ===============
@@ -48,6 +47,110 @@ Notable changes
 - An onion fixed seed on `main` and `publictest`, and no DNS seeds at all. A
   node that cannot reach Tor needs an explicit peer configured with `-addnode`,
   `-connect`, or `-seednode`; see `doc/bootstrapping.md`.
+
+Changes in 1.0
+==============
+
+- From the post-quantum fork height (block 27,000), new addresses and change
+  are `slhdsa` addresses: witness version 2, signed with SLH-DSA-SHA2-128s
+  (FIPS 205), a post-quantum signature scheme. The keys derive from the
+  vault's existing seed, so a backup made before 1.0 restores them and no new
+  backup is needed. A transfer from an slhdsa address is larger (a 7,856-byte
+  signature per input) and signing takes about 0.7 seconds per input on a
+  2012-era desktop processor. Before the fork height, slhdsa addresses are
+  refused.
+- From the secp256k1 sunset height (block 27,288), a coin whose spend needs a
+  secp256k1 signature can no longer move: this covers every base58, bech32 and
+  bech32m address. Move such coins to an slhdsa address between the fork
+  height and the sunset height. Run `migrationplan` to see which addresses
+  still hold such coins and how long moving each would take, then
+  `migrateaddress` once per address; it returns signed transactions to submit
+  with `sendrawtransaction`.
+- New RPCs `migrationplan` and `migrateaddress` move coins from secp256k1
+  addresses to slhdsa addresses between the fork height and the sunset height,
+  one whole address at a time.
+- From the fork height the miner pays the block reward only to an slhdsa
+  address, or to a data output for a miner who claims no reward. A block that
+  pays anything else is invalid. The desktop picks an slhdsa payout address on
+  its own.
+- From the post-quantum fork height a block may create only slhdsa outputs and
+  data (`OP_RETURN`) outputs. The vault, the desktop and the agent make and pay
+  only slhdsa addresses, and the address-type settings are ignored. Coins at
+  older addresses can still be spent, into slhdsa addresses, until the
+  secp256k1 sunset height.
+- From the fork height the block subsidy follows curve I: it falls smoothly
+  from 5 Hg at the fork to the 1 Hg tail at block 1,051,920, and is never
+  above the earlier linear schedule.
+- A new vault no longer gets a Taproot (`tr()`) descriptor, and change no
+  longer becomes Taproot to match a Taproot recipient. Existing vaults keep
+  their Taproot descriptors, and one can still be added explicitly. Taproot
+  puts the public key on the chain.
+- A vault whose only receiving descriptor is Taproot (`tr()`) can no longer
+  make change, so it cannot send. Add an slhdsa descriptor first with
+  `importdescriptors`. (A vault that also has the standard bech32 descriptor
+  gets one on its own when it is loaded or unlocked.)
+- The pre-1.0 releases (0.1.1 to 0.1.11) were test releases. Their release
+  pages are removed; their tags remain, and `doc/release-notes.md` keeps their
+  notes.
+- An agent allotment is now a single-key post-quantum address, `slh(A)`. The
+  vault makes A from fresh random bytes, keeps a copy, and gives A to the
+  agent, which spends alone. The vault takes unspent funds back with a
+  coin-control send. The agent enforces the funding and daily limits itself;
+  nothing on the chain or in the vault does, so what you fund is what is at
+  risk if the agent's computer is compromised. An allotment can be created
+  only from the post-quantum fork height. Outputs paid to an allotment are
+  locked when they arrive.
+- The co-sign flow is removed: the Agents page's spend request panel (Review,
+  Co-sign and broadcast, Refuse), the Stop button, and the `quicksilver-agent`
+  commands `signbundle` and `checkbundle`. `spend` replaces `signbundle`: it
+  prints the signed, proved transaction as `transaction_hex` for `sendtxpeer`.
+  The agent refuses a co-sign bundle.
+- A `tr(V,multi_a(2,A,C))` allotment made by 0.1.2 to 0.1.11 still loads, and
+  the Agents page marks it as made for the co-sign flow. Take its coins back
+  with a coin-control send.
+- Vault passphrases are now protected by a key derivation about ten times
+  stronger. A vault you already have keeps its current strength until you
+  change its passphrase; change it (Settings → Change Passphrase, or
+  `vaultpassphrasechange`) to upgrade.
+- A node now asks pruned peers for blocks up to 2016 deep and seeks them while
+  it is within 1008 blocks of the tip; pruned peers older than 0.1.10
+  disconnect a node that asks for more than 288.
+- Value you hand to an agent no longer shows as pending. It shows as delegated
+  once the transfer that funds the agent is accepted, and under neither figure
+  before that.
+- The *Mask values* menu item is now *Hide balance*, matching the Home button.
+  While it is on, the ledger also hides each transaction's sign and type,
+  actions that would copy an amount or a payment request are turned off, and
+  the new-transaction notification hides the amount and direction.
+- Copying an amount now copies its unit too (for example `1.50000000 Hg`), and
+  the amount field accepts it pasted back. "Hg" is shown in a muted colour so
+  it stands apart from the number.
+- The agent tracks the spends it signs until they settle.
+  `quicksilver-agent checkpending` records a spend once it has 6 confirmations
+  and releases one whose proof expired unmined; `cancelpending` releases a
+  spend that will never be relayed.
+- Only its signer can change a post-quantum transaction's txid: default and
+  ALL signatures cover its proof of work, so the vault proves a transfer before
+  signing it. Relay refuses a replacement that differs from a pooled
+  transaction only in its proof of work. A transfer is refused before it starts
+  if the vault's timed unlock would end before the proof is expected to finish.
+- With more than one vault loaded, the vault selector sits in the page header,
+  in place of the vault name.
+- Before the post-quantum fork height, relay accepts only transactions whose
+  outputs pay base58 or bech32 key-hash addresses, or data (`OP_RETURN`)
+  outputs. The vault, the RPCs and `quicksilver-tx` no longer make Taproot,
+  P2SH, P2WSH, multisig or pay-to-anchor outputs. Removed: `createmultisig`,
+  `-permitbaremultisig`, `-addresstype=bech32m` and `-changetype=bech32m` (now
+  ignored with a warning), and `doc/multisig-tutorial.md`. Coins already at
+  such outputs can still be spent.
+- The Network page opens with the node's status. The Tor setup steps moved to
+  Settings → Options → Network; while no Tor proxy is set, the Network page
+  points there. The Network page and the Options dialog fit a 1200×800 screen
+  at default text size.
+- The console sends commands to the vault open in the main window and names
+  it.
+- On Windows, memory that holds vault keys is now locked on an ordinary
+  desktop, so the locked-memory warning no longer shows there.
 
 Changes in 0.1.11
 =================
@@ -567,7 +670,7 @@ escape hatch and no 1.1 mode.
 
 The camelCase fund options route through the outdated-option check, so a stale
 caller is told `Use change_address instead of changeAddress` rather than getting
-an unknown-option error. `createmultisig` now defaults to `bech32`.
+an unknown-option error.
 
 Logging and rejection reasons
 =============================

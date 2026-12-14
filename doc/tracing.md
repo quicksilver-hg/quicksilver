@@ -237,7 +237,7 @@ Arguments passed:
 1. Vault name as `pointer to C-style string`
 2. Coin selection algorithm name as `pointer to C-style string`
 3. Selection target value as `int64`
-4. Calculated waste metric of the solution as `int64`
+4. Waste metric as `int64`; always 0, because a feeless chain has no waste metric
 5. Total value of the selected inputs as `int64`
 
 #### Tracepoint `coin_selection:normal_create_tx_internal`
@@ -285,7 +285,7 @@ about the transaction.
 
 Arguments passed:
 1. Transaction ID (hash) as `pointer to unsigned chars` (i.e. 32 bytes in little-endian)
-2. Removal reason as `pointer to C-style String` (max. length 9 characters)
+2. Removal reason as `pointer to C-style String` (max. length 12 characters)
 3. Transaction virtual size as `int32`
 4. Transaction relay pool entry time (epoch) as `uint64`
 

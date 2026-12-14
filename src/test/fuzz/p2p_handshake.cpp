@@ -45,7 +45,7 @@ FUZZ_TARGET(p2p_handshake, .init = ::initialize)
 
     ConnmanTestMsg& connman = static_cast<ConnmanTestMsg&>(*g_setup->m_node.connman);
     auto& chainman = static_cast<TestChainstateManager&>(*g_setup->m_node.chainman);
-    SetMockTime(1760000000); // after the sandbox genesis time (1750000000) plus the max tip age, so ResetIbd can succeed
+    SetMockTime(std::chrono::seconds{1760000000}); // after the sandbox genesis time (1750000000) plus the max tip age, so ResetIbd can succeed
     chainman.ResetIbd();
 
     node::Warnings warnings{};
@@ -80,10 +80,10 @@ FUZZ_TARGET(p2p_handshake, .init = ::initialize)
             continue;
         }
 
-        SetMockTime(GetTime<std::chrono::seconds>().count() +
-                    fuzzed_data_provider.ConsumeIntegralInRange<int64_t>(
+        SetMockTime(GetTime<std::chrono::seconds>() +
+                    std::chrono::seconds{fuzzed_data_provider.ConsumeIntegralInRange<int64_t>(
                         -std::chrono::seconds{10min}.count(), // Allow mocktime to go backwards slightly
-                        std::chrono::seconds{TIMEOUT_INTERVAL}.count()));
+                        std::chrono::seconds{TIMEOUT_INTERVAL}.count())});
 
         CSerializedNetMsg net_msg;
         net_msg.m_type = PickValue(fuzzed_data_provider, ALL_NET_MESSAGE_TYPES);

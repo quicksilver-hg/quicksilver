@@ -16,6 +16,7 @@
 #include <qt/gpudevicelist.h>
 #include <qt/gpusituation.h>
 #include <qt/optionsmodel.h>
+#include <qt/torsetupadvice.h>
 #include <qt/vaultframe.h>
 
 #include <chainparams.h>
@@ -35,6 +36,7 @@
 #include <QCheckBox>
 #include <QGuiApplication>
 #include <QScreen>
+#include <QScrollArea>
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QShowEvent>
@@ -78,6 +80,15 @@ void OptionsDialog::setGpuDiscoveryRunnerForTesting(GpuDiscoveryRunner runner)
     GpuDiscoveryRunnerOverride() = std::move(runner);
 }
 
+namespace {
+//! The scroll area a tab is laid out in (Hardware, Network), or null.
+QScrollArea* TabScrollArea(QWidget* tab)
+{
+    auto* scroll = tab->findChild<QScrollArea*>(QString(), Qt::FindDirectChildrenOnly);
+    return scroll && scroll->widget() ? scroll : nullptr;
+}
+} // namespace
+
 OptionsDialog::OptionsDialog(QWidget* parent, bool enableVault)
     : QDialog(parent, GUIUtil::dialog_flags | Qt::WindowMaximizeButtonHint),
       ui(new Ui::OptionsDialog)
@@ -113,6 +124,11 @@ OptionsDialog::OptionsDialog(QWidget* parent, bool enableVault)
     for (QPushButton* button : findChildren<QPushButton*>()) {
         button->setProperty("class", QStringLiteral("benchQuiet"));
     }
+    // F-722: the manual Tor recipe sits under the Tor proxy row its steps name, above
+    // the tab's closing spacer. It is added after the pass above, so its sentences keep
+    // the note style rather than the key labels'.
+    m_tor_setup_advice = new TorSetupAdvice(ui->tabNetwork);
+    ui->verticalLayout_Network->insertWidget(ui->verticalLayout_Network->count() - 1, m_tor_setup_advice);
 
     /* Main elements init */
     ui->databaseCache->setRange(MIN_DB_CACHE >> 20, std::numeric_limits<int>::max());
@@ -189,6 +205,9 @@ OptionsDialog::OptionsDialog(QWidget* parent, bool enableVault)
     auto on_discovery{[this](const cuckatoo::GpuDiscovery& discovery) {
         m_gpu_discovery = discovery;
         populateGpuDevices();
+        // The listing finishes after the dialog shows, so the opening size did not
+        // count the card rows. Grow for them, as far as the screen allows (F-722).
+        if (isVisible()) fitToContents(/*grow_only=*/true);
         if (ui->gpuSolverPath->text().trimmed().isEmpty()) validateGpuSolverPath();
     }};
     if (run_discovery_override) {
@@ -395,6 +414,13 @@ void OptionsDialog::setModel(OptionsModel *_model)
 void OptionsDialog::showEvent(QShowEvent* event)
 {
     QDialog::showEvent(event);
+    // The proxy may have come or gone since the dialog was built: Tor can die after start.
+    m_tor_setup_advice->applyTorSetupAdvice(TorSetupAdvice::OnionProxyConfigured());
+    fitToContents(/*grow_only=*/false);
+}
+
+void OptionsDialog::fitToContents(bool grow_only)
+{
     // setMinimumSize resized this dialog to 700x540 before the rows existed,
     // and that counts as a user resize, so showing it does not grow it. Size
     // from the tallest tab's contents, not from Main by name. Hardware owns
@@ -404,16 +430,23 @@ void OptionsDialog::showEvent(QShowEvent* event)
     QWidget* page = ui->tabWidget->currentWidget();
     if (!page || page->width() <= 0) return;
     layout()->activate();
-    if (QLayout* contents_layout = ui->tabMainScrollContents->layout()) contents_layout->activate();
 
     QSize content(0, 0);
     for (int i = 0; i < ui->tabWidget->count(); ++i) {
         QWidget* tab = ui->tabWidget->widget(i);
         tab->ensurePolished();
         QSize hint;
-        if (tab == ui->tabHardware) {
-            ui->tabMainScrollContents->ensurePolished();
-            hint = ui->tabMainScrollContents->sizeHint().expandedTo(ui->tabMainScrollContents->minimumSizeHint());
+        // A scroll area's own hint is capped at a few dozen lines, so a tab that
+        // scrolls (Hardware, Network) is sized from what it holds.
+        if (QScrollArea* scroll = TabScrollArea(tab)) {
+            QWidget* contents = scroll->widget();
+            contents->ensurePolished();
+            if (QLayout* contents_layout = contents->layout()) contents_layout->activate();
+            hint = contents->sizeHint().expandedTo(contents->minimumSizeHint());
+            if (QLayout* tab_layout = tab->layout()) {
+                const QMargins margins = tab_layout->contentsMargins();
+                hint += QSize(margins.left() + margins.right(), margins.top() + margins.bottom());
+            }
         } else {
             hint = tab->sizeHint().expandedTo(tab->minimumSizeHint());
         }
@@ -436,17 +469,35 @@ void OptionsDialog::showEvent(QShowEvent* event)
         want_w += ui->tabMainScrollArea->verticalScrollBar()->sizeHint().width();
         if (avail.width() > 0) want_w = qMin(want_w, qMax(minimumWidth(), avail.width() - 32));
     }
+    if (grow_only) {
+        want_w = qMax(want_w, width());
+        want_h = qMax(want_h, height());
+    }
     resize(want_w, want_h);
-    // When Hardware is already current, the viewport is real. The vertical
-    // bar can appear or go as the height changes, which changes the width
-    // the rows actually get. One more pass covers that difference.
+    // When a scrolling tab is already current, its viewport is real. The
+    // vertical bar can appear or go as the height changes, which changes the
+    // width the rows actually get. One more pass covers that difference.
     layout()->activate();
-    if (ui->tabMainScrollArea->viewport()->width() > 0) {
-        const int overflow = ui->tabMainScrollContents->width() - ui->tabMainScrollArea->viewport()->width();
+    QScrollArea* current_scroll = TabScrollArea(page);
+    if (current_scroll && current_scroll->viewport()->width() > 0) {
+        const int overflow = current_scroll->widget()->width() - current_scroll->viewport()->width();
         if (overflow > 0) {
             const int limit = avail.width() > 0 ? qMax(minimumWidth(), avail.width() - 32) : want_w + overflow;
             resize(qMin(width() + overflow, limit), height());
         }
+    }
+    // Growing keeps the top-left corner, so a dialog that grows after it has shown
+    // (the card listing arrives later) can run its button row under the taskbar.
+    // Pull the frame back inside the available area (F-722 re-walk, 12-13).
+    if (isVisible() && avail.isValid()) {
+        const QRect frame = frameGeometry();
+        int dx = 0;
+        int dy = 0;
+        if (frame.right() > avail.right()) dx = avail.right() - frame.right();
+        if (frame.bottom() > avail.bottom()) dy = avail.bottom() - frame.bottom();
+        if (frame.left() + dx < avail.left()) dx = avail.left() - frame.left();
+        if (frame.top() + dy < avail.top()) dy = avail.top() - frame.top();
+        if (dx != 0 || dy != 0) move(pos() + QPoint(dx, dy));
     }
 }
 
@@ -550,6 +601,11 @@ void OptionsDialog::stopGpuSolverProbe()
     if (!m_gpu_solver_probe) return;
     QProcess* probe = m_gpu_solver_probe;
     m_gpu_solver_probe = nullptr;
+    // Cut the probe's signals to this dialog first. Called from the destructor, the
+    // probe outlives OptionsDialog's members: ~QProcess, run later by ~QWidget's
+    // deleteChildren(), emits errorOccurred for the killed process, and the handler
+    // would read members of an object that is already only a QWidget (found by UBSan).
+    QObject::disconnect(probe, nullptr, this, nullptr);
     probe->kill();
     probe->deleteLater();
 }

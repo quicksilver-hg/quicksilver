@@ -210,6 +210,11 @@ class VaultTest(QuicksilverTestFramework):
         # node1, and make sure both node0 and node2 pick them up properly:
         node0utxos = self.nodes[0].listunspent(1)
         assert_equal(len(node0utxos), 2)
+        # maximum_count caps the list, 0 means no cap, and a negative count is refused
+        # rather than wrapping to an unsigned one (S0201-A-03).
+        assert_equal(len(self.nodes[0].listunspent(1, query_options={"maximum_count": 1})), 1)
+        assert_equal(len(self.nodes[0].listunspent(1, query_options={"maximum_count": 0})), 2)
+        assert_raises_rpc_error(-1, "JSON integer out of range", self.nodes[0].listunspent, 1, query_options={"maximum_count": -1})
 
         # create both transactions
         txns_to_send = []
@@ -549,9 +554,10 @@ class VaultTest(QuicksilverTestFramework):
         multi_b = descsum_create("wsh(multi(1,squb6UShJgvLuWbXjGXKJDKwryb9ytFn99EMa6LUx8bDT78R5knkqyxPkybR85dgu3toZ8M6LfZdo4hmjwUofEi5xrAet3L2Z3uPZUu9MpX8t7F/*,squb6UShJgvLuWbXj1KSkmQPxopzXBqeJrjWNQ5uwTtjFGwDXvtjbZQfDLRV44GmKUqoXd9GtyyBWPGW1TdPdBLCTkdXCHvnTGNTCT6QXSo5SHU/*))")
         addr_a = self.nodes[0].deriveaddresses(multi_a, 0)[0]
         addr_b = self.nodes[0].deriveaddresses(multi_b, 0)[0]
-        txid_a = self.nodes[0].sendtoaddress(addr_a, 0.01)
-        txid_b = self.nodes[0].sendtoaddress(addr_b, 0.01)
-        self.generate(self.nodes[0], 1, sync_fun=self.no_op)
+        # The vault pays no P2WSH address (F-677): the coins are mined directly.
+        assert_raises_rpc_error(-6, f"Error: Only base58, bech32 and slhdsa addresses are accepted. {addr_a} is not one.", self.nodes[0].sendtoaddress, addr_a, 0.01)
+        txid_a = self.mine_outpoints(self.nodes[0], outputs=[{addr_a: 0.01}], sync_fun=self.no_op)[0]["txid"]
+        txid_b = self.mine_outpoints(self.nodes[0], outputs=[{addr_b: 0.01}], sync_fun=self.no_op)[0]["txid"]
         # Prevent race of listunspent with outstanding TxAddedToRelayPool notifications
         self.nodes[0].syncwithvalidationinterfacequeue()
         # Now import the descriptors, make sure we can identify on which descriptor each coin was received.

@@ -16,7 +16,8 @@
 //
 // Behaviour comes from a directive file named by QS_SOLVER_STUB_SCRIPT rather
 // than from the command line, because the bridge owns the command line: it
-// always invokes the solver as `<path> --device ID <edgebits> <hex> <nonce> <attempts>`.
+// always invokes the solver as `<path> --device ID <edgebits> <nonce> <attempts>`, with the
+// pre-image as hex on stdin.
 // One directive per line:
 //
 //   echo <text>     write <text> and a newline to stdout, flushed immediately
@@ -47,6 +48,10 @@
 // what the bridge delivered rather than infer it. QS_SOLVER_STUB_ARGV_APPEND
 // appends one tab-separated invocation per spawn, allowing concurrent launches
 // to be recorded without changing the original overwrite contract.
+// Setting QS_SOLVER_STUB_STDIN makes a solve invocation (one that starts with
+// --device) read its standard input to end of stream first, as the real
+// helper does, and write what it read to that file byte for byte. Unset, the
+// stub never reads stdin, which stands for a helper that ignores its input.
 
 #include <util/fs.h>
 
@@ -54,6 +59,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -66,7 +72,6 @@
 #include <windows.h>
 #else
 #include <cerrno>
-#include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
 #endif
@@ -248,6 +253,18 @@ int main(int argc, char* argv[])
         record += '\n';
         if (!AppendLaunchRecord(argv_out, record)) return kMisconfigured;
     }
+    if (const std::string stdin_out{Env("QS_SOLVER_STUB_STDIN")};
+        !stdin_out.empty() && argc >= 3 && std::strcmp(argv[1], "--device") == 0) {
+#ifdef WIN32
+        _setmode(_fileno(stdin), _O_BINARY);
+#endif
+        std::string received;
+        char buf[1 << 16];
+        for (size_t n; (n = std::fread(buf, 1, sizeof(buf), stdin)) > 0;) received.append(buf, n);
+        std::ofstream out{fs::PathFromString(stdin_out), std::ios::binary};
+        out << received;
+        if (!out.flush()) return kMisconfigured;
+    }
     std::string script{Env("QS_SOLVER_STUB_SCRIPT")};
     if (argc == 2 && std::strcmp(argv[1], "--list-devices") == 0) {
         const std::string listing{Env("QS_SOLVER_STUB_LISTING")};
@@ -324,13 +341,13 @@ int main(int argc, char* argv[])
             // cycle: a real helper scans upward, so it never skips a lower proof.
             // With none in range it goes on past them. A fixed "echo nonce="
             // stands for a helper that ignores its range.
-            if (argc != 7) {
+            if (argc != 6) {
                 std::cerr << "solver stub: 'found' needs a solve argv" << std::endl;
                 return kMisconfigured;
             }
-            // argv: --device ID EDGEBITS PREPOW START ATTEMPTS (gpu_solver.cpp solver_argv).
-            const unsigned long long start{ParseU64(argv[5])};
-            const unsigned long long attempts{ParseU64(argv[6])};
+            // argv: --device ID EDGEBITS START ATTEMPTS (gpu_solver.cpp solver_argv).
+            const unsigned long long start{ParseU64(argv[4])};
+            const unsigned long long attempts{ParseU64(argv[5])};
             const std::string* best{nullptr};
             unsigned long long best_nonce{0};
             size_t next{i};

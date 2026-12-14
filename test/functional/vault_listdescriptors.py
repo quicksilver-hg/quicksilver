@@ -45,13 +45,20 @@ class ListDescriptorsTest(QuicksilverTestFramework):
         node.createvault(vault_name='w3')
         result = node.get_vault_rpc('w3').listdescriptors()
         assert_equal("w3", result['vault_name'])
+        # pkh(), wpkh() and slh() (F-724), external and internal; no tr() in a new vault (D5)
         assert_equal(6, len(result['descriptors']))
         assert_equal(6, len([d for d in result['descriptors'] if d['active']]))
         assert_equal(3, len([d for d in result['descriptors'] if d['internal']]))
+        assert_equal(2, len([d for d in result['descriptors'] if d['desc'].startswith('slh(')]))
+        assert not any(d['desc'].startswith('tr(') for d in result['descriptors'])
         for item in result['descriptors']:
             assert item['desc'] != ''
             assert item['next_index'] == 0
-            assert item['range'] == [0, 0]
+            if item['desc'].startswith('slh('):
+                # Before the post-quantum fork an slh() descriptor derives no key: an empty range.
+                assert_equal(item['range'], [0, -1])
+            else:
+                assert_equal(item['range'], [0, 0])
             assert item['timestamp'] is not None
 
         self.log.info('Test that descriptor strings are returned in lexicographically sorted order.')

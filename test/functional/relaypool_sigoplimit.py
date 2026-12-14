@@ -16,7 +16,6 @@ from test_framework.messages import (
     CTxInWitness,
     CTxOut,
     WITNESS_SCALE_FACTOR,
-    tx_from_hex,
 )
 from test_framework.script import (
     CScript,
@@ -29,7 +28,6 @@ from test_framework.script import (
     OP_TRUE,
 )
 from test_framework.script_util import (
-    keys_to_multisig_script,
     script_to_p2wsh_script,
 )
 from test_framework.test_framework import QuicksilverTestFramework
@@ -40,7 +38,6 @@ from test_framework.util import (
     assert_greater_than_or_equal,
 )
 from test_framework.vault import MiniVault
-from test_framework.vault_util import generate_keypair
 
 DEFAULT_BYTES_PER_SIGOP = 20  # default setting
 MAX_PUBKEYS_PER_MULTISIG = 20
@@ -54,12 +51,13 @@ class BytesPerSigOpTest(QuicksilverTestFramework):
     def create_p2wsh_spending_tx(self, witness_script, output_script):
         """Create a 1-input-1-output P2WSH spending transaction with only the
            witness script in the witness stack and the given output script."""
-        # create P2WSH address and fund it via MiniVault first
-        fund = self.vault.send_to(
-            from_node=self.nodes[0],
+        # create P2WSH address and fund it via MiniVault first. The relay pool takes no P2WSH
+        # output (F-677), so the funding transaction is mined.
+        fund = self.vault.mine_to(
             scriptPubKey=script_to_p2wsh_script(witness_script),
             amount=1000000,
         )
+        fund["sent_vout"] = fund["vout"]
 
         # create spending transaction
         tx = CTransaction()
@@ -121,46 +119,56 @@ class BytesPerSigOpTest(QuicksilverTestFramework):
         # check that the ancestor and descendant size calculations in the relaypool
         # also use the same max(sigop_equivalent_vsize, serialized_vsize) logic
         # (to keep it simple, we only test the case here where the sigop vsize
-        # is much larger than the serialized vsize, i.e. we create a small child
+        # is much larger than the serialized vsize, i.e. we create a small
         # tx by getting rid of the large padding output)
         tx.vout[0].scriptPubKey = CScript([OP_RETURN, b'test123'])
         assert_greater_than(sigop_equivalent_vsize, tx.get_vsize())
         self.nodes[0].sendrawtransaction(hexstring=tx.serialize().hex(), maxburnamount='1.0')
 
-        # fetch parent tx, which doesn't contain any sigops
-        parent_txid = tx.vin[0].prevout.hash.to_bytes(32, 'big').hex()
-        parent_tx = tx_from_hex(self.nodes[0].getrawtransaction(txid=parent_txid))
+        # The P2WSH funding parent is mined (F-677), so the check runs from the other side:
+        # a child, which has no sigops, spends the tx's P2WPKH output.
+        self.vault.scan_tx(self.nodes[0].decoderawtransaction(tx.serialize().hex()))
+        child = self.vault.send_self_transfer(from_node=self.nodes[0], utxo_to_spend=self.vault.get_utxo(txid=tx.rehash()))
 
-        entry_child = self.nodes[0].getrelaypoolentry(tx.rehash())
-        assert_equal(entry_child['descendantcount'], 1)
-        assert_equal(entry_child['descendantsize'], sigop_equivalent_vsize)
+        entry_tx = self.nodes[0].getrelaypoolentry(tx.rehash())
+        assert_equal(entry_tx['ancestorcount'], 1)
+        assert_equal(entry_tx['ancestorsize'], sigop_equivalent_vsize)
 
-        entry_parent = self.nodes[0].getrelaypoolentry(parent_tx.rehash())
-        assert_equal(entry_child['ancestorcount'], entry_parent['ancestorcount'] + 1)
-        assert_equal(entry_child['ancestorsize'], entry_parent['ancestorsize'] + sigop_equivalent_vsize)
-        assert_equal(entry_parent['descendantcount'], entry_child['descendantcount'] + 1)
-        assert_equal(entry_parent['descendantsize'], parent_tx.get_vsize() + sigop_equivalent_vsize)
+        entry_child = self.nodes[0].getrelaypoolentry(child["txid"])
+        assert_equal(entry_child['ancestorcount'], entry_tx['ancestorcount'] + 1)
+        assert_equal(entry_child['ancestorsize'], entry_tx['ancestorsize'] + child["tx"].get_vsize())
+        assert_equal(entry_tx['descendantcount'], entry_child['descendantcount'] + 1)
+        assert_equal(entry_tx['descendantsize'], sigop_equivalent_vsize + child["tx"].get_vsize())
 
     def test_sigops_package(self):
         self.log.info("Test a overly-large sigops-vbyte hits package limits")
         # Make a 2-transaction package which fails vbyte checks even though
         # separately they would work.
-        self.restart_node(0, extra_args=["-bytespersigop=5000","-permitbaremultisig=1"] + self.extra_args[0])
+        self.restart_node(0, extra_args=["-bytespersigop=5000"] + self.extra_args[0])
 
-        def create_bare_multisig_tx(utxo_to_spend=None):
-            _, pubkey = generate_keypair()
-            amount_for_bare = 50000
+        # Each transaction also spends a mined P2WSH coin whose witness script counts 79 sigops
+        # (three OP_CHECKMULTISIGs and 19 OP_CHECKSIGs, in a branch never run). With the P2WPKH
+        # input's one, that is a sigop cost of 80, as the bare 1-of-1 multisig output it had
+        # before (20 legacy sigops, scaled by 4), which the relay pool no longer takes (F-677).
+        witness_script = CScript([OP_FALSE, OP_IF] + [OP_CHECKMULTISIG] * 3 + [OP_CHECKSIG] * 19 + [OP_ENDIF, OP_TRUE])
+        amount_for_sigops = 50000
+
+        def create_sigops_tx(utxo_to_spend=None):
+            coin = self.vault.mine_to(scriptPubKey=script_to_p2wsh_script(witness_script), amount=amount_for_sigops)
             tx_dict = self.vault.create_self_transfer(utxo_to_spend=utxo_to_spend)
             tx_utxo = tx_dict["new_utxo"]
             tx = tx_dict["tx"]
-            tx.vout.append(CTxOut(amount_for_bare, keys_to_multisig_script([pubkey], k=1)))
-            tx.vout[0].nValue -= amount_for_bare
+            tx.vin.append(CTxIn(COutPoint(int(coin["txid"], 16), coin["vout"])))
+            tx.wit.vtxinwit.append(CTxInWitness())
+            tx.wit.vtxinwit[1].scriptWitness.stack = [bytes(witness_script)]
+            tx.vout[0].nValue += amount_for_sigops  # the MiniVault input is signed over itself only
+            prove_tx_pow(tx, anchor_height=self.nodes[0].getblockcount())
             tx_utxo["txid"] = tx.rehash()
-            tx_utxo["value"] -= Decimal(amount_for_bare) / COIN
+            tx_utxo["value"] += Decimal(amount_for_sigops) / COIN
             return (tx_utxo, tx)
 
-        tx_parent_utxo, tx_parent = create_bare_multisig_tx()
-        _tx_child_utxo, tx_child = create_bare_multisig_tx(tx_parent_utxo)
+        tx_parent_utxo, tx_parent = create_sigops_tx()
+        _tx_child_utxo, tx_child = create_sigops_tx(tx_parent_utxo)
 
         # Separately, the parent tx is ok
         parent_individual_testres = self.nodes[0].testrelaypoolaccept([tx_parent.serialize().hex()])[0]

@@ -10,6 +10,7 @@
 
 #include <QApplication>
 #include <QColor>
+#include <QComboBox>
 #include <QDialogButtonBox>
 #include <QFile>
 #include <QImage>
@@ -88,6 +89,7 @@ void QuicksilverStyleTests::benchSheetRules()
     QVERIFY(rail_rule.contains(QStringLiteral("padding-left: 16px")));
     QVERIFY(rail_rule.contains(QStringLiteral("min-height: 38px")));
     QVERIFY(sheet.contains(QStringLiteral("QFrame#benchTopBar")));
+    QVERIFY(sheet.contains(QStringLiteral("QComboBox#benchVaultSelector")));
     QVERIFY(sheet.contains(QStringLiteral("QFrame#benchPanel")));
     QVERIFY(sheet.contains(QStringLiteral("QFrame#benchStatusStrip")));
     QVERIFY(!sheet.contains(QStringLiteral("#FF8000"), Qt::CaseInsensitive));
@@ -218,4 +220,34 @@ void QuicksilverStyleTests::redCommandsAreFilledWithCinnabar()
     const QColor text = QuicksilverStyle::Color(QuicksilverStyle::Token::SilverHi);
     QVERIFY(Contrast(text, fill) >= 4.5);
     QVERIFY(Contrast(text, QuicksilverStyle::Color(QuicksilverStyle::Token::Vermilion)) < 4.5);
+}
+
+void QuicksilverStyleTests::comboBoxShowsItsDropDownArrow()
+{
+    // F-728: the sheet styled the drop-down button but drew no arrow in it, so a
+    // drop-down read as a plain text field and its other entries went unseen.
+    QuicksilverStyle::Apply(*qApp);
+    for (const bool enabled : {true, false}) {
+        QComboBox combo;
+        combo.addItem(QStringLiteral("first"));
+        combo.addItem(QStringLiteral("second"));
+        combo.setEnabled(enabled);
+        combo.resize(200, 34);
+        combo.ensurePolished();
+        const QImage image = combo.grab().toImage();
+        // The drop-down button is the right 24 px, inside the border. Something other
+        // than the fill must be painted there.
+        const int left = image.width() - 22;
+        const int right = image.width() - 4;
+        const int top = 4;
+        const int bottom = image.height() - 4;
+        const QColor fill = image.pixelColor(left, top);
+        int painted = 0;
+        for (int x = left; x < right; ++x) {
+            for (int y = top; y < bottom; ++y) {
+                if (image.pixelColor(x, y) != fill) ++painted;
+            }
+        }
+        QVERIFY2(painted >= 4, enabled ? "enabled combo box has no arrow" : "disabled combo box has no arrow");
+    }
 }

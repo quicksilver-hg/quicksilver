@@ -37,12 +37,14 @@ enum class OutputType {
     BECH32 = 1,
     BECH32M = 2,
     UNKNOWN = 3,
+    SLHDSA = 4, //!< Witness v2: an SLH-DSA-SHA2-128s public key (F-724), bech32m-encoded
 };
 
 static constexpr auto OUTPUT_TYPES = std::array{
     OutputType::BASE58,
     OutputType::BECH32,
     OutputType::BECH32M,
+    OutputType::SLHDSA,
 };
 
 std::optional<OutputType> ParseOutputType(const std::string& str);
@@ -55,13 +57,6 @@ const std::string& FormatOutputType(OutputType type);
  * records rather than casting an uncovered value into the enum.
  */
 std::optional<OutputType> OutputTypeFromStored(uint8_t stored);
-
-/**
- * Get a destination of the requested type (if possible) to the specified script.
- * This function will automatically add the script (and any other
- * necessary scripts) to the keystore.
- */
-CTxDestination AddAndGetDestinationForScript(FlatSigningProvider& keystore, const CScript& script, OutputType);
 
 /** Get the OutputType for a CTxDestination */
 std::optional<OutputType> OutputTypeFromDestination(const CTxDestination& dest);

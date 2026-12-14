@@ -6,3 +6,8 @@ leak:QGuiApplicationPrivate::createPlatformIntegration
 # symbolization, so llvm-symbolizer is never asked to read the device node: it
 # would block on that read, and the process under test would never exit.
 leak:/dev/dri/renderD
+
+# Other OpenCL drivers (the NVIDIA one among them) allocate during clGetPlatformIDs in a module the
+# report cannot name, below the loader, and never free it. LeakSanitizer then turns the helper's exit
+# code into 1, so a test of the helper's own exit code reads the driver's leak instead.
+leak:libOpenCL.so

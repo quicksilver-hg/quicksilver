@@ -58,7 +58,17 @@ std::optional<std::string> HasNoNewUnconfirmed(const CTransaction& tx, const CTx
  */
 std::optional<std::string> EntriesAndTxidsDisjoint(const CTxRelayPool::setEntries& ancestors,
                                                    const std::set<Txid>& direct_conflicts,
-                                                   const uint256& txid);
+                                                   const Txid& txid);
+
+/** Pure re-grind check (F-623). Refuse a replacement that differs from a direct conflict only in
+ * the proof-of-work tail (nAnchorHeight, nPowNonce, nCycle): same version, inputs (prevouts,
+ * sequences, scriptSigs, witnesses), outputs and locktime. Such a variant carries the original's
+ * signatures, so anyone who saw the original can grind it, and with more surplus work it would
+ * otherwise evict the original and the descendants that spend its txid. Relay policy only: a block
+ * may carry such a variant wherever its signatures stay valid.
+ * @returns error message if a direct conflict is the same transaction under another tail, otherwise std::nullopt. */
+std::optional<std::string> DiffersOnlyInPowTail(const CTxRelayPool::setEntries& iters_conflicting,
+                                                const CTransaction& tx);
 
 /** Surplus-work rate check. The replacement's
  * surplus-work rate must strictly exceed every direct conflict's GetTxWorkRate().
@@ -66,7 +76,7 @@ std::optional<std::string> EntriesAndTxidsDisjoint(const CTxRelayPool::setEntrie
  * @returns error message if insufficient, otherwise std::nullopt. */
 std::optional<std::string> PaysMoreWorkThanConflicts(const CTxRelayPool::setEntries& iters_conflicting,
                                                      const arith_uint256& replacement_surplus,
-                                                     int64_t replacement_vsize, const uint256& txid);
+                                                     int64_t replacement_vsize, const Txid& txid);
 
 /** Absolute surplus-work check. The replacement's surplus must strictly exceed
  * the sum for all replaced transactions. Finding the new cycle requires work,
@@ -74,6 +84,6 @@ std::optional<std::string> PaysMoreWorkThanConflicts(const CTxRelayPool::setEntr
  * @returns error message if insufficient, otherwise std::nullopt. */
 std::optional<std::string> PaysMoreWorkForReplacement(const arith_uint256& original_surplus_sum,
                                               const arith_uint256& replacement_surplus,
-                                              const uint256& txid);
+                                              const Txid& txid);
 
 #endif // QUICKSILVER_POLICY_REPLACEMENT_H

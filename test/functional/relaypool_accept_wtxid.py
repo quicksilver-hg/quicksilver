@@ -17,6 +17,7 @@ from test_framework.messages import (
     CTxInWitness,
     CTxOut,
     sha256,
+    tx_from_hex,
 )
 from test_framework.p2p import P2PTxInvStore
 from test_framework.script import (
@@ -30,8 +31,10 @@ from test_framework.script import (
     OP_TRUE,
     hash160,
 )
+from test_framework.script_util import key_to_p2wpkh_script
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.txpow import prove_raw_tx_pow, prove_tx_pow
+from test_framework.vault_util import generate_keypair
 from test_framework.util import (
     assert_equal,
 )
@@ -66,15 +69,15 @@ class RelayPoolWtxidTest(QuicksilverTestFramework):
 
         privkeys = [node.get_deterministic_priv_key().key]
         raw_parent = prove_raw_tx_pow(node.signrawtransactionwithkey(hexstring=parent.serialize().hex(), privkeys=privkeys)['hex'], node)
-        parent_txid = node.sendrawtransaction(hexstring=raw_parent)
-        self.generate(node, 1)
+        # The relay pool takes no P2WSH output (F-677): the parent is mined directly.
+        parent_txid = tx_from_hex(raw_parent).rehash()
+        self.generateblock(node, output="raw(51)", transactions=[raw_parent])
 
         peer_wtxid_relay = node.add_p2p_connection(P2PTxInvStore())
 
-        # Create a new transaction with witness solving first branch
-        child_witness_script = CScript([OP_TRUE])
-        child_witness_program = sha256(child_witness_script)
-        child_script_pubkey = CScript([OP_0, child_witness_program])
+        # Create a new transaction with witness solving first branch. It pays a P2WPKH output:
+        # the relay pool takes no P2WSH output (F-677).
+        child_script_pubkey = key_to_p2wpkh_script(generate_keypair()[1])
 
         child_one = CTransaction()
         child_one.vin.append(CTxIn(COutPoint(int(parent_txid, 16), 0), b""))

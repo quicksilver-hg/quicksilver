@@ -16,6 +16,7 @@
 #include <script/descriptor.h>
 #include <script/script.h>
 #include <script/signingprovider.h>
+#include <slhdsakey.h>
 #include <util/result.h>
 #include <util/time.h>
 #include <vault/crypter.h>
@@ -52,6 +53,9 @@ public:
     virtual bool IsLocked() const = 0;
     //! Callback function for after TopUp completes containing any scripts that were added by a SPKMan
     virtual void TopUpCallback(const std::set<CScript>&, ScriptPubKeyMan*) = 0;
+    //! Whether witness v2 (SLH-DSA) rules apply to the next block (F-724). Before then a slh()
+    //! descriptor keeps no look-ahead: nothing can be paid to it, and its keys are slow to make.
+    virtual bool IsPQActive() const = 0;
 };
 
 //! Constant representing an unknown spkm creation time
@@ -59,6 +63,13 @@ static constexpr int64_t UNKNOWN_TIME = std::numeric_limits<int64_t>::max();
 
 //! Default for -keypool
 static const unsigned int DEFAULT_KEYPOOL_SIZE = 1000;
+
+//! Look-ahead of a slh() descriptor (F-724). Each SLH-DSA key takes about 94 ms to make, so -keypool's
+//! 1,000 would take over a minute and a half per chain; 20 is the usual BIP44 gap limit, made in about
+//! two seconds. The smaller of this and -keypool applies; an explicit keypoolrefill size is honoured.
+//! The look-ahead is made lazily: none before the post-quantum fork height (the vault makes no v2
+//! output before then), and from it at the next top-up (load, the block before the fork, a new address).
+static constexpr int64_t SLHDSA_KEYPOOL_SIZE{20};
 
 struct VaultDestination {
     CTxDestination dest;
@@ -80,7 +91,10 @@ protected:
 public:
     explicit ScriptPubKeyMan(VaultStorage& storage) : m_storage(storage) {}
     virtual ~ScriptPubKeyMan() = default;
-    virtual util::Result<CTxDestination> GetNewDestination(const OutputType type) { return util::Error{Untranslated("Not supported")}; }
+    //! Database writes that must be saved together with a new destination's index, in the
+    //! same transaction (the address-book entry for a receiving address; F-723).
+    using NewDestinationWrite = std::function<bool(VaultBatch&, const CTxDestination&)>;
+    virtual util::Result<CTxDestination> GetNewDestination(const OutputType type, const NewDestinationWrite& also_write = {}) { return util::Error{Untranslated("Not supported")}; }
     virtual isminetype IsMine(const CScript& script) const { return ISMINE_NO; }
 
     //! Check that the given decryption key is valid for this ScriptPubKeyMan, i.e. it decrypts all of the keys handled by it.
@@ -100,11 +114,13 @@ public:
     /** Mark unused addresses as being used
      * Affects all keys up to and including the one determined by provided script.
      *
+     * @param batch receives the keypool writes, so a caller marking many outputs can hold them
+     *              in one database transaction (F-721)
      * @param script determines the last key to mark as used
      *
      * @return All of the addresses affected
      */
-    virtual std::vector<VaultDestination> MarkUnusedAddresses(const CScript& script) { return {}; }
+    virtual std::vector<VaultDestination> MarkUnusedAddresses(VaultBatch& batch, const CScript& script) { return {}; }
 
     /* Returns true if HD is enabled */
     virtual bool IsHDEnabled() const { return false; }
@@ -163,6 +179,10 @@ private:
     using PubKeyMap = std::map<CPubKey, int32_t>;       // Map of pubkeys involved in scripts to descriptor range index
     using CryptedKeyMap = std::map<CKeyID, std::pair<CPubKey, std::vector<unsigned char>>>;
     using KeyMap = std::map<CKeyID, CKey>;
+    //! F-724: SLH-DSA keys held on their own, outside any extended key (the single-key slh() form),
+    //! by public key. The crypted form is the key's encrypted 48-byte seed.
+    using SLHDSAKeyMap = std::map<uint256, SLHDSAKey>;
+    using CryptedSLHDSAKeyMap = std::map<uint256, std::vector<unsigned char>>;
 
     ScriptPubKeyMap m_map_script_pub_keys GUARDED_BY(cs_desc_man);
     PubKeyMap m_map_pubkeys GUARDED_BY(cs_desc_man);
@@ -170,6 +190,8 @@ private:
 
     KeyMap m_map_keys GUARDED_BY(cs_desc_man);
     CryptedKeyMap m_map_crypted_keys GUARDED_BY(cs_desc_man);
+    SLHDSAKeyMap m_map_slh_keys GUARDED_BY(cs_desc_man);
+    CryptedSLHDSAKeyMap m_map_crypted_slh_keys GUARDED_BY(cs_desc_man);
 
     //! keeps track of whether Unlock has run a thorough check before
     bool m_decryption_thoroughly_checked GUARDED_BY(cs_desc_man) = false;
@@ -180,6 +202,11 @@ private:
     bool AddDescriptorKeyWithDB(VaultBatch& batch, const CKey& key, const CPubKey& pubkey) EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
 
     KeyMap GetKeys() const EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
+    bool AddSLHDSAKeyWithDB(VaultBatch& batch, const SLHDSAKey& key) EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
+    SLHDSAKeyMap GetSLHDSAKeys() const EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
+
+    //! The look-ahead this descriptor keeps: -keypool, capped at SLHDSA_KEYPOOL_SIZE for slh().
+    int64_t KeypoolTarget() const EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
 
     // Cached FlatSigningProviders to avoid regenerating them each time they are needed.
     mutable std::map<int32_t, FlatSigningProvider> m_map_signing_providers GUARDED_BY(cs_desc_man);
@@ -193,6 +220,9 @@ protected:
 
     //! Same as 'TopUp' but designed for use within a batch transaction context
     bool TopUpWithDB(VaultBatch& batch, unsigned int size = 0);
+
+    //! GetNewDestination's work, inside the caller's transaction.
+    util::Result<CTxDestination> GetNewDestinationWithDB(VaultBatch& batch, const OutputType type) EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
 
 public:
     DescriptorScriptPubKeyMan(VaultStorage& storage, VaultDescriptor& descriptor, int64_t keypool_size)
@@ -209,7 +239,10 @@ public:
 
     mutable RecursiveMutex cs_desc_man;
 
-    util::Result<CTxDestination> GetNewDestination(const OutputType type) override;
+    //! Hands out the next index. The top-up, the new index and also_write's records are saved in
+    //! one transaction; if it does not commit, nothing is handed out and the in-memory range is
+    //! put back to what the vault file holds.
+    util::Result<CTxDestination> GetNewDestination(const OutputType type, const NewDestinationWrite& also_write = {}) override;
     isminetype IsMine(const CScript& script) const override;
 
     bool CheckDecryptionKey(const CKeyingMaterial& master_key) override;
@@ -224,7 +257,7 @@ public:
     // (with or without private keys), the "keypool" is a single xpub.
     bool TopUp(unsigned int size = 0) override;
 
-    std::vector<VaultDestination> MarkUnusedAddresses(const CScript& script) override;
+    std::vector<VaultDestination> MarkUnusedAddresses(VaultBatch& batch, const CScript& script) override;
 
     bool IsHDEnabled() const override;
 
@@ -268,11 +301,20 @@ public:
     void UpdateVaultDescriptor(VaultDescriptor& descriptor);
     bool CanUpdateToVaultDescriptor(const VaultDescriptor& descriptor, std::string& error);
     void AddDescriptorKey(const CKey& key, const CPubKey& pubkey);
+    //! F-724: store a single SLH-DSA key, encrypted when the vault is. Throws if writing it fails.
+    void AddSLHDSADescriptorKey(const SLHDSAKey& key);
+    //! Load-time counterparts of AddKey/AddCryptedKey for single SLH-DSA keys.
+    bool AddSLHDSAKey(const SLHDSAKey& key);
+    bool AddCryptedSLHDSAKey(const uint256& pubkey, const std::vector<unsigned char>& crypted_seed);
     void WriteDescriptor();
 
     VaultDescriptor GetVaultDescriptor() const EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
     std::unordered_set<CScript, SaltedSipHasher> GetScriptPubKeys() const override;
     std::unordered_set<CScript, SaltedSipHasher> GetScriptPubKeys(int32_t minimum_index) const;
+    //! F-677: the script the next new address of `type` would pay, without handing it out, or nothing
+    //! when the descriptor cache does not hold it yet or the descriptor makes another type (which
+    //! GetNewDestination reports).
+    std::optional<CScript> GetNextScript(OutputType type) const;
     //! Takes cs_desc_man itself: its callers (FastVaultRescanFilter) hold no
     //! lock (S0191-B-02).
     int32_t GetEndRange() const;

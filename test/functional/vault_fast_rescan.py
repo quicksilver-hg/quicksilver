@@ -41,7 +41,7 @@ from test_framework.vault_util import get_generate_key, get_multisig
 
 
 KEYPOOL_SIZE = 100   # smaller than default size to speed-up test
-NUM_DESCRIPTORS = 7  # number of descriptors (6 default ranged ones + 1 fixed non-ranged one)
+NUM_DESCRIPTORS = 7  # number of descriptors (4 default pkh()/wpkh(), not the slh() pair, + 2 added tr() ranged ones + 1 fixed non-ranged one)
 NUM_BLOCKS = 6       # number of blocks to mine
 
 
@@ -54,7 +54,7 @@ class VaultFastRescanTest(QuicksilverTestFramework):
         # -acceptnonstdtxn lets the chain carry the empty and OP_RETURN output scripts
         # that BasicFilterElements skips; without it they cannot be broadcast at all.
         self.extra_args = [[f'-keypool={KEYPOOL_SIZE}', '-blockfilterindex=1', '-txpownocycle=1',
-                            '-acceptnonstdtxn=1', '-permitbaremultisig=1']]
+                            '-acceptnonstdtxn=1']]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_vault()
@@ -137,9 +137,21 @@ class VaultFastRescanTest(QuicksilverTestFramework):
         VAULT_BACKUP_FILENAME = node.datadir_path / 'vault.bak'
         node.createvault(vault_name='topup_test')
         w = node.get_vault_rpc('topup_test')
+        # A new vault has no tr() descriptor (D5) and the vault makes none (F-677); import the pair, as a
+        # vault from an earlier release may hold, so the rescan still covers Taproot outputs.
+        qprv = w.gethdkeys(private=True)[0]["qprv"]
+        res = w.importdescriptors([{"desc": descsum_create(f"tr({qprv}/86h/1h/0h/{int(internal)}/*)"), "timestamp": "now",
+                                    "active": True, "internal": internal} for internal in (False, True)])
+        assert all(r["success"] for r in res)
         fixed_key = get_generate_key()
         print(w.importdescriptors([{"desc": descsum_create(f"wpkh({fixed_key.privkey})"), "timestamp": "now"}]))
         descriptors = w.listdescriptors()['descriptors']
+        # The new vault's slh() pair (F-724) has derived no key before the post-quantum fork, which this
+        # chain never reaches, and the vault pays no v2 output before it: leave the pair out.
+        slh_descriptors = [d for d in descriptors if d['desc'].startswith('slh(')]
+        assert_equal(len(slh_descriptors), 2)
+        assert all(d['range'] == [0, -1] for d in slh_descriptors)
+        descriptors = [d for d in descriptors if not d['desc'].startswith('slh(')]
         assert_equal(len(descriptors), NUM_DESCRIPTORS)
         w.backupvault(VAULT_BACKUP_FILENAME)
 
@@ -147,6 +159,8 @@ class VaultFastRescanTest(QuicksilverTestFramework):
         for i in range(NUM_BLOCKS):
             self.log.info(f"Block {i+1}/{NUM_BLOCKS}")
             for desc_info in w.listdescriptors()['descriptors']:
+                if desc_info['desc'].startswith('slh('):
+                    continue
                 if 'range' in desc_info:
                     start_range, end_range = desc_info['range']
                     addr = w.deriveaddresses(desc_info['desc'], [end_range, end_range])[0]
@@ -177,7 +191,7 @@ class VaultFastRescanTest(QuicksilverTestFramework):
         undo_fast = self.import_undo_data_vault(node, 'undo_fast', seeded, 'fast')
 
         self.restart_node(0, [f'-keypool={KEYPOOL_SIZE}', '-blockfilterindex=0', '-txpownocycle=1',
-                              '-acceptnonstdtxn=1', '-permitbaremultisig=1'])
+                              '-acceptnonstdtxn=1'])
         self.log.info("Import vault backup w/o block filter index")
         with node.assert_debug_log(['variant=slow']):
             node.restorevault("rescan_slow", VAULT_BACKUP_FILENAME)

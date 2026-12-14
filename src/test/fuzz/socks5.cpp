@@ -32,7 +32,7 @@ FUZZ_TARGET(socks5, .init = initialize_socks5)
 {
     g_socks5_interrupt.reset();
     FuzzedDataProvider fuzzed_data_provider{buffer.data(), buffer.size()};
-    SetMockTime(ConsumeTime(fuzzed_data_provider));
+    SetMockTime(std::chrono::seconds{ConsumeTime(fuzzed_data_provider)});
     ProxyCredentials proxy_credentials;
     proxy_credentials.username = fuzzed_data_provider.ConsumeRandomLengthString(512);
     proxy_credentials.password = fuzzed_data_provider.ConsumeRandomLengthString(512);

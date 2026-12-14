@@ -40,7 +40,7 @@ static COutput MakeOutput(CVault& vault, CAmount value, int n_input, int input_b
     tx.vout[n_input].nValue = value;
     tx.vout[n_input].scriptPubKey = CScript() << OP_TRUE;
 
-    const uint256 txid{tx.GetHash()};
+    const Txid txid{tx.GetHash()};
     LOCK(vault.cs_vault);
     auto ret{vault.mapVault.emplace(std::piecewise_construct, std::forward_as_tuple(txid), std::forward_as_tuple(MakeTransactionRef(std::move(tx)), TxStateInactive{}))};
     BOOST_REQUIRE(ret.second);

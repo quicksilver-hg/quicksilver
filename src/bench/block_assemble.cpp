@@ -31,7 +31,8 @@ using node::BlockAssembler;
 
 static void AssembleBlock(benchmark::Bench& bench)
 {
-    const auto test_setup = MakeNoLogFileContext<const TestingSetup>(ChainType::SANDBOX);
+    // The fixture pays anyone-can-spend P2WSH, which the relay rule refuses (F-677); the subject is block assembly.
+    const auto test_setup = MakeNoLogFileContext<const TestingSetup>(ChainType::SANDBOX, {.extra_args = {"-acceptnonstdtxn=1"}});
 
     // Skip real Cuckatoo cycle solving and verification, as functional tests using
     // -txpownocycle do.

@@ -107,6 +107,9 @@ def _amount_to_sats(amount):
     return int(Decimal(str(amount)) * COIN)
 
 
+BALANCE_BURN_SCRIPT = CScript([OP_0, hash160(b'balance_and_prove_tx burn')])
+
+
 def balance_and_prove_tx(node, tx, *, anchor_height=None, available_outputs=None, target_int=(1 << 248) - 1):
     """Make hand-built tx fixtures feeless and attach cheap sandbox tx-PoW."""
     if not tx.vin:
@@ -131,7 +134,10 @@ def balance_and_prove_tx(node, tx, *, anchor_height=None, available_outputs=None
 
     total_out = sum(out.nValue for out in tx.vout)
     if total_in > total_out:
-        tx.vout.append(CTxOut(total_in - total_out, script_to_p2wsh_script(CScript([OP_TRUE]))))
+        # The leftover is burnt to a key-hash output nobody holds the key of: the relay pool
+        # refuses every other output type (F-677), and the standard node must see only the
+        # outputs a subtest builds on purpose.
+        tx.vout.append(CTxOut(total_in - total_out, BALANCE_BURN_SCRIPT))
     tx.rehash()
     prove_tx_pow(tx, anchor_height=anchor_height if anchor_height is not None else node.getblockcount(), target_int=target_int)
 
@@ -612,17 +618,24 @@ class SegWitTest(QuicksilverTestFramework):
     def test_standardness_v0(self):
         """Test V0 txout standardness.
 
-        V0 segwit outputs and inputs are always standard.
-        V0 segwit inputs may only be mined after activation, but not before."""
+        Since F-677 the relay pool refuses P2WSH (and P2SH) outputs at every height, so the
+        P2WSH coins this subtest spends are mined directly. Spending a V0 segwit input stays
+        standard; V0 segwit inputs may only be mined after activation, but not before."""
 
         witness_script = CScript([OP_TRUE])
         script_pubkey = script_to_p2wsh_script(witness_script)
         p2sh_script_pubkey = script_to_p2sh_script(witness_script)
+        handoff_script = CScript([OP_TRUE, OP_DROP] * 15 + [OP_TRUE])
 
         # First prepare a p2sh output (so that spending it will pass standardness)
         p2sh_tx = CTransaction()
         p2sh_tx.vin = [CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b"")]
         p2sh_tx.vout = [CTxOut(self.utxo[0].nValue - 1000, p2sh_script_pubkey)]
+        if not self.segwit_active:
+            # Before activation no block takes a spend of the P2WSH outputs below, so the coin
+            # the later subtests use is split off here.
+            half = p2sh_tx.vout[0].nValue // 2
+            p2sh_tx.vout = [CTxOut(half, p2sh_script_pubkey), CTxOut(half, handoff_script)]
         p2sh_tx.rehash()
 
         # Mine it on test_node to create the confirmed output.
@@ -638,30 +651,50 @@ class SegWitTest(QuicksilverTestFramework):
         tx.vin[0].nSequence = SEQUENCE_NONFINAL  # Non-final, so nLockTime would bind; replaceability does not depend on it
         tx.rehash()
 
-        # This is always accepted, since the relaypool policy is to consider segwit as always active
-        # and thus allow segwit outputs
-        test_transaction_acceptance(self.nodes[1], self.std_node, tx, with_witness=True, accepted=True)
+        # The relay pool refuses P2WSH outputs at every height (F-677).
+        test_transaction_acceptance(self.nodes[1], self.std_node, tx, with_witness=True, accepted=False, reason='output-type-not-allowed')
+
+        # Mine tx directly, so its P2WSH outputs exist for the spends below.
+        block = self.build_next_block()
+        self.update_witness_block_with_transactions(block, [tx])
+        test_witness_block(self.nodes[0], self.test_node, block, accepted=True, with_witness=self.segwit_active)
+        self.sync_blocks()
 
         # Now create something that looks like a P2PKH output. This won't be spendable.
         witness_hash = sha256(witness_script)
         script_pubkey = CScript([OP_0, hash160(witness_hash)])
         tx2 = CTransaction()
-        # tx was accepted, so we spend the second output.
+        # tx was mined, so we spend the second output.
         tx2.vin = [CTxIn(COutPoint(tx.sha256, 1), b"")]
         tx2.vout = [CTxOut(7000, script_pubkey)]
         tx2.wit.vtxinwit.append(CTxInWitness())
         tx2.wit.vtxinwit[0].scriptWitness.stack = [witness_script]
         tx2.rehash()
 
-        test_transaction_acceptance(self.nodes[1], self.std_node, tx2, with_witness=True, accepted=True)
+        # Spending a V0 segwit input is standard, before activation too.
+        if self.segwit_active:
+            test_transaction_acceptance(self.nodes[1], self.std_node, tx2, with_witness=True, accepted=True)
+        else:
+            # Before activation no block could take tx2 and nothing would evict it from the
+            # relay pool, so check acceptance without adding it.
+            balance_and_prove_tx(self.nodes[1], tx2)
+            testres2 = self.nodes[1].testrelaypoolaccept([tx2.serialize_with_witness().hex()])
+            assert_equal(testres2,
+                [{
+                    'txid': tx2.hash,
+                    'wtxid': tx2.getwtxid(),
+                    'allowed': True,
+                    'vsize': tx2.get_vsize(),
+                }],
+            )
 
         # Now update self.utxo for later tests.
         tx3 = CTransaction()
-        # tx and tx2 were both accepted.  Don't bother trying to reclaim the
-        # P2PKH output; just send tx's first output back to an anyone-can-spend.
+        # Don't bother trying to reclaim the P2PKH output; just send tx's first output back
+        # to an anyone-can-spend.
         self.sync_relaypools([self.nodes[0], self.nodes[1]])
         tx3.vin = [CTxIn(COutPoint(tx.sha256, 0), b"")]
-        tx3.vout = [CTxOut(tx.vout[0].nValue - 1000, CScript([OP_TRUE, OP_DROP] * 15 + [OP_TRUE]))]
+        tx3.vout = [CTxOut(tx.vout[0].nValue - 1000, handoff_script)]
         tx3.wit.vtxinwit.append(CTxInWitness())
         tx3.wit.vtxinwit[0].scriptWitness.stack = [witness_script]
         tx3.rehash()
@@ -678,26 +711,13 @@ class SegWitTest(QuicksilverTestFramework):
                     'vsize': tx3.get_vsize(),
                 }],
             )
-            # Create the same output as tx3, but by replacing tx
-            tx3_out = tx3.vout[0]
-            tx3 = tx
-            tx3.vout = [tx3_out]
-            balance_and_prove_tx(self.nodes[0], tx3, available_outputs={(p2sh_tx.sha256, 0): p2sh_tx.vout[0].nValue}, target_int=(1 << 244) - 1)
-            testres3_replaced = self.nodes[0].testrelaypoolaccept([tx3.serialize_with_witness().hex()])
-            assert_equal(testres3_replaced,
-                [{
-                    'txid': tx3.hash,
-                    'wtxid': tx3.getwtxid(),
-                    'allowed': True,
-                    'vsize': tx3.get_vsize(),
-                }],
-            )
-        available_outputs = {(p2sh_tx.sha256, 0): p2sh_tx.vout[0].nValue} if not self.segwit_active else None
-        test_transaction_acceptance(self.nodes[0], self.test_node, tx3, with_witness=True, accepted=True, available_outputs=available_outputs, target_int=(1 << 244) - 1)
-
-        self.generate(self.nodes[0], 1)
-        self.utxo.pop(0)
-        self.utxo.append(UTXO(tx3.sha256, 0, tx3.vout[0].nValue))
+            self.utxo.pop(0)
+            self.utxo.append(UTXO(p2sh_tx.sha256, 1, p2sh_tx.vout[1].nValue))
+        else:
+            test_transaction_acceptance(self.nodes[0], self.test_node, tx3, with_witness=True, accepted=True, target_int=(1 << 244) - 1)
+            self.generate(self.nodes[0], 1)
+            self.utxo.pop(0)
+            self.utxo.append(UTXO(tx3.sha256, 0, tx3.vout[0].nValue))
         assert_equal(len(self.nodes[1].getrawrelaypool()), 0)
 
     @subtest
@@ -1337,7 +1357,8 @@ class SegWitTest(QuicksilverTestFramework):
         # Add too-large for IsStandard witness and check that it does not enter reject filter
         p2sh_script = CScript([OP_TRUE])
         witness_script2 = CScript([b'a' * 400000])
-        tx3.vout.append(CTxOut(tx2.vout[0].nValue, script_to_p2sh_script(p2sh_script)))
+        # A key-hash output: a P2SH one would be refused for its type (F-677) before the size check.
+        tx3.vout.append(CTxOut(tx2.vout[0].nValue, CScript([OP_0, hash160(p2sh_script)])))
         tx3.wit.vtxinwit[0].scriptWitness.stack = [witness_script2]
         balance_and_prove_tx(self.nodes[0], tx3, available_outputs={(tx2.sha256, 0): tx2.vout[0].nValue})
 
@@ -1390,7 +1411,7 @@ class SegWitTest(QuicksilverTestFramework):
         """Test validity of future segwit version transactions.
 
         Future segwit versions are non-standard to spend, but valid in blocks.
-        Sending to future segwit versions is always allowed.
+        Sending to future segwit versions is refused by the relay pool (F-677), but valid in blocks.
         Can run this before and after segwit activation."""
 
         NUM_SEGWIT_VERSIONS = 17  # will test OP_0, OP1, ..., OP_16
@@ -1416,8 +1437,9 @@ class SegWitTest(QuicksilverTestFramework):
         assert_equal(len(self.nodes[1].getrawrelaypool()), 0)
         for version in list(range(OP_1, OP_16 + 1)) + [OP_0]:
             # First try to spend to a future version segwit script_pubkey.
-            if version == OP_1:
-                # Don't use 32-byte v1 witness (used by Taproot; see BIP 341)
+            if version in (OP_1, OP_2):
+                # Don't use 32-byte v1 witness (used by Taproot; see BIP 341) or 32-byte v2
+                # witness (SLH-DSA public keys, F-724): those are not future versions.
                 script_pubkey = CScript([CScriptOp(version), witness_hash + b'\x00'])
             else:
                 script_pubkey = CScript([CScriptOp(version), witness_hash])
@@ -1432,18 +1454,22 @@ class SegWitTest(QuicksilverTestFramework):
         self.generate(self.nodes[0], 1)  # Mine all the transactions
         assert len(self.nodes[0].getrawrelaypool()) == 0
 
-        # Finally, verify that version 0 -> version 2 transactions
-        # are standard
-        script_pubkey = CScript([CScriptOp(OP_2), witness_hash])
+        # Finally, verify that version 0 -> version 2 transactions (for a program length that is
+        # not the 32-byte SLH-DSA key, F-724) are refused for their output type (F-677) by
+        # policy-enforcing nodes and accepted by others.
+        script_pubkey = CScript([CScriptOp(OP_2), witness_hash + b'\x00'])
         tx2 = CTransaction()
         tx2.vin = [CTxIn(COutPoint(tx.sha256, 0), b"")]
         tx2.vout = [CTxOut(tx.vout[0].nValue - 1000, script_pubkey)]
         tx2.wit.vtxinwit.append(CTxInWitness())
         tx2.wit.vtxinwit[0].scriptWitness.stack = [witness_script]
         tx2.rehash()
-        # Gets accepted to both policy-enforcing nodes and others.
+        # The standard node first, before node 0 relays tx2 to it.
+        test_transaction_acceptance(self.nodes[1], self.std_node, tx2, with_witness=True, accepted=False, reason='output-type-not-allowed')
         test_transaction_acceptance(self.nodes[0], self.test_node, tx2, with_witness=True, accepted=True)
-        test_transaction_acceptance(self.nodes[1], self.std_node, tx2, with_witness=True, accepted=True)
+        # Mine tx2, so the standard node sees the coin tx3 below spends.
+        self.generate(self.nodes[0], 1)
+        assert_equal(len(self.nodes[0].getrawrelaypool()), 0)
         temp_utxo.pop()  # last entry in temp_utxo was the output we just spent
         temp_utxo.append(UTXO(tx2.sha256, 0, tx2.vout[0].nValue))
 
@@ -1459,11 +1485,15 @@ class SegWitTest(QuicksilverTestFramework):
         tx3.rehash()
 
         # First we test this transaction against std_node
-        # making sure the txid is added to the reject filter
-        self.std_node.announce_tx_and_wait_for_getdata(tx3)
-        test_transaction_acceptance(self.nodes[1], self.std_node, tx3, with_witness=True, accepted=False, reason="bad-txns-nonstandard-inputs")
+        # making sure the txid is added to the reject filter. The standard node gets a copy that
+        # pays a key-hash output, since it refuses tx3's output type (F-677) before its inputs.
+        tx3_std = CTransaction(tx3)
+        tx3_std.vout = [CTxOut(total_value - 1000, CScript([OP_0, hash160(witness_script)]))]
+        tx3_std.rehash()
+        self.std_node.announce_tx_and_wait_for_getdata(tx3_std)
+        test_transaction_acceptance(self.nodes[1], self.std_node, tx3_std, with_witness=True, accepted=False, reason="bad-txns-nonstandard-inputs")
         # Now the node will no longer ask for getdata of this transaction when advertised by same txid
-        self.std_node.announce_tx_and_wait_for_getdata(tx3, success=False)
+        self.std_node.announce_tx_and_wait_for_getdata(tx3_std, success=False)
 
         # Spending a higher version witness output is not allowed by policy,
         # even with the node that accepts non-standard txs.
@@ -1471,7 +1501,7 @@ class SegWitTest(QuicksilverTestFramework):
 
         # Building a block with the transaction must be valid, however.
         block = self.build_next_block()
-        self.update_witness_block_with_transactions(block, [tx2, tx3])
+        self.update_witness_block_with_transactions(block, [tx3])
         test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
         self.sync_blocks()
 
@@ -1801,9 +1831,13 @@ class SegWitTest(QuicksilverTestFramework):
 
         # Now check that unnecessary witnesses can't be used to blind a node
         # to a transaction, eg by violating standardness checks.
+        # tx also pays the anyone-can-spend coin for the next test: tx2 below pays a key-hash
+        # output, since the standard node refuses a P2SH one for its type (F-677).
         tx = CTransaction()
         tx.vin.append(CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b""))
-        tx.vout.append(CTxOut(self.utxo[0].nValue - 1000, script_pubkey))
+        half = (self.utxo[0].nValue - 1000) // 2
+        tx.vout.append(CTxOut(half, script_pubkey))
+        tx.vout.append(CTxOut(half, CScript([OP_TRUE, OP_DROP] * 15 + [OP_TRUE])))
         tx.rehash()
         test_transaction_acceptance(self.nodes[0], self.test_node, tx, False, True)
         self.generate(self.nodes[0], 1)
@@ -1815,7 +1849,7 @@ class SegWitTest(QuicksilverTestFramework):
         # to the rejection cache.
         tx2 = CTransaction()
         tx2.vin.append(CTxIn(COutPoint(tx.sha256, 0), CScript([p2sh_program])))
-        tx2.vout.append(CTxOut(tx.vout[0].nValue - 1000, script_pubkey))
+        tx2.vout.append(CTxOut(tx.vout[0].nValue - 1000, CScript([OP_0, hash160(p2sh_program)])))
         tx2.wit.vtxinwit.append(CTxInWitness())
         tx2.wit.vtxinwit[0].scriptWitness.stack = [b'a' * 400]
         tx2.rehash()
@@ -1826,19 +1860,13 @@ class SegWitTest(QuicksilverTestFramework):
         # If we send without witness, it should be accepted.
         test_transaction_acceptance(self.nodes[1], self.std_node, tx2, False, True)
 
-        # Now create a new anyone-can-spend utxo for the next test.
-        tx3 = CTransaction()
-        tx3.vin.append(CTxIn(COutPoint(tx2.sha256, 0), CScript([p2sh_program])))
-        tx3.vout.append(CTxOut(tx2.vout[0].nValue - 1000, CScript([OP_TRUE, OP_DROP] * 15 + [OP_TRUE])))
-        tx3.rehash()
         test_transaction_acceptance(self.nodes[0], self.test_node, tx2, False, True)
-        test_transaction_acceptance(self.nodes[0], self.test_node, tx3, False, True)
 
         self.generate(self.nodes[0], 1)
 
-        # Update our utxo list; we spent the first entry.
+        # Update our utxo list; we spent the first entry. The new anyone-can-spend utxo is tx's second output.
         self.utxo.pop(0)
-        self.utxo.append(UTXO(tx3.sha256, 0, tx3.vout[0].nValue))
+        self.utxo.append(UTXO(tx.sha256, 1, tx.vout[1].nValue))
 
     @subtest
     def test_non_standard_witness(self):

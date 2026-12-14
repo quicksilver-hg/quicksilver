@@ -224,6 +224,11 @@ QLabel#commandRailBrandTitle {
     font-size: {figure}px;
     font-weight: 700;
 }
+QScrollArea#railScrollArea,
+QWidget#railScrollContents {
+    background: transparent;
+    border: 0;
+}
 QLabel#commandRailSectionLabel {
     color: #5f6973;
     font-size: {caption}px;
@@ -325,6 +330,14 @@ QPlainTextEdit:disabled {
 QComboBox::drop-down {
     border: 0;
     width: 24px;
+}
+QComboBox::down-arrow {
+    image: url(:/icons/spin_down);
+    height: 5px;
+    width: 9px;
+}
+QComboBox::down-arrow:disabled {
+    image: url(:/icons/spin_down_off);
 }
 QComboBox QAbstractItemView {
     background-color: #171b1f;
@@ -476,7 +489,9 @@ QWidget#agentAllotmentScrollContents {
     border: 0;
 }
 QScrollArea#tabMainScrollArea,
-QWidget#tabMainScrollContents {
+QWidget#tabMainScrollContents,
+QScrollArea#tabNetworkScrollArea,
+QWidget#tabNetworkScrollContents {
     background-color: #171b1f;
     border: 0;
 }
@@ -678,6 +693,7 @@ QFrame#benchStatusStrip {
     border-top: 1px solid %2;
 }
 QLabel#benchBreadcrumb,
+QLabel#benchVaultSelectorLabel,
 QLabel#benchTickerKey,
 QLabel#benchPanelTitle,
 QLabel#benchStatusText,
@@ -752,7 +768,9 @@ QLabel#benchTickerKey {
     font-size: {caption}px;
     font-weight: 700;
 }
-QLabel#benchBreadcrumb {
+QLabel#benchBreadcrumb,
+QLabel#benchVaultSelectorLabel,
+QComboBox#benchVaultSelector {
     font-size: {label}px;
 }
 QLabel#benchPanelTitle,

@@ -4,9 +4,8 @@ This guide starts from a completed source build that passes its own test suite
 (`ctest --test-dir build`). For dependencies, build commands and what that run
 should look like, see [INSTALL.md](../INSTALL.md).
 
-Quicksilver 0.1.x is experimental. Back up vault data, expect interfaces and
-on-disk formats to change, and do not treat development snapshots as a stable
-release series.
+Quicksilver is experimental. Back up your vault before you upgrade or change
+its settings.
 
 ## Choose a program
 
@@ -243,6 +242,16 @@ the id the helper lists:
 ```
 
 To use a helper you built yourself instead, see [GPU Solver](gpu-solver.md).
+
+## Move coins to slhdsa addresses
+
+From block 27,000 the vault makes slhdsa (post-quantum) addresses for receiving
+and for change. From block 27,288 coins at any older address can no longer
+move. Between those two heights, run `migrationplan` to list the addresses that
+still hold older coins, then `migrateaddress` once per address and submit the
+transactions it returns with `sendrawtransaction`. Keep the vault unlocked
+until each one is done: a large address can take hours of proof of work. See
+[The post-quantum fork](design/pq-fork.md#moving-coins).
 
 ## Get help or report a problem
 

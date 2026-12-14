@@ -109,7 +109,7 @@ static void VaultCreateTx(benchmark::Bench& bench, const OutputType output_type,
     const auto test_setup = MakeNoLogFileContext<const TestingSetup>();
 
     // Set clock to genesis block, so the descriptors/keys creation time don't interfere with the blocks scanning process.
-    SetMockTime(test_setup->m_node.chainman->GetParams().GenesisBlock().nTime);
+    SetMockTime(std::chrono::seconds{test_setup->m_node.chainman->GetParams().GenesisBlock().nTime});
     CVault vault{test_setup->m_node.chain.get(), "", CreateMockableVaultDatabase()};
     {
         LOCK(vault.cs_vault);
@@ -168,7 +168,7 @@ static void AvailableCoins(benchmark::Bench& bench, const std::vector<OutputType
 {
     const auto test_setup = MakeNoLogFileContext<const TestingSetup>();
     // Set clock to genesis block, so the descriptors/keys creation time don't interfere with the blocks scanning process.
-    SetMockTime(test_setup->m_node.chainman->GetParams().GenesisBlock().nTime);
+    SetMockTime(std::chrono::seconds{test_setup->m_node.chainman->GetParams().GenesisBlock().nTime});
     CVault vault{test_setup->m_node.chain.get(), "", CreateMockableVaultDatabase()};
     {
         LOCK(vault.cs_vault);
@@ -209,7 +209,7 @@ static void VaultCreateTxUseOnlyPresetInputs(benchmark::Bench& bench) { VaultCre
 static void VaultCreateTxUsePresetInputsAndCoinSelection(benchmark::Bench& bench) { VaultCreateTx(bench, OutputType::BECH32, /*allow_other_inputs=*/true,
                                                                                                     {{/*num_of_internal_inputs=*/4}}); }
 
-static void VaultAvailableCoins(benchmark::Bench& bench) { AvailableCoins(bench, {OutputType::BECH32M}); }
+static void VaultAvailableCoins(benchmark::Bench& bench) { AvailableCoins(bench, {OutputType::BECH32}); }
 
 BENCHMARK(VaultCreateTxUseOnlyPresetInputs, benchmark::PriorityLevel::LOW)
 BENCHMARK(VaultCreateTxUsePresetInputsAndCoinSelection, benchmark::PriorityLevel::LOW)

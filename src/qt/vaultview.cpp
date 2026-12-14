@@ -54,7 +54,7 @@ VaultView::VaultView(VaultModel* vault_model, const PlatformStyle* _platformStyl
     vbox->addWidget(transactionView);
     transactionsPage->setLayout(vbox);
 
-    receiveCoinsPage = new ReceiveCoinsDialog(platformStyle);
+    receiveCoinsPage = new ReceiveCoinsDialog();
     receiveCoinsPage->setModel(vaultModel);
 
     sendCoinsPage = new SendCoinsDialog(platformStyle);
@@ -92,7 +92,7 @@ VaultView::VaultView(VaultModel* vault_model, const PlatformStyle* _platformStyl
     connect(mineMintPage, &MineMintPage::solverSettingsRequested, this, &VaultView::solverSettingsRequested);
     connect(mineMintPage, &MineMintPage::networkHelpRequested, this, &VaultView::networkRequested);
     // Highlight transaction after send
-    connect(sendCoinsPage, &SendCoinsDialog::coinsSent, transactionView, qOverload<const uint256&>(&TransactionView::focusTransaction));
+    connect(sendCoinsPage, &SendCoinsDialog::coinsSent, transactionView, qOverload<const Txid&>(&TransactionView::focusTransaction));
 
     // Pass through messages from sendCoinsPage
     connect(sendCoinsPage, &SendCoinsDialog::message, this, &VaultView::message);
@@ -133,7 +133,6 @@ void VaultView::setClientModel(ClientModel *_clientModel)
     if (clientModel) disconnect(clientModel, nullptr, this, nullptr);
     this->clientModel = _clientModel;
 
-    sendCoinsPage->setClientModel(_clientModel);
     vaultModel->setClientModel(_clientModel);
 
     if (!_clientModel && miningModel) {

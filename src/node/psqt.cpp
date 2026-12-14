@@ -142,7 +142,9 @@ PSQTAnalysis AnalyzePSQT(PartiallySignedQuicksilverTransaction psqtx)
 
         if (success) {
             CTransaction ctx = CTransaction(mtx);
-            size_t size(GetVirtualTransactionSize(ctx, GetTransactionSigOpCost(ctx, view, STANDARD_SCRIPT_VERIFY_FLAGS), ::nBytesPerSigOp));
+            // F-724: a witness v2 input counts one sigop once SCRIPT_VERIFY_PQ applies. The estimate has no
+            // height, so it counts as if the rules apply: an upper bound, and exact once they do.
+            size_t size(GetVirtualTransactionSize(ctx, GetTransactionSigOpCost(ctx, view, STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_PQ), ::nBytesPerSigOp));
             result.estimated_vsize = size;
         }
 

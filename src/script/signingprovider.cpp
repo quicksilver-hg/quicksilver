@@ -54,6 +54,17 @@ bool HidingSigningProvider::GetTaprootBuilder(const XOnlyPubKey& output_key, Tap
     return m_provider->GetTaprootBuilder(output_key, builder);
 }
 
+bool HidingSigningProvider::GetSLHDSAKey(const uint256& pubkey, SLHDSAKey& key) const
+{
+    if (m_hide_secret) return false;
+    return m_provider->GetSLHDSAKey(pubkey, key);
+}
+bool HidingSigningProvider::GetSLHDSAKeyOrigin(const uint256& pubkey, KeyOriginInfo& info) const
+{
+    if (m_hide_origin) return false;
+    return m_provider->GetSLHDSAKeyOrigin(pubkey, info);
+}
+
 bool FlatSigningProvider::GetCScript(const CScriptID& scriptid, CScript& script) const { return LookupHelper(scripts, scriptid, script); }
 bool FlatSigningProvider::GetPubKey(const CKeyID& keyid, CPubKey& pubkey) const { return LookupHelper(pubkeys, keyid, pubkey); }
 bool FlatSigningProvider::GetKeyOrigin(const CKeyID& keyid, KeyOriginInfo& info) const
@@ -83,8 +94,13 @@ bool FlatSigningProvider::GetTaprootBuilder(const XOnlyPubKey& output_key, Tapro
     return LookupHelper(tr_trees, output_key, builder);
 }
 
+bool FlatSigningProvider::GetSLHDSAKey(const uint256& pubkey, SLHDSAKey& key) const { return LookupHelper(slh_keys, pubkey, key); }
+bool FlatSigningProvider::GetSLHDSAKeyOrigin(const uint256& pubkey, KeyOriginInfo& info) const { return LookupHelper(slh_origins, pubkey, info); }
+
 FlatSigningProvider& FlatSigningProvider::Merge(FlatSigningProvider&& b)
 {
+    slh_keys.merge(b.slh_keys);
+    slh_origins.merge(b.slh_origins);
     scripts.merge(b.scripts);
     pubkeys.merge(b.pubkeys);
     keys.merge(b.keys);
@@ -234,6 +250,22 @@ bool MultiSigningProvider::GetTaprootBuilder(const XOnlyPubKey& output_key, Tapr
 {
     for (const auto& provider: m_providers) {
         if (provider->GetTaprootBuilder(output_key, builder)) return true;
+    }
+    return false;
+}
+
+bool MultiSigningProvider::GetSLHDSAKey(const uint256& pubkey, SLHDSAKey& key) const
+{
+    for (const auto& provider: m_providers) {
+        if (provider->GetSLHDSAKey(pubkey, key)) return true;
+    }
+    return false;
+}
+
+bool MultiSigningProvider::GetSLHDSAKeyOrigin(const uint256& pubkey, KeyOriginInfo& info) const
+{
+    for (const auto& provider: m_providers) {
+        if (provider->GetSLHDSAKeyOrigin(pubkey, info)) return true;
     }
     return false;
 }

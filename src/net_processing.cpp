@@ -119,19 +119,13 @@ static constexpr double BLOCK_DOWNLOAD_TIMEOUT_BASE = 1;
 static constexpr double BLOCK_DOWNLOAD_TIMEOUT_PER_PEER = 0.5;
 /** Maximum number of headers to announce when relaying blocks with headers message.*/
 static const unsigned int MAX_BLOCKS_TO_ANNOUNCE = 8;
-/** Depth, in blocks below our tip, that we serve while signalling NODE_NETWORK_LIMITED: the
- *  blocks a pruned node always keeps (F-703). Requests deeper than this plus a two-block race
- *  buffer disconnect the peer. */
-static const unsigned int NODE_NETWORK_LIMITED_SERVE_BLOCKS = MIN_BLOCKS_TO_KEEP;
-/** Depth, in blocks below a NODE_NETWORK_LIMITED peer's tip, within which we request blocks
- *  from it. F-703 is staged: this stays at 288, the depth a base-version limited peer serves,
- *  until the network has upgraded; a later release raises it to 2016 (that one line also moves
- *  the allow-connect window below to 1008). */
-static const unsigned int NODE_NETWORK_LIMITED_REQUEST_BLOCKS = 288;
-/** Window, in blocks, for connecting to NODE_NETWORK_LIMITED peers: half the request window. */
-static const unsigned int NODE_NETWORK_LIMITED_ALLOW_CONN_BLOCKS = NODE_NETWORK_LIMITED_REQUEST_BLOCKS / 2;
-static_assert(NODE_NETWORK_LIMITED_REQUEST_BLOCKS <= NODE_NETWORK_LIMITED_SERVE_BLOCKS,
-              "we must never request deeper than we serve");
+/** Depth, in blocks below the tip, of the blocks a NODE_NETWORK_LIMITED node serves: the blocks
+ *  a pruned node always keeps, one week at 300 s spacing (F-703). We serve that deep (a request
+ *  deeper than this plus a two-block race buffer disconnects the peer), and we request blocks
+ *  from a limited peer only within this depth of its tip (less the same buffer). */
+static const unsigned int NODE_NETWORK_LIMITED_MIN_BLOCKS = MIN_BLOCKS_TO_KEEP;
+/** Window, in blocks, for connecting to NODE_NETWORK_LIMITED peers: half the depth they serve. */
+static const unsigned int NODE_NETWORK_LIMITED_ALLOW_CONN_BLOCKS = NODE_NETWORK_LIMITED_MIN_BLOCKS / 2;
 /** Average delay between local address broadcasts */
 static constexpr auto AVG_LOCAL_ADDRESS_BROADCAST_INTERVAL{24h};
 /** Average delay between peer address broadcasts */
@@ -397,6 +391,9 @@ struct CNodeState {
     const CBlockIndex* pindexBestKnownBlock{nullptr};
     //! The hash of the last unknown block this peer has announced.
     uint256 hashLastUnknownBlock{};
+    //! Whether this peer's last headers message was full, so it may have more headers than we
+    //! know of, and pindexBestKnownBlock may be up to a whole message short of its tip.
+    bool m_may_have_more_headers{false};
     //! The last full block we both have.
     const CBlockIndex* pindexLastCommonBlock{nullptr};
     //! The best header we have sent our peer.
@@ -496,7 +493,7 @@ public:
     int GetHeadersAnsweredPeers() const override { return m_headers_answered_peers.load(); }
     PeerManagerInfo GetInfo() const override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void SendPings() override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
-    void RelayTransaction(const uint256& txid, const uint256& wtxid) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
+    void RelayTransaction(const Txid& txid, const Wtxid& wtxid) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void SetBestBlock(int height, std::chrono::seconds time) override
     {
         m_best_height = height;
@@ -1349,6 +1346,14 @@ void PeerManagerImpl::FindNextBlocksToDownload(const Peer& peer, unsigned int co
     // Make sure pindexBestKnownBlock is up to date, we'll need it.
     ProcessBlockAvailability(peer.m_id);
 
+    // A limited peer disconnects us for a block deeper than it serves, and we judge that depth
+    // from the best block we know it has. While that view may be short of its tip by an unknown
+    // amount (it has announced a block whose header we lack, or its last headers message was
+    // full), wait for the rest of its headers before fetching from it (F-703).
+    if (IsLimitedPeer(peer) && (state->m_may_have_more_headers || !state->hashLastUnknownBlock.IsNull())) {
+        return;
+    }
+
     if (state->pindexBestKnownBlock == nullptr || state->pindexBestKnownBlock->nChainWork < m_chainman.ActiveChain().Tip()->nChainWork || state->pindexBestKnownBlock->nChainWork < m_chainman.MinimumChainWork()) {
         // This peer has nothing interesting.
         return;
@@ -1435,7 +1440,7 @@ void PeerManagerImpl::FindNextBlocks(std::vector<const CBlockIndex*>& vBlocks, c
             }
 
             // Don't request blocks that go further than what limited peers can provide
-            if (is_limited_peer && (state->pindexBestKnownBlock->nHeight - pindex->nHeight >= static_cast<int>(NODE_NETWORK_LIMITED_REQUEST_BLOCKS) - 2 /* two blocks buffer for possible races */)) {
+            if (is_limited_peer && (state->pindexBestKnownBlock->nHeight - pindex->nHeight >= static_cast<int>(NODE_NETWORK_LIMITED_MIN_BLOCKS) - 2 /* two blocks buffer for possible races */)) {
                 continue;
             }
 
@@ -1500,7 +1505,7 @@ void PeerManagerImpl::InitializeNode(const CNode& node, ServiceFlags our_service
 
 void PeerManagerImpl::ReattemptInitialBroadcast(CScheduler& scheduler)
 {
-    std::set<uint256> unbroadcast_txids = m_relaypool.GetUnbroadcastTxs();
+    std::set<Txid> unbroadcast_txids = m_relaypool.GetUnbroadcastTxs();
 
     for (const auto& txid : unbroadcast_txids) {
         CTransactionRef tx = m_relaypool.get(txid);
@@ -1602,6 +1607,8 @@ void PeerManagerImpl::RecordHandshakeFailure(const CNode& node)
     // Inbound closes never count: a public node is probed by other networks
     // all day. Feelers and addr-fetches are short by design.
     if (node.fSuccessfullyConnected || !node.fDisconnect) return;
+    // A dial that reached this node itself (F-725) is not another node refusing it.
+    if (node.m_self_connection) return;
     if (!node.IsFullOutboundConn() && !node.IsBlockOnlyConn() && !node.IsManualConn()) return;
 
     int failures;
@@ -1974,8 +1981,8 @@ void PeerManagerImpl::NewPoWValidBlock(const CBlockIndex *pindex, const std::sha
     {
         auto most_recent_block_txs = std::make_unique<std::map<uint256, CTransactionRef>>();
         for (const auto& tx : pblock->vtx) {
-            most_recent_block_txs->emplace(tx->GetHash(), tx);
-            most_recent_block_txs->emplace(tx->GetWitnessHash(), tx);
+            most_recent_block_txs->emplace(tx->GetHash().ToUint256(), tx);
+            most_recent_block_txs->emplace(tx->GetWitnessHash().ToUint256(), tx);
         }
 
         LOCK(m_most_recent_block_mutex);
@@ -2094,7 +2101,7 @@ void PeerManagerImpl::SendPings()
     for(auto& it : m_peer_map) it.second->m_ping_queued = true;
 }
 
-void PeerManagerImpl::RelayTransaction(const uint256& txid, const uint256& wtxid)
+void PeerManagerImpl::RelayTransaction(const Txid& txid, const Wtxid& wtxid)
 {
     LOCK(m_peer_mutex);
     for(auto& it : m_peer_map) {
@@ -2110,7 +2117,7 @@ void PeerManagerImpl::RelayTransaction(const uint256& txid, const uint256& wtxid
         // in the announcement.
         if (tx_relay->m_next_inv_send_time == 0s) continue;
 
-        const uint256& hash{peer.m_wtxid_relay ? wtxid : txid};
+        const uint256& hash{peer.m_wtxid_relay ? wtxid.ToUint256() : txid.ToUint256()};
         if (!tx_relay->m_tx_inventory_known_filter.contains(hash)) {
             tx_relay->m_tx_inventory_to_send.insert(hash);
         }
@@ -2225,7 +2232,7 @@ void PeerManagerImpl::ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& 
         tip = m_chainman.ActiveChain().Tip();
         // Avoid leaking prune-height by never sending blocks below the NODE_NETWORK_LIMITED threshold
         if (!pfrom.HasPermission(NetPermissionFlags::NoBan) && (
-                (((peer.m_our_services & NODE_NETWORK_LIMITED) == NODE_NETWORK_LIMITED) && ((peer.m_our_services & NODE_NETWORK) != NODE_NETWORK) && (tip->nHeight - pindex->nHeight > (int)NODE_NETWORK_LIMITED_SERVE_BLOCKS + 2 /* add two blocks buffer extension for possible races */) )
+                (((peer.m_our_services & NODE_NETWORK_LIMITED) == NODE_NETWORK_LIMITED) && ((peer.m_our_services & NODE_NETWORK) != NODE_NETWORK) && (tip->nHeight - pindex->nHeight > (int)NODE_NETWORK_LIMITED_MIN_BLOCKS + 2 /* add two blocks buffer extension for possible races */) )
            )) {
             LogDebug(HgLog::MESH, "Ignore block request below NODE_NETWORK_LIMITED threshold, %s\n", pfrom.DisconnectMsg(fLogIPs));
             //disconnect node and prevent it from stalling (would otherwise wait for the missing block)
@@ -2720,6 +2727,7 @@ void PeerManagerImpl::UpdatePeerStateForReceivedHeaders(CNode& pfrom, Peer& peer
     CNodeState *nodestate = State(pfrom.GetId());
 
     UpdateBlockAvailability(pfrom.GetId(), last_header.GetBlockHash());
+    nodestate->m_may_have_more_headers = may_have_more_headers;
 
     // From here, pindexBestKnownBlock should be guaranteed to be non-null,
     // because it is set in UpdateBlockAvailability. Some nullptr checks
@@ -2789,6 +2797,8 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, Peer& peer,
 
     if (nCount == 0) {
         // Nothing interesting. Stop asking this peers for more headers.
+        // The peer has no headers past our locator: our view of its tip is complete.
+        WITH_LOCK(::cs_main, State(pfrom.GetId())->m_may_have_more_headers = false);
         // If we were in the middle of headers sync, receiving an empty headers
         // message suggests that the peer suddenly has nothing to give us
         // (perhaps it reorged to our chain). Clear download state for this peer.
@@ -2958,7 +2968,7 @@ std::optional<node::PackageToValidate> PeerManagerImpl::ProcessInvalidTx(NodeId 
         AddToCompactExtraTransactions(ptx);
     }
     for (const Txid& parent_txid : unique_parents) {
-        if (peer) AddKnownTx(*peer, parent_txid);
+        if (peer) AddKnownTx(*peer, parent_txid.ToUint256());
     }
 
     MaybePunishNodeForTx(nodeid, state);
@@ -4083,10 +4093,10 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         vRecv >> TX_WITH_WITNESS(ptx);
         const CTransaction& tx = *ptx;
 
-        const uint256& txid = ptx->GetHash();
-        const uint256& wtxid = ptx->GetWitnessHash();
+        const Txid& txid = ptx->GetHash();
+        const Wtxid& wtxid = ptx->GetWitnessHash();
 
-        const uint256& hash = peer->m_wtxid_relay ? wtxid : txid;
+        const uint256& hash = peer->m_wtxid_relay ? wtxid.ToUint256() : txid.ToUint256();
         AddKnownTx(*peer, hash);
 
         LOCK2(cs_main, m_tx_download_mutex);

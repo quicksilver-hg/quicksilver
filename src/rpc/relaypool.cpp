@@ -126,7 +126,7 @@ static RPCHelpMan testrelaypoolaccept()
                     {RPCResult::Type::STR, "package-error", /*optional=*/true, "Package validation error, if any (only possible if rawtxs had more than 1 transaction)."},
                     {RPCResult::Type::BOOL, "allowed", /*optional=*/true, "Whether this tx would be accepted to the relay pool. "
                                                        "If not present, the tx was not fully validated due to a failure in another tx in the list."},
-                    {RPCResult::Type::NUM, "vsize", /*optional=*/true, "Virtual transaction size as defined in BIP 141. This is different from actual serialized size for witness transactions as witness data is discounted (only present when 'allowed' is true)"},
+                    {RPCResult::Type::NUM, "vsize", /*optional=*/true, "Sigops-adjusted virtual transaction size: the BIP 141 virtual size, or the size its signature operations count for at -bytespersigop if that is larger (only present when 'allowed' is true)"},
                     {RPCResult::Type::STR, "reject-reason", /*optional=*/true, "Rejection reason (only present when 'allowed' is false)"},
                     {RPCResult::Type::STR, "reject-details", /*optional=*/true, "Rejection details (only present when 'allowed' is false and rejection details exist)"},
                 }},
@@ -213,16 +213,16 @@ static RPCHelpMan testrelaypoolaccept()
 static std::vector<RPCResult> RelayPoolEntryDescription()
 {
     return {
-        RPCResult{RPCResult::Type::NUM, "vsize", "virtual transaction size as defined in BIP 141. This is different from actual serialized size for witness transactions as witness data is discounted."},
+        RPCResult{RPCResult::Type::NUM, "vsize", "sigops-adjusted virtual transaction size: the BIP 141 virtual size, or the size its signature operations count for at -bytespersigop if that is larger"},
         RPCResult{RPCResult::Type::NUM, "weight", "transaction weight as defined in BIP 141."},
         RPCResult{RPCResult::Type::STR, "txwork_surplus", "Quicksilver: surplus per-tx PoW work (actual - floor) as hex arith_uint256, the inclusion/replacement ranking key"},
         RPCResult{RPCResult::Type::NUM, "txwork_rate", "Quicksilver: surplus per-tx PoW work per vsize byte (surplus/vsize); higher = included/preferred first"},
         RPCResult{RPCResult::Type::NUM_TIME, "time", "local time transaction entered pool in seconds since 1 Jan 1970 GMT"},
         RPCResult{RPCResult::Type::NUM, "height", "block height when transaction entered pool"},
         RPCResult{RPCResult::Type::NUM, "descendantcount", "number of in-relay-pool descendant transactions (including this one)"},
-        RPCResult{RPCResult::Type::NUM, "descendantsize", "virtual transaction size of in-relay-pool descendants (including this one)"},
+        RPCResult{RPCResult::Type::NUM, "descendantsize", "sum of the sigops-adjusted virtual sizes (vsize) of this transaction and its in-relay-pool descendants"},
         RPCResult{RPCResult::Type::NUM, "ancestorcount", "number of in-relay-pool ancestor transactions (including this one)"},
-        RPCResult{RPCResult::Type::NUM, "ancestorsize", "virtual transaction size of in-relay-pool ancestors (including this one)"},
+        RPCResult{RPCResult::Type::NUM, "ancestorsize", "sum of the sigops-adjusted virtual sizes (vsize) of this transaction and its in-relay-pool ancestors"},
         RPCResult{RPCResult::Type::STR_HEX, "wtxid", "hash of serialized transaction, including witness data"},
         RPCResult{RPCResult::Type::ARR, "depends", "unconfirmed transactions used as inputs for this transaction",
             {RPCResult{RPCResult::Type::STR_HEX, "transactionid", "parent transaction id"}}},
@@ -393,12 +393,12 @@ static RPCHelpMan getrelaypoolancestors()
     if (!request.params[1].isNull())
         fVerbose = request.params[1].get_bool();
 
-    uint256 hash = ParseHashV(request.params[0], "parameter 1");
+    const Txid hash{Txid::FromUint256(ParseHashV(request.params[0], "parameter 1"))};
 
     const CTxRelayPool& relaypool = EnsureAnyRelayPool(request.context);
     LOCK(relaypool.cs);
 
-    const auto entry{relaypool.GetEntry(Txid::FromUint256(hash))};
+    const auto entry{relaypool.GetEntry(hash)};
     if (entry == nullptr) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Transaction not in the relay pool");
     }
@@ -415,7 +415,7 @@ static RPCHelpMan getrelaypoolancestors()
         UniValue o(UniValue::VOBJ);
         for (CTxRelayPool::txiter ancestorIt : ancestors) {
             const CTxRelayPoolEntry &e = *ancestorIt;
-            const uint256& _hash = e.GetTx().GetHash();
+            const Txid& _hash = e.GetTx().GetHash();
             UniValue info(UniValue::VOBJ);
             entryToJSON(relaypool, info, e);
             o.pushKV(_hash.ToString(), std::move(info));
@@ -454,7 +454,7 @@ static RPCHelpMan getrelaypooldescendants()
     if (!request.params[1].isNull())
         fVerbose = request.params[1].get_bool();
 
-    uint256 hash = ParseHashV(request.params[0], "parameter 1");
+    const Txid hash{Txid::FromUint256(ParseHashV(request.params[0], "parameter 1"))};
 
     const CTxRelayPool& relaypool = EnsureAnyRelayPool(request.context);
     LOCK(relaypool.cs);
@@ -480,7 +480,7 @@ static RPCHelpMan getrelaypooldescendants()
         UniValue o(UniValue::VOBJ);
         for (CTxRelayPool::txiter descendantIt : setDescendants) {
             const CTxRelayPoolEntry &e = *descendantIt;
-            const uint256& _hash = e.GetTx().GetHash();
+            const Txid& _hash = e.GetTx().GetHash();
             UniValue info(UniValue::VOBJ);
             entryToJSON(relaypool, info, e);
             o.pushKV(_hash.ToString(), std::move(info));
@@ -506,12 +506,12 @@ static RPCHelpMan getrelaypoolentry()
         },
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
-    uint256 hash = ParseHashV(request.params[0], "parameter 1");
+    const Txid hash{Txid::FromUint256(ParseHashV(request.params[0], "parameter 1"))};
 
     const CTxRelayPool& relaypool = EnsureAnyRelayPool(request.context);
     LOCK(relaypool.cs);
 
-    const auto entry{relaypool.GetEntry(Txid::FromUint256(hash))};
+    const auto entry{relaypool.GetEntry(hash)};
     if (entry == nullptr) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Transaction not in the relay pool");
     }
@@ -629,7 +629,7 @@ static RPCHelpMan getrelaypoolinfo()
             {
                 {RPCResult::Type::BOOL, "loaded", "True if the initial load attempt of the persisted relay pool finished"},
                 {RPCResult::Type::NUM, "size", "Current tx count"},
-                {RPCResult::Type::NUM, "bytes", "Sum of all virtual transaction sizes as defined in BIP 141. Differs from actual serialized size because witness data is discounted"},
+                {RPCResult::Type::NUM, "bytes", "Sum of the sigops-adjusted virtual sizes (vsize) of all transactions in the relay pool"},
                 {RPCResult::Type::NUM, "usage", "Total memory usage for the relay pool"},
                 {RPCResult::Type::NUM, "maxrelaypool", "Maximum memory usage for the relay pool"},
                 {RPCResult::Type::NUM, "unbroadcastcount", "Current number of transactions that haven't passed initial broadcast yet"},
@@ -971,7 +971,7 @@ static RPCHelpMan submitpackage()
             UniValue rpc_result{UniValue::VOBJ};
             rpc_result.pushKV("package_msg", package_msg);
             UniValue tx_result_map{UniValue::VOBJ};
-            std::set<uint256> replaced_txids;
+            std::set<Txid> replaced_txids;
             for (const auto& tx : txns) {
                 UniValue result_inner{UniValue::VOBJ};
                 result_inner.pushKV("txid", tx->GetHash().GetHex());
@@ -1001,7 +1001,7 @@ static RPCHelpMan submitpackage()
             }
             rpc_result.pushKV("tx-results", std::move(tx_result_map));
             UniValue replaced_list(UniValue::VARR);
-            for (const uint256& hash : replaced_txids) replaced_list.push_back(hash.ToString());
+            for (const Txid& hash : replaced_txids) replaced_list.push_back(hash.ToString());
             rpc_result.pushKV("replaced-transactions", std::move(replaced_list));
             return rpc_result;
         },

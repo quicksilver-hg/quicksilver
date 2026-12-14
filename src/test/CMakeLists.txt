@@ -85,6 +85,8 @@ add_executable(test_quicksilver
   pmt_tests.cpp
   pool_tests.cpp
   pow_tests.cpp
+  pq_chain_tests.cpp
+  pq_tests.cpp
   prevector_tests.cpp
   raii_event_tests.cpp
   random_tests.cpp
@@ -105,9 +107,12 @@ add_executable(test_quicksilver
   sighash_tests.cpp
   sigopcount_tests.cpp
   skiplist_tests.cpp
+  slhdsakey_tests.cpp
+  slhdsa_tests.cpp
   sock_tests.cpp
   span_tests.cpp
   streams_tests.cpp
+  subsidy_curve_i_tests.cpp
   sync_tests.cpp
   timeoffsets_tests.cpp
   torcontrol_tests.cpp
@@ -148,6 +153,7 @@ target_json_data_sources(test_quicksilver
   data/key_io_valid.json
   data/script_tests.json
   data/sighash.json
+  data/slhdsa_sha2_128s.json
   data/tx_invalid.json
   data/tx_valid.json
 )

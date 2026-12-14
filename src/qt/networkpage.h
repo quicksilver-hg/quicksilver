@@ -56,11 +56,11 @@ public:
     //! Outcome of the last manual peer addition, reported by the container that owns
     //! the node handle.
     void setAddPeerResult(const QString& message);
-    //! Show the manual Tor recipe only when there is no onion proxy to use. The fact is
-    //! a parameter rather than a read of netbase because SetProxy() refuses an invalid
-    //! Proxy: a test that installed one could never remove it, and would silently change
-    //! the answer for every case that ran after it in the same binary.
-    void applyTorSetupAdvice(bool onion_proxy_configured);
+    //! Point to the Tor recipe in Options only when there is no onion proxy to use. The
+    //! fact is a parameter rather than a read of netbase because SetProxy() refuses an
+    //! invalid Proxy: a test that installed one could never remove it, and would silently
+    //! change the answer for every case that ran after it in the same binary.
+    Q_INVOKABLE void applyTorSetupAdvice(bool onion_proxy_configured);
 
 Q_SIGNALS:
     //! network_name is what the confirmation calls it: "Public Test", "main network".
@@ -70,6 +70,8 @@ Q_SIGNALS:
     //! A peer address typed by the user, for the container to hand to the node. The
     //! page holds no node handle, so it cannot add the peer itself.
     void addPeerRequested(const QString& address);
+    //! The Tor line asked for the Tor recipe, which is in Settings > Options > Network.
+    void torSetupRequested();
 
 private:
     void buildDeveloperNetworkSection(QVBoxLayout* root, ChainType active_chain);
@@ -84,10 +86,8 @@ private:
     QLabel* m_peers_value{nullptr};
     QLabel* m_sync_value{nullptr};
     QLabel* m_bootstrap_diagnosis{nullptr};
-    QFrame* m_tor_setup_panel{nullptr};
-    QLabel* m_tor_setup_warning{nullptr};
-    QLabel* m_tor_setup_steps{nullptr};
-    QLabel* m_tor_setup_working{nullptr};
+    QLabel* m_tor_setup_pointer{nullptr};
+    QPushButton* m_open_tor_setup_button{nullptr};
     QLineEdit* m_add_peer_edit{nullptr};
     QPushButton* m_add_peer_button{nullptr};
     QPushButton* m_review_consensus_button{nullptr};

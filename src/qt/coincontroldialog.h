@@ -71,12 +71,16 @@ private:
     QMenu *contextMenu;
     QTreeWidgetItem *contextMenuItem;
     QAction* m_copy_transaction_outpoint_action;
+    //! The actions that copy an amount. Off while balances are hidden (S0226-A-05).
+    QList<QAction*> m_copy_amount_actions;
     QAction *lockAction;
     QAction *unlockAction;
 
     const PlatformStyle *platformStyle;
 
     void sortView(int, Qt::SortOrder);
+    bool valuesHidden() const;
+    void applyHiddenValues();
     void updateView();
 
     enum

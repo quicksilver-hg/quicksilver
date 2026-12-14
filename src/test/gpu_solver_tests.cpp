@@ -10,6 +10,7 @@
 #include <crypto/cuckatoo/gpu_solver.h>
 #include <primitives/block.h>
 #include <util/fs.h>
+#include <util/strencodings.h>
 
 #include <test/util/gpucardtables.h>
 
@@ -32,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <string>
@@ -329,7 +331,7 @@ struct EnvGuard {
     EnvGuard() {
         for (const char* name : {"CUCKATOO_GPU_SOLVER", "CUCKATOO_GPU_BUNDLED", "CUCKATOO_GPU_DEVICES",
                                 "CUCKATOO_GPU_TIMEOUT", "CUCKATOO_GPU_FAULT", "QS_SOLVER_STUB_SCRIPT",
-                                "QS_SOLVER_STUB_ARGV", "QS_SOLVER_STUB_ARGV_APPEND",
+                                "QS_SOLVER_STUB_ARGV", "QS_SOLVER_STUB_ARGV_APPEND", "QS_SOLVER_STUB_STDIN",
                                 "QS_SOLVER_STUB_DEVICE_SCRIPTS", "QS_SOLVER_STUB_LISTING"}) {
             const char* value = std::getenv(name);
             saved.emplace_back(name, value ? std::optional<std::string>{value} : std::nullopt);
@@ -955,8 +957,11 @@ BOOST_AUTO_TEST_CASE(the_solver_path_is_never_interpreted_by_a_shell)
     BOOST_REQUIRE_MESSAGE(copy_stub_to(nasty), "could not stage a solver at " << nasty);
 
     const std::string argv_out = tmp_path("qs_stub_argv.txt");
+    const std::string stdin_out = tmp_path("qs_stub_stdin.txt");
     std::remove(argv_out.c_str());
+    std::remove(stdin_out.c_str());
     set_env("QS_SOLVER_STUB_ARGV", argv_out);
+    set_env("QS_SOLVER_STUB_STDIN", stdin_out);
     // Sets the stub's directive script; the solver path is overridden below to
     // point at the staged copy rather than at the stub's build location.
     write_scripted_stub("qs_stub_nasty_path", {"nonce=42", cycle_line(1)}, 0);
@@ -974,20 +979,24 @@ BOOST_AUTO_TEST_CASE(the_solver_path_is_never_interpreted_by_a_shell)
                         ": 99 is the value baked into the path, which only a shell could reach");
 
     // The argv the solver actually received. gpu_solver.h states the contract as
-    // `<path> --device <id> <edgebits> <hex(prepow)> <start_nonce> <max_attempts>`, and a shell
-    // is not the only thing that can break it -- a stray redirection token or a
-    // path split into two words would both show up here as the wrong count.
+    // `<path> --device <id> <edgebits> <start_nonce> <max_attempts>`, with
+    // hex(prepow) on stdin (F-727), and a shell is not the only thing that can
+    // break it -- a stray redirection token or a path split into two words would
+    // both show up here as the wrong count.
     const std::vector<std::string> got = read_lines(argv_out);
-    BOOST_REQUIRE_MESSAGE(got.size() == 6,
-                          "the solver received " << got.size() << " arguments, expected 6");
+    BOOST_REQUIRE_MESSAGE(got.size() == 5,
+                          "the solver received " << got.size() << " arguments, expected 5");
     BOOST_CHECK_EQUAL(got[0], "--device");
     BOOST_CHECK_EQUAL(got[1], "pci:0000:01:00.0");
     BOOST_CHECK_EQUAL(got[2], "28");
-    BOOST_CHECK_EQUAL(got[3], std::string(2 * sizeof(pre), '0'));
-    BOOST_CHECK_EQUAL(got[4], "0");
-    BOOST_CHECK_EQUAL(got[5], "64");
+    BOOST_CHECK_EQUAL(got[3], "0");
+    BOOST_CHECK_EQUAL(got[4], "64");
+    const std::vector<std::string> fed = read_lines(stdin_out);
+    BOOST_REQUIRE_EQUAL(fed.size(), 1U);
+    BOOST_CHECK_EQUAL(fed[0], std::string(2 * sizeof(pre), '0'));
 
     std::remove(argv_out.c_str());
+    std::remove(stdin_out.c_str());
     std::remove(nasty.c_str());
 }
 
@@ -1014,7 +1023,68 @@ BOOST_AUTO_TEST_CASE(explicit_device_arg_is_forwarded)
                         "echo device backend=opencl id=pci:0000:01:00.0 type=gpu integrated=0 mem=0 status=ok name=A\nexit 0\n");
     set_env("QS_SOLVER_STUB_LISTING", listing); set_solver(write_scripted_stub("qs_stub_dev", {}, 0));
     unsigned char pre[96]{}; cuckatoo::Cycle out{}; uint32_t nonce{0}; cuckatoo::GpuSolveBytes(pre, sizeof(pre), 28, "pci:0000:04:00.0", 0, 1, out, nonce);
-    const auto got = read_lines(argv_out); BOOST_REQUIRE_EQUAL(got.size(), 6U); BOOST_CHECK_EQUAL(got[0], "--device"); BOOST_CHECK_EQUAL(got[1], "pci:0000:04:00.0");
+    const auto got = read_lines(argv_out); BOOST_REQUIRE_EQUAL(got.size(), 5U); BOOST_CHECK_EQUAL(got[0], "--device"); BOOST_CHECK_EQUAL(got[1], "pci:0000:04:00.0");
+}
+
+// F-727. A transaction's proof pre-image grows with its inputs and outputs. It
+// used to travel to the helper as hex on the command line, and Windows caps a
+// command line at 32,767 characters, so past about 16 KB of pre-image the
+// helper could not start: every card was benched as faulted and the transfer
+// ground on the processor. Linux caps one argument at 128 KiB, so this
+// pre-image -- 400,000 hex characters -- is past both limits.
+BOOST_AUTO_TEST_CASE(a_large_preimage_reaches_the_helper_on_stdin)
+{
+    EnvGuard g;
+    const std::string argv_out = tmp_path("qs_stub_argv_large.txt");
+    const std::string stdin_out = tmp_path("qs_stub_stdin_large.txt");
+    std::remove(argv_out.c_str()); std::remove(stdin_out.c_str());
+    set_env("QS_SOLVER_STUB_ARGV", argv_out);
+    set_env("QS_SOLVER_STUB_STDIN", stdin_out);
+    set_solver(write_scripted_stub("qs_stub_large", {"nonce=7", cycle_line(1)}, 0));
+
+    std::vector<unsigned char> pre(200000);
+    for (size_t i = 0; i < pre.size(); ++i) pre[i] = static_cast<unsigned char>(i * 131 + 7);
+    cuckatoo::Cycle out{}; uint32_t nonce{0};
+    auto status{cuckatoo::GpuSolveStatus::kNoCycle};
+    const bool ok = cuckatoo::GpuSolveBytes(pre.data(), pre.size(), 28, kStubDevice, 0, 64, out, nonce, {}, {}, &status);
+    BOOST_CHECK_MESSAGE(ok, "a 200,000-byte pre-image did not reach the helper; status " << cuckatoo::GpuSolveStatusName(status));
+    BOOST_CHECK(status == cuckatoo::GpuSolveStatus::kSolved);
+    BOOST_CHECK_EQUAL(nonce, 7u);
+
+    // The command line carries only short fields, whatever the pre-image's size.
+    const std::vector<std::string> got = read_lines(argv_out);
+    BOOST_REQUIRE_EQUAL(got.size(), 5U);
+    BOOST_CHECK_EQUAL(got[0], "--device");
+    BOOST_CHECK_EQUAL(got[1], kStubDevice);
+    BOOST_CHECK_EQUAL(got[2], "28");
+    BOOST_CHECK_EQUAL(got[3], "0");
+    BOOST_CHECK_EQUAL(got[4], "64");
+    // And the pre-image arrived whole on stdin: its hex and one newline.
+    std::ifstream received_file(stdin_out, std::ios::binary);
+    const std::string received{std::istreambuf_iterator<char>(received_file), std::istreambuf_iterator<char>()};
+    BOOST_CHECK_EQUAL(received.size(), 2 * pre.size() + 1);
+    BOOST_CHECK(received == HexStr(pre) + "\n");
+    received_file.close();
+    std::remove(argv_out.c_str()); std::remove(stdin_out.c_str());
+}
+
+// A helper that answers without reading its input -- a wrapper, or one that
+// stops at a bad argument -- must not leave the bridge waiting to write a
+// pre-image far larger than any pipe buffer.
+BOOST_AUTO_TEST_CASE(a_helper_that_never_reads_its_input_does_not_hang_the_bridge)
+{
+    EnvGuard g;
+    set_solver(write_scripted_stub("qs_stub_unread", {"nonce=3", cycle_line(1)}, 0));
+    std::vector<unsigned char> pre(size_t{4} << 20, 0x5a);
+    cuckatoo::Cycle out{}; uint32_t nonce{0};
+    auto status{cuckatoo::GpuSolveStatus::kNoCycle};
+    const auto started = std::chrono::steady_clock::now();
+    const bool ok = cuckatoo::GpuSolveBytes(pre.data(), pre.size(), 28, kStubDevice, 0, 64, out, nonce, {}, {}, &status);
+    BOOST_CHECK_MESSAGE(ok, "status " << cuckatoo::GpuSolveStatusName(status));
+    BOOST_CHECK_EQUAL(nonce, 3u);
+    // Far inside the 30 s no-progress window: the answer came when the helper
+    // exited, not when a watchdog gave up on it.
+    BOOST_CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds{10});
 }
 
 BOOST_AUTO_TEST_CASE(missing_chosen_card_never_falls_back_to_another)

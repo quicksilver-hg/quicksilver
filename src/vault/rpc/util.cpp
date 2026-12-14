@@ -58,7 +58,7 @@ std::shared_ptr<CVault> GetVaultForJSONRPCRequest(const JSONRPCRequest& request)
 
     if (count == 0) {
         throw JSONRPCError(
-            RPC_VAULT_NOT_FOUND, "No vault is loaded. Load a vault using loadvault or create a new one with createvault. (Note: A default vault is no longer automatically created)");
+            RPC_VAULT_NOT_FOUND, "No vault is loaded. Load a vault using loadvault or create a new one with createvault.");
     }
     throw JSONRPCError(RPC_VAULT_NOT_SPECIFIED,
         "Multiple vaults are loaded. Please select which vault to use by requesting the RPC through the /vault/<vaultname> URI path.");
@@ -130,6 +130,15 @@ void HandleVaultError(const std::shared_ptr<CVault> vault, DatabaseStatus& statu
 bilingual_str NotAcceptedText(const std::string& reason)
 {
     return strprintf(_("Not accepted by this node yet (%s). The vault keeps the transaction and will resubmit it automatically."), reason);
+}
+
+void EnsureVaultHasProcessedABlock(const CVault& vault)
+{
+    AssertLockHeld(vault.cs_vault);
+    uint256 hash;
+    if (!vault.TryGetLastBlockHash(hash)) {
+        throw JSONRPCError(RPC_IN_WARMUP, "The vault has not processed a block yet. Try again once the node has connected one.");
+    }
 }
 
 void AppendLastProcessedBlock(UniValue& entry, const CVault& vault)

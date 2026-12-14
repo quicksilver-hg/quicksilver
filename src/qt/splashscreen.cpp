@@ -53,7 +53,7 @@ SplashScreen::SplashScreen(const NetworkStyle* networkStyle)
 
     // define text to place
     QString titleText       = CLIENT_NAME;
-    QString versionText     = QString("Version %1").arg(QString::fromStdString(FormatFullVersion()));
+    QString versionText     = tr("Version %1").arg(QString::fromStdString(FormatFullVersion()));
     QString copyrightText   = QString::fromUtf8(CopyrightHolders("\xc2\xA9 ").c_str());
     const QString& titleAddText    = networkStyle->getTitleAddText();
 

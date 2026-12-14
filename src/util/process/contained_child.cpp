@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <system_error>
+#include <thread>
 #ifdef WIN32
 #include <util/utf16.h>
 #endif
@@ -64,9 +66,11 @@ SpawnFault SpawnFaultFromEnv(const char* env_var)
 // that no platform header is pulled into the shared translation unit above.
 #ifndef WIN32
 
+#include <atomic>
 #include <cerrno>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -91,6 +95,46 @@ int CloseOnExecPipe(int fds[2])
     return -1;
 #endif
 }
+
+void CloseFdPair(int fds[2])
+{
+    for (int i = 0; i < 2; ++i) {
+        if (fds[i] >= 0) close(fds[i]);
+        fds[i] = -1;
+    }
+}
+
+// The stdin writer. The descriptor is non-blocking and every wait on it is a
+// short poll, so `stop` ends the thread within one slice however the child
+// treats its input -- even a process outside the group that somehow holds the
+// read end cannot hold this thread, or the destructor that joins it. A child
+// that exits or closes its input turns the next write into EPIPE, and the
+// SIGPIPE that comes with it is blocked here, in this thread only: it is
+// discarded with the thread rather than delivered to a process that may not
+// ignore it.
+void FeedStdin(int fd, const std::string data, std::atomic<bool>* stop)
+{
+    sigset_t pipe_only;
+    sigemptyset(&pipe_only);
+    sigaddset(&pipe_only, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipe_only, nullptr);
+    constexpr int kStopPollMs = 100;
+    size_t off = 0;
+    while (off < data.size() && !stop->load(std::memory_order_acquire)) {
+        struct pollfd pfd; pfd.fd = fd; pfd.events = POLLOUT; pfd.revents = 0;
+        const int pr = poll(&pfd, 1, kStopPollMs);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr == 0) continue;
+        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) break;  // no reader left
+        const ssize_t w = write(fd, data.data() + off, data.size() - off);
+        if (w < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            break;
+        }
+        off += static_cast<size_t>(w);
+    }
+    close(fd);  // end of stream for the child
+}
 } // namespace
 
 struct ContainedChild::Impl {
@@ -99,11 +143,14 @@ struct ContainedChild::Impl {
     bool reaped{false};
     bool group_gone{false};
     int exit_code{-1};
+    std::thread stdin_writer;
+    std::atomic<bool> stdin_stop{false};
 };
 
 std::unique_ptr<ContainedChild> ContainedChild::Spawn(const std::vector<std::string>& argv,
                                                       ChildStdout stdout_mode,
-                                                      SpawnFault inject)
+                                                      SpawnFault inject,
+                                                      std::string stdin_data)
 {
     if (argv.empty()) return nullptr;
 
@@ -121,9 +168,15 @@ std::unique_ptr<ContainedChild> ContainedChild::Spawn(const std::vector<std::str
     // close-on-exec so a different child cannot keep this child's stream open.
     // dup2 below clears the flag on the stdout copy that this child needs.
     const bool want_pipe = (stdout_mode == ChildStdout::kPipe);
+    const bool feed = !stdin_data.empty();
     int fds[2] = {-1, -1};
+    int in_fds[2] = {-1, -1};
     if (inject == SpawnFault::kPipe) return nullptr;
     if (want_pipe && CloseOnExecPipe(fds) != 0) return nullptr;
+    if (feed && CloseOnExecPipe(in_fds) != 0) {
+        CloseFdPair(fds);
+        return nullptr;
+    }
 
     // The POSIX analogue of Windows' CREATE_SUSPENDED. The child blocks here
     // until the parent has CONFIRMED the process group exists; EOF without the
@@ -135,13 +188,15 @@ std::unique_ptr<ContainedChild> ContainedChild::Spawn(const std::vector<std::str
     // of reach of anything but killpg.
     int sync_fds[2];
     if (CloseOnExecPipe(sync_fds) != 0) {
-        if (want_pipe) { close(fds[0]); close(fds[1]); }
+        CloseFdPair(fds);
+        CloseFdPair(in_fds);
         return nullptr;
     }
 
     const pid_t pid = (inject == SpawnFault::kSpawn) ? -1 : fork();
     if (pid < 0) {
-        if (want_pipe) { close(fds[0]); close(fds[1]); }
+        CloseFdPair(fds);
+        CloseFdPair(in_fds);
         close(sync_fds[0]); close(sync_fds[1]);
         return nullptr;
     }
@@ -156,6 +211,10 @@ std::unique_ptr<ContainedChild> ContainedChild::Spawn(const std::vector<std::str
         if (want_pipe) {
             dup2(fds[1], STDOUT_FILENO);
             close(fds[0]); close(fds[1]);
+        }
+        if (feed) {
+            dup2(in_fds[0], STDIN_FILENO);
+            close(in_fds[0]); close(in_fds[1]);
         }
         // Where the shell redirection `2>/dev/null` used to go. Child stderr is
         // diagnostic chatter; the exit code is what carries a fault. If
@@ -183,7 +242,8 @@ std::unique_ptr<ContainedChild> ContainedChild::Spawn(const std::vector<std::str
         close(sync_fds[1]);   // EOF: the child aborts before exec, so nothing ever runs
         kill(pid, SIGKILL);
         waitpid(pid, nullptr, 0);
-        if (want_pipe) { close(fds[0]); close(fds[1]); }
+        CloseFdPair(fds);
+        CloseFdPair(in_fds);
         return nullptr;
     }
     const char go = 'g';
@@ -192,15 +252,32 @@ std::unique_ptr<ContainedChild> ContainedChild::Spawn(const std::vector<std::str
     if (!released) {
         killpg(pid, SIGKILL);
         waitpid(pid, nullptr, 0);
-        if (want_pipe) { close(fds[0]); close(fds[1]); }
+        CloseFdPair(fds);
+        CloseFdPair(in_fds);
         return nullptr;
     }
     // Past this point the group is an invariant, so the kills below need no guard.
     if (want_pipe) close(fds[1]);
+    if (feed) {
+        close(in_fds[0]);  // the child's end; ours must not keep it open
+        fcntl(in_fds[1], F_SETFL, fcntl(in_fds[1], F_GETFL) | O_NONBLOCK);
+    }
 
     auto impl = std::make_unique<Impl>();
     impl->pid = pid;
     impl->stdout_fd = want_pipe ? fds[0] : -1;
+    if (feed) {
+        try {
+            impl->stdin_writer = std::thread(FeedStdin, in_fds[1], std::move(stdin_data), &impl->stdin_stop);
+        } catch (const std::system_error&) {
+            // No writer, so the child would wait for input that never comes.
+            close(in_fds[1]);
+            killpg(pid, SIGKILL);
+            waitpid(pid, nullptr, 0);
+            if (want_pipe) close(fds[0]);
+            return nullptr;
+        }
+    }
     return std::unique_ptr<ContainedChild>(new ContainedChild(std::move(impl)));
 }
 
@@ -258,6 +335,8 @@ ContainedChild::~ContainedChild()
     if (m_impl->stdout_fd >= 0) close(m_impl->stdout_fd);
     KillGroup();
     if (!m_impl->reaped) Wait();
+    m_impl->stdin_stop.store(true, std::memory_order_release);
+    if (m_impl->stdin_writer.joinable()) m_impl->stdin_writer.join();
 }
 
 } // namespace util
@@ -268,6 +347,25 @@ ContainedChild::~ContainedChild()
 
 namespace util {
 
+namespace {
+// The stdin writer. WriteFile blocks while the pipe is full; it fails, and
+// this thread ends, once the child has read everything or once no process
+// holds the read end -- which the job kill guarantees, since only the child
+// inherited it. The destructor kills the job before it joins.
+void FeedStdin(HANDLE wr, const std::string data)
+{
+    constexpr size_t kChunk{1 << 16};
+    size_t off = 0;
+    while (off < data.size()) {
+        const DWORD want = static_cast<DWORD>(std::min(data.size() - off, kChunk));
+        DWORD n = 0;
+        if (!WriteFile(wr, data.data() + off, want, &n, nullptr) || n == 0) break;
+        off += n;
+    }
+    CloseHandle(wr);  // end of stream for the child
+}
+} // namespace
+
 struct ContainedChild::Impl {
     HANDLE job{nullptr};
     HANDLE process{nullptr};
@@ -276,6 +374,7 @@ struct ContainedChild::Impl {
     HANDLE nul{INVALID_HANDLE_VALUE};
     bool exited{false};
     int exit_code{-1};
+    std::thread stdin_writer;
 };
 
 // WHY A JOB OBJECT, now that there is no shell. The child used to be
@@ -291,11 +390,13 @@ struct ContainedChild::Impl {
 // process dying without running its shutdown.
 std::unique_ptr<ContainedChild> ContainedChild::Spawn(const std::vector<std::string>& argv,
                                                       ChildStdout stdout_mode,
-                                                      SpawnFault inject)
+                                                      SpawnFault inject,
+                                                      std::string stdin_data)
 {
     if (argv.empty()) return nullptr;
     const std::string cmdline = WindowsCommandLine(argv);
     const bool want_pipe = (stdout_mode == ChildStdout::kPipe);
+    const bool feed = !stdin_data.empty();
 
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
@@ -307,6 +408,14 @@ std::unique_ptr<ContainedChild> ContainedChild::Spawn(const std::vector<std::str
     // The read end is ours alone. Left inheritable, the child would hold a copy
     // and the pipe would never report EOF even after the child exited.
     if (want_pipe) SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    // The same for stdin, the other way round: the write end is ours alone.
+    HANDLE in_rd = nullptr, in_wr = nullptr;
+    if (feed && !CreatePipe(&in_rd, &in_wr, &sa, 0)) {
+        if (rd) CloseHandle(rd);
+        if (wr) CloseHandle(wr);
+        return nullptr;
+    }
+    if (feed) SetHandleInformation(in_wr, HANDLE_FLAG_INHERIT, 0);
 
     // STARTF_USESTDHANDLES requires all three to be valid. Under a scheduled
     // task, and under quicksilver, there is no console, so GetStdHandle can
@@ -332,13 +441,14 @@ std::unique_ptr<ContainedChild> ContainedChild::Spawn(const std::vector<std::str
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     si.StartupInfo.hStdOutput = want_pipe ? wr : nul;
     si.StartupInfo.hStdError = (nul != INVALID_HANDLE_VALUE) ? nul : si.StartupInfo.hStdOutput;
-    si.StartupInfo.hStdInput = (nul != INVALID_HANDLE_VALUE) ? nul : nullptr;
+    si.StartupInfo.hStdInput = feed ? in_rd : (nul != INVALID_HANDLE_VALUE) ? nul : nullptr;
 
     // Spawn may run on several worker threads at once. bInheritHandles alone
     // would let this child inherit every other in-flight child's pipe. Limit
     // inheritance to the handles named as this child's standard streams.
     std::vector<HANDLE> inherited_handles;
     if (want_pipe) inherited_handles.push_back(wr);
+    if (feed) inherited_handles.push_back(in_rd);
     if (nul != INVALID_HANDLE_VALUE) inherited_handles.push_back(nul);
     SIZE_T attribute_bytes = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attribute_bytes);
@@ -376,10 +486,12 @@ std::unique_ptr<ContainedChild> ContainedChild::Spawn(const std::vector<std::str
                                         nullptr, nullptr, &si.StartupInfo, &pi);
     if (si.lpAttributeList) DeleteProcThreadAttributeList(si.lpAttributeList);
     if (want_pipe) CloseHandle(wr);  // parent must drop its write end or the pipe never sees EOF
+    if (feed) CloseHandle(in_rd);    // and its copy of the child's stdin, or a writer never sees the child go
     if (!spawned) {
         if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
         if (job) CloseHandle(job);
         if (rd) CloseHandle(rd);
+        if (in_wr) CloseHandle(in_wr);
         return nullptr;
     }
     if (job_ok) job_ok = AssignProcessToJobObject(job, pi.hProcess) != 0;
@@ -399,6 +511,7 @@ std::unique_ptr<ContainedChild> ContainedChild::Spawn(const std::vector<std::str
         if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
         if (job) CloseHandle(job);
         if (rd) CloseHandle(rd);
+        if (in_wr) CloseHandle(in_wr);
         return nullptr;
     }
     if (ResumeThread(pi.hThread) == static_cast<DWORD>(-1)) {
@@ -409,6 +522,7 @@ std::unique_ptr<ContainedChild> ContainedChild::Spawn(const std::vector<std::str
         if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
         CloseHandle(job);
         if (rd) CloseHandle(rd);
+        if (in_wr) CloseHandle(in_wr);
         return nullptr;
     }
 
@@ -418,6 +532,17 @@ std::unique_ptr<ContainedChild> ContainedChild::Spawn(const std::vector<std::str
     impl->thread = pi.hThread;
     impl->stdout_rd = rd;
     impl->nul = nul;
+    if (feed) {
+        try {
+            impl->stdin_writer = std::thread(FeedStdin, in_wr, std::move(stdin_data));
+        } catch (const std::system_error&) {
+            // No writer, so the child would wait for input that never comes.
+            // The handle's destructor kills the job and closes every handle.
+            CloseHandle(in_wr);
+            ContainedChild discarded{std::move(impl)};
+            return nullptr;
+        }
+    }
     return std::unique_ptr<ContainedChild>(new ContainedChild(std::move(impl)));
 }
 
@@ -486,6 +611,12 @@ ContainedChild::~ContainedChild()
     if (!m_impl->exited) {
         KillGroup();
         Wait();
+    }
+    if (m_impl->stdin_writer.joinable()) {
+        // The leader may have exited on its own while something it started
+        // still holds the stdin pipe; the kill is what ends the writer's wait.
+        KillGroup();
+        m_impl->stdin_writer.join();
     }
     if (m_impl->stdout_rd) CloseHandle(m_impl->stdout_rd);
     if (m_impl->thread) CloseHandle(m_impl->thread);

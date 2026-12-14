@@ -8,13 +8,18 @@
 // Usage:
 //   qsgpusolve-opencl --version        (or -version)
 //   qsgpusolve-opencl --list-devices
-//   qsgpusolve-opencl [--device <id>] <edgebits> <preimage_hex> <start_nonce> <max_attempts>
+//   qsgpusolve-opencl [--device <id>] <edgebits> <start_nonce> <max_attempts>
+//
+// The pre-image is read from standard input as hex, to end of stream; trailing
+// whitespace is ignored. It used to be an argument, and a transaction with a
+// few hundred inputs made the command line too long to start the helper on
+// Windows (F-727).
 //
 // Exit codes -- the bridge in ../gpu_solver.cpp maps these, and
 // test/lint/lint-cuckatoo-solver-filenames.py asserts this block stays here:
 //   0  solved (output above), or no cycle in the requested nonce window;
 //      for --list-devices, the runtime loaded (zero devices included)
-//   2  usage error: bad arguments, or unparseable preimage hex
+//   2  usage error: bad arguments, or unparseable preimage hex on stdin
 //   3  this binary was compiled for a different EDGEBITS than requested
 //   4  no usable GPU device for this backend: no OpenCL loader, a --device that
 //      is not present, a kernel that does not compile, or a failed start-up probe
@@ -46,7 +51,7 @@ int Usage(const char* argv0)
     std::fprintf(stderr,
                  "usage: %s --version\n"
                  "       %s --list-devices\n"
-                 "       %s [--device <id>] <edgebits> <preimage_hex> <start_nonce> <max_attempts>\n",
+                 "       %s [--device <id>] <edgebits> <start_nonce> <max_attempts> < preimage_hex\n",
                  argv0, argv0, argv0);
     return qsgpu::kExitUsage;
 }
@@ -59,9 +64,9 @@ int Nibble(char c)
     return -1;
 }
 
-bool ParseHex(const char* hex, std::vector<char>& out)
+bool ParseHex(const std::string& hex, std::vector<char>& out)
 {
-    const size_t size = std::strlen(hex);
+    const size_t size = hex.size();
     if ((size & 1) != 0 || size < 8) return false;
     out.resize(size / 2);
     for (size_t i = 0; i < out.size(); ++i) {
@@ -69,6 +74,25 @@ bool ParseHex(const char* hex, std::vector<char>& out)
         if (high < 0 || low < 0) return false;
         out[i] = static_cast<char>((high << 4) | low);
     }
+    return true;
+}
+
+// The whole of stdin, with trailing whitespace (the bridge's newline, or a
+// CRLF from a console) removed. Bounded so that a stream which never ends
+// cannot exhaust memory: a pre-image is one transaction or one header, far
+// below this.
+bool ReadPreimageHex(std::string& out)
+{
+    constexpr size_t kMaxHex{size_t{64} << 20};
+    char buf[1 << 16];
+    for (;;) {
+        const size_t n = std::fread(buf, 1, sizeof(buf), stdin);
+        out.append(buf, n);
+        if (out.size() > kMaxHex) return false;
+        if (n == 0) break;
+    }
+    if (std::ferror(stdin)) return false;
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ' || out.back() == '\t')) out.pop_back();
     return true;
 }
 
@@ -111,16 +135,18 @@ int main(int argc, char** argv)
         device = argv[2];
         first = 3;
     }
-    if (argc - first != 4) return Usage(argv[0]);
+    if (argc - first != 3) return Usage(argv[0]);
     uint32_t edgebits{0};
     if (!ParseDecimal(argv[first], edgebits)) return Usage(argv[0]);
     if (edgebits != EDGEBITS) {
         std::fprintf(stderr, "qsgpusolve-opencl: edgebits %u != compiled EDGEBITS %d\n", edgebits, EDGEBITS);
         return qsgpu::kExitEdgeBits;
     }
-    std::vector<char> preimage;
     uint32_t start{0}, attempts{0};
-    if (!ParseHex(argv[first + 1], preimage) || !ParseDecimal(argv[first + 2], start) || !ParseDecimal(argv[first + 3], attempts)) return Usage(argv[0]);
+    if (!ParseDecimal(argv[first + 1], start) || !ParseDecimal(argv[first + 2], attempts)) return Usage(argv[0]);
+    std::string hex;
+    std::vector<char> preimage;
+    if (!ReadPreimageHex(hex) || !ParseHex(hex, preimage)) return Usage(argv[0]);
 
     qsgpu::ApplyRusticlDefault();
     std::string error;

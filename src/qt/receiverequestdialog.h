@@ -31,11 +31,14 @@ private Q_SLOTS:
     void on_btnCopyURI_clicked();
     void on_btnCopyAddress_clicked();
     void updateDisplayUnit();
+    //! Hide balance is on: Copy URI is off, since the URI can carry the amount (S0226-A-05).
+    void applyHiddenValues();
 
 private:
     Ui::ReceiveRequestDialog *ui;
     VaultModel* model{nullptr};
     SendCoinsRecipient info;
+    bool valuesHidden() const;
 };
 
 #endif // QUICKSILVER_QT_RECEIVEREQUESTDIALOG_H

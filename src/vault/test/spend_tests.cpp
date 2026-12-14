@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <optional>
@@ -58,7 +59,6 @@ public:
     CpuOnlyGrind(const CpuOnlyGrind&) = delete;
     CpuOnlyGrind& operator=(const CpuOnlyGrind&) = delete;
 
-private:
     static void SetEnv(const char* name, const std::optional<std::string>& value)
     {
 #ifdef WIN32
@@ -71,6 +71,7 @@ private:
         }
 #endif
     }
+private:
     std::vector<std::pair<const char*, std::optional<std::string>>> m_saved;
 };
 
@@ -91,7 +92,7 @@ BOOST_FIXTURE_TEST_CASE(ExactValueChange, SpendTestingSetup)
 
     // Quicksilver is feeless: tiny remainders remain exact-value change.
     auto check_tx = [&vault, input_amount](CAmount leftover_input_amount) {
-        CRecipient recipient{PubKeyDestination({}), input_amount - leftover_input_amount};
+        CRecipient recipient{PKHash{}, input_amount - leftover_input_amount};
         CCoinControl coin_control;
         coin_control.m_change_type = OutputType::BASE58;
         auto res = CreateTransaction(*vault, {recipient}, /*change_pos=*/std::nullopt, coin_control);
@@ -203,7 +204,7 @@ BOOST_FIXTURE_TEST_CASE(MaximumSignedTxSizeIncludesThePowTail, SpendTestingSetup
     CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
     auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
 
-    CRecipient recipient{PubKeyDestination({}), 1 * COIN};
+    CRecipient recipient{PKHash{}, 1 * COIN};
     CCoinControl coin_control;
     coin_control.m_change_type = OutputType::BASE58;
     auto res = CreateTransaction(*vault, {recipient}, /*change_pos=*/std::nullopt, coin_control);
@@ -231,6 +232,43 @@ BOOST_FIXTURE_TEST_CASE(MaximumSignedTxSizeIncludesThePowTail, SpendTestingSetup
     BOOST_CHECK_EQUAL(est.weight, est.bytes * WITNESS_SCALE_FACTOR);
 }
 
+// S0192-A-07: the four-argument estimate takes one spent output per input. A list
+// that does not match is refused, not read past tx.vin or left short of inputs
+// (a short list understated the estimate). S0189-B-02 class: an input naming an
+// output its vault transaction lacks is refused rather than asserted.
+BOOST_FIXTURE_TEST_CASE(MaximumSignedTxSizeRefusesMismatchedInputs, SpendTestingSetup)
+{
+    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
+
+    CRecipient recipient{PKHash{}, 1 * COIN};
+    CCoinControl coin_control;
+    coin_control.m_change_type = OutputType::BASE58;
+    auto res = CreateTransaction(*vault, {recipient}, /*change_pos=*/std::nullopt, coin_control);
+    BOOST_REQUIRE_MESSAGE(res, util::ErrorString(res).original);
+    const CTransactionRef tx = res->tx;
+    BOOST_REQUIRE_EQUAL(tx->vin.size(), 1U);
+
+    LOCK(vault->cs_vault);
+    const CVaultTx* parent{vault->GetVaultTx(tx->vin[0].prevout.hash)};
+    BOOST_REQUIRE(parent);
+    const CTxOut spent{parent->tx->vout.at(tx->vin[0].prevout.n)};
+
+    const TxSize matched{CalculateMaximumSignedTxSize(*tx, vault.get(), {spent}, &coin_control)};
+    BOOST_CHECK_GT(matched.weight, 0);
+    const TxSize too_few{CalculateMaximumSignedTxSize(*tx, vault.get(), std::vector<CTxOut>{}, &coin_control)};
+    BOOST_CHECK_EQUAL(too_few.weight, -1);
+    BOOST_CHECK_EQUAL(too_few.bytes, -1);
+    const TxSize too_many{CalculateMaximumSignedTxSize(*tx, vault.get(), {spent, spent}, &coin_control)};
+    BOOST_CHECK_EQUAL(too_many.weight, -1);
+    BOOST_CHECK_EQUAL(too_many.bytes, -1);
+
+    CMutableTransaction past_end{*tx};
+    past_end.vin[0].prevout.n = parent->tx->vout.size();
+    const TxSize missing{CalculateMaximumSignedTxSize(CTransaction{past_end}, vault.get(), &coin_control)};
+    BOOST_CHECK_EQUAL(missing.weight, -1);
+}
+
 // The proof must hold against the FINISHED transaction, not against the estimate it
 // was ground from. The size estimate is an upper bound by construction, but it is
 // built from descriptor metadata that has been wrong before -- upstream's taproot
@@ -247,7 +285,7 @@ BOOST_FIXTURE_TEST_CASE(SignedTransactionCarriesEnoughWork, SpendTestingSetup)
     // work 1 and every cycle meets its target: the check below could not fail
     // (F-668, S0207-C-01). The byte and new-output terms still scale, so 150
     // outputs need several cycles' worth of work at the shipped parameters.
-    const std::vector<CRecipient> recipients(150, CRecipient{PubKeyDestination({}), COIN / 100});
+    const std::vector<CRecipient> recipients(150, CRecipient{PKHash{}, COIN / 100});
     CCoinControl coin_control;
     coin_control.m_change_type = OutputType::BASE58;
     auto res = CreateTransaction(*vault, recipients, /*change_pos=*/std::nullopt, coin_control);
@@ -313,7 +351,7 @@ BOOST_FIXTURE_TEST_CASE(create_transaction_does_not_hold_vault_lock_while_grindi
         probe.join();
     };
 
-    CRecipient recipient{PubKeyDestination({}), 1 * COIN};
+    CRecipient recipient{PKHash{}, 1 * COIN};
     CCoinControl coin_control;
     coin_control.m_change_type = OutputType::BASE58;
     auto res = CreateTransaction(*vault, {recipient}, /*change_pos=*/std::nullopt, coin_control,
@@ -326,6 +364,38 @@ BOOST_FIXTURE_TEST_CASE(create_transaction_does_not_hold_vault_lock_while_grindi
     BOOST_CHECK_MESSAGE(lock_was_available.load(),
                         "cs_vault was held during the proof-of-work grind; every other vault "
                         "operation blocks for the grind's full duration");
+}
+
+// F-727: a graphics helper that fails on the transfer path is benched and the
+// proof is finished on the processor. The card's fault text sends the operator
+// to the debug log, which used to say nothing about it.
+BOOST_FIXTURE_TEST_CASE(a_failed_graphics_helper_is_logged_on_the_transfer_path, SpendTestingSetup)
+{
+    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
+
+    // The stub lists one card (its default listing) and exits 2 on every solve.
+    const fs::path script{m_path_root / "f727-helper.stub"};
+    {
+        std::ofstream f{script};
+        f << "exit 2\n";
+    }
+    CpuOnlyGrind::SetEnv("QS_SOLVER_STUB_SCRIPT", fs::PathToString(script));
+    CpuOnlyGrind::SetEnv("CUCKATOO_GPU_SOLVER", SOLVER_STUB_PATH);
+    cuckatoo::ResetGpuDiscoveryForTesting();
+
+    CRecipient recipient{PKHash{}, 1 * COIN};
+    CCoinControl coin_control;
+    coin_control.m_change_type = OutputType::BASE58;
+    {
+        ASSERT_DEBUG_LOG("tx-pow: graphics helper failed on device pci:0000:01:00.0 (status=solver-error): the helper exited with code 2");
+        auto res = CreateTransaction(*vault, {recipient}, /*change_pos=*/std::nullopt, coin_control);
+        BOOST_CHECK_MESSAGE(res, util::ErrorString(res).original);
+    }
+    CpuOnlyGrind::SetEnv("QS_SOLVER_STUB_SCRIPT", std::nullopt);
+    CpuOnlyGrind::SetEnv("CUCKATOO_GPU_SOLVER", std::nullopt);
+    cuckatoo::ResetGpuDiscoveryForTesting();
+    fs::remove(script);
 }
 
 // fTxPowNoCycle is an opt-in sandbox boundary for tests whose subject is transaction
@@ -373,7 +443,7 @@ BOOST_FIXTURE_TEST_CASE(signing_failure_names_a_locked_vault, SpendTestingSetup)
     BOOST_REQUIRE(vault->Lock());
     BOOST_REQUIRE(vault->IsLocked());
 
-    CRecipient recipient{PubKeyDestination({}), 1 * COIN};
+    CRecipient recipient{PKHash{}, 1 * COIN};
     CCoinControl coin_control;
     coin_control.m_change_type = OutputType::BASE58;
     {
@@ -413,7 +483,7 @@ BOOST_FIXTURE_TEST_CASE(signing_failure_names_the_input_and_reason, SpendTesting
 
     // One preselected input, so the message's "1 of 1" is fixed.
     const COutPoint spent{WITH_LOCK(vault->cs_vault, return AvailableCoins(*vault).All().at(0).outpoint)};
-    CRecipient recipient{PubKeyDestination({}), 1 * COIN};
+    CRecipient recipient{PKHash{}, 1 * COIN};
     CCoinControl coin_control;
     coin_control.m_change_type = OutputType::BASE58;
     coin_control.m_allow_other_inputs = false;
@@ -451,7 +521,7 @@ BOOST_FIXTURE_TEST_CASE(max_tx_weight_caps_the_finished_transaction, SpendTestin
 {
     CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
     auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
-    const CRecipient recipient{PubKeyDestination({}), 1 * COIN};
+    const CRecipient recipient{PKHash{}, 1 * COIN};
     const auto create{[&](std::optional<int> cap) {
         CCoinControl coin_control;
         coin_control.m_change_type = OutputType::BASE58;
@@ -530,7 +600,7 @@ BOOST_FIXTURE_TEST_CASE(max_tx_weight_never_under_budgets_a_witness_spend, Spend
     auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(chainman.GetMutex(), return chainman.ActiveChain()), witness_key);
     BOOST_REQUIRE_EQUAL(WITH_LOCK(vault->cs_vault, return AvailableCoins(*vault).GetTotalAmount()), 5 * COIN);
 
-    const CRecipient recipient{PubKeyDestination({}), 1 * COIN};
+    const CRecipient recipient{PKHash{}, 1 * COIN};
     const auto create{[&](std::optional<int> cap) {
         CCoinControl coin_control;
         coin_control.m_change_type = OutputType::BECH32;
@@ -580,7 +650,7 @@ BOOST_FIXTURE_TEST_CASE(max_tx_weight_is_tight_for_a_mixed_input_set, SpendTesti
     BOOST_REQUIRE_EQUAL(WITH_LOCK(vault->cs_vault, return AvailableCoins(*vault).GetTotalAmount()), 6 * COIN);
 
     // 5 coins out of two 3-coin coins: selection has to take both.
-    const CRecipient recipient{PubKeyDestination({}), 5 * COIN};
+    const CRecipient recipient{PKHash{}, 5 * COIN};
     const auto create{[&](std::optional<int> cap) {
         CCoinControl coin_control;
         coin_control.m_change_type = OutputType::BASE58;

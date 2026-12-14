@@ -8,19 +8,25 @@
 #include <arith_uint256.h>
 #include <chain.h>
 #include <chainparams.h>
+#include <coins.h>
 #include <consensus/amount.h>
 #include <consensus/params.h>
+#include <consensus/validation.h>
 #include <crypto/cuckatoo/cuckatoo.h>
 #include <crypto/cuckatoo/gpu_solver.h>
+#include <crypto/slhdsa/slhdsa.h>
 #include <key.h>
 #include <key_io.h>
+#include <policy/policy.h>
 #include <pow.h>
 #include <primitives/transaction.h>
-#include <psqt.h>
 #include <script/descriptor.h>
 #include <script/interpreter.h>
 #include <script/sign.h>
 #include <script/signingprovider.h>
+#include <script/solver.h>
+#include <slhdsakey.h>
+#include <support/cleanse.h>
 #include <tinyformat.h>
 #include <util/result.h>
 #include <util/strencodings.h>
@@ -48,27 +54,19 @@ namespace {
 
 util::Result<void> ImportAgentDescriptor(AllotmentSpendContext& context)
 {
-    // Exactly one public 2-of-2 leaf, A first and C second. Keep this boundary
-    // narrower than the descriptor parser: ranged keys, extra leaves, alternate
-    // thresholds, private descriptors and duplicate role keys are not allotments.
-    static const std::regex shape{R"(^tr\(([0-9a-f]{64}),multi_a\(2,([0-9a-f]{64}),([0-9a-f]{64})\)\)#[0-9a-z]{8}$)"};
+    // F-724 (D7): exactly slh(A), the public single-key form, and A's 48-byte seed. Keep this
+    // boundary narrower than the descriptor parser: ranged keys and private descriptors are not allotments.
+    static const std::regex shape{R"(^slh\(([0-9a-f]{64})\)#[0-9a-z]{8}$)"};
     std::smatch roles;
     const std::string& descriptor{context.bundle.funding_descriptor};
-    const std::string shape_error{"funding_descriptor must be a canonical tr(V,multi_a(2,A,C)) descriptor with distinct public keys"};
+    const std::string shape_error{"funding_descriptor must be a canonical slh(A) descriptor"};
     if (!std::regex_match(descriptor, roles, shape)) {
-        return util::Error{Untranslated(shape_error)};
-    }
-    const XOnlyPubKey vault_key{ParseHex(roles[1].str())};
-    const XOnlyPubKey agent_key{ParseHex(roles[2].str())};
-    const XOnlyPubKey cosigner_key{ParseHex(roles[3].str())};
-    if (!vault_key.IsFullyValid() || !agent_key.IsFullyValid() || !cosigner_key.IsFullyValid() ||
-        vault_key == agent_key || vault_key == cosigner_key || agent_key == cosigner_key) {
         return util::Error{Untranslated(shape_error)};
     }
     FlatSigningProvider parsed;
     std::string error;
     auto descs{Parse(descriptor, parsed, error, /*require_checksum=*/true)};
-    if (descs.size() != 1 || descs[0]->ToString() != descriptor || !parsed.keys.empty()) {
+    if (descs.size() != 1 || descs[0]->ToString() != descriptor || !parsed.slh_keys.empty()) {
         return util::Error{Untranslated(shape_error)};
     }
     std::vector<CScript> scripts;
@@ -78,63 +76,20 @@ util::Result<void> ImportAgentDescriptor(AllotmentSpendContext& context)
     if (scripts[0] != GetScriptForDestination(context.funding_destination)) {
         return util::Error{Untranslated("funding_descriptor does not match the bundle funding address")};
     }
-    const CKey key{DecodeSecret(context.bundle.agent_secret)};
-    if (!key.IsValid()) {
-        return util::Error{Untranslated("agent_secret_wif is not a valid private key for this chain")};
+    const std::string& seed_hex{context.bundle.agent_secret};
+    if (seed_hex.size() != 2 * slhdsa::SEED_SIZE || !IsHex(seed_hex)) {
+        return util::Error{Untranslated("agent_secret_seed is not a 48-byte SLH-DSA seed in hex")};
     }
-    const CPubKey pubkey{key.GetPubKey()};
-    if (XOnlyPubKey(pubkey) != agent_key) {
-        return util::Error{Untranslated("agent_secret_wif does not match the descriptor agent key")};
+    std::vector<unsigned char> seed{ParseHex(seed_hex)};
+    SLHDSAKey key{SLHDSAKey::FromSeed(std::span<const unsigned char, slhdsa::SEED_SIZE>{seed.data(), slhdsa::SEED_SIZE})};
+    memory_cleanse(seed.data(), seed.size());
+    const std::vector<unsigned char> agent_pubkey{ParseHex(roles[1].str())};
+    if (key.GetPubKey() != uint256{Span{agent_pubkey}}) {
+        return util::Error{Untranslated("agent_secret_seed does not match the descriptor's key")};
     }
     context.funding_script = scripts[0];
-    context.signing_provider.keys.emplace(pubkey.GetID(), key);
-    context.signing_provider.pubkeys.emplace(pubkey.GetID(), pubkey);
+    context.signing_provider.slh_keys.emplace(key.GetPubKey(), std::move(key));
     return {};
-}
-
-// The generic dummy signer accepts every key, including Taproot key-path keys,
-// and its Schnorr dummy is 64 bytes even in MAXIMUM mode. Allotments must price
-// their A+C leaf and allow the 65-byte explicit-sighash form of each signature.
-class MaximumAllotmentSignatureCreator final : public BaseSignatureCreator {
-    const std::map<std::pair<XOnlyPubKey, uint256>, std::vector<unsigned char>>& m_allowed;
-public:
-    explicit MaximumAllotmentSignatureCreator(const SignatureData& leaf_data) : m_allowed{leaf_data.taproot_script_sigs} {}
-    const BaseSignatureChecker& Checker() const override { return DUMMY_MAXIMUM_SIGNATURE_CREATOR.Checker(); }
-    bool CreateSig(const SigningProvider&, std::vector<unsigned char>&, const CKeyID&, const CScript&, SigVersion) const override { return false; }
-    bool CreateSchnorrSig(const SigningProvider& provider, std::vector<unsigned char>& sig, const XOnlyPubKey& pubkey,
-                          const uint256* leaf_hash, const uint256* merkle_root, SigVersion version) const override
-    {
-        if (version != SigVersion::TAPSCRIPT || leaf_hash == nullptr || !m_allowed.contains({pubkey, *leaf_hash})) return false;
-        if (!DUMMY_MAXIMUM_SIGNATURE_CREATOR.CreateSchnorrSig(provider, sig, pubkey, leaf_hash, merkle_root, version)) return false;
-        sig.resize(65);
-        sig.back() = SIGHASH_ALL;
-        return true;
-    }
-};
-
-util::Result<CMutableTransaction> MaximumAllotmentSpend(const AllotmentSpendContext& context,
-                                                       const PartiallySignedQuicksilverTransaction& psqt)
-{
-    CMutableTransaction maximum{*psqt.tx};
-    const HidingSigningProvider public_provider{&context.signing_provider, /*hide_secret=*/true, /*hide_origin=*/false};
-    for (size_t i{0}; i < maximum.vin.size(); ++i) {
-        SignatureData allowed;
-        psqt.inputs[i].FillSignatureData(allowed);
-        // Restrict dummy signatures to the sole canonical leaf and its A/C keys.
-        const auto& leaf{*psqt.inputs[i].m_tap_scripts.begin()};
-        const uint256 leaf_hash{psqt.inputs[i].m_tap_script_sigs.begin()->first.second};
-        for (const auto offset : {1, 35}) {
-            const XOnlyPubKey pubkey{Span{leaf.first.first}.subspan(offset, 32)};
-            allowed.taproot_script_sigs.try_emplace({pubkey, leaf_hash}, std::vector<unsigned char>{});
-        }
-        const MaximumAllotmentSignatureCreator creator{allowed};
-        SignatureData dummy;
-        if (!ProduceSignature(public_provider, creator, context.funding_script, dummy) || dummy.scriptWitness.stack.size() != 4) {
-            return util::Error{Untranslated("Could not price the allotment script-path witness.")};
-        }
-        UpdateInput(maximum.vin[i], dummy);
-    }
-    return maximum;
 }
 
 util::Result<void> ProveAgentSpend(CMutableTransaction& transaction,
@@ -155,10 +110,6 @@ util::Result<void> ProveAgentSpend(CMutableTransaction& transaction,
     // loses funds).
     transaction.nAnchorHeight = static_cast<uint32_t>(anchor->nHeight);
 
-    // The agent grinds before the cosigner signs, so price the largest witness
-    // the canonical A+C leaf can carry. A larger size only lowers the target;
-    // a proof found for it still holds for the real, smaller witness. The proof
-    // pre-image omits signatures and witness, so co-signing preserves the proof.
     const arith_uint256 target{UintToArith256(proof_target)};
 
     const std::vector<unsigned char> preimage{CTransaction(transaction).PowPreimage(anchor->GetBlockHash())};
@@ -197,9 +148,8 @@ util::Result<void> ProveAgentSpend(CMutableTransaction& transaction,
             return util::Error{Untranslated("Could not produce per-tx proof-of-work")};
         }
         // A cycle is necessary but not sufficient: it must also meet the target this
-        // transaction's size implies. Required work was 1 before the byte-pricing flag day,
-        // so the first cycle always passed; it does not now, and a single attempt
-        // would fail almost every time.
+        // transaction's size implies, which the first cycle found almost never does,
+        // so keep trying from the next nonce.
         if (UintToArith256(cuckatoo::CuckatooProofHash(cycle)) <= target) break;
         if (nonce == std::numeric_limits<uint32_t>::max()) {
             return util::Error{Untranslated("Could not produce per-tx proof-of-work")};
@@ -228,6 +178,13 @@ util::Result<AllotmentSignedSpend> CreateSignedAllotmentSpendWithInputs(const Al
     }
     if (!IsValidDestination(destination)) {
         return util::Error{Untranslated("Agent allotment spend destination is not valid for this chain.")};
+    }
+    // D8: from the post-quantum fork height a block may create only witness v2 (slhdsa) and OP_RETURN
+    // outputs. The spend can be mined only above its anchor, the header tip, so when the block after
+    // the anchor is at the fork height or later the refusal is certain. Without an anchor the agent
+    // does not know the height, and the node refuses the spend instead.
+    if (anchor && anchor->nHeight + 1 >= consensus.nPQForkHeight && !IsAllowedOutputFromPQFork(GetScriptForDestination(destination))) {
+        return util::Error{Untranslated(strprintf("Only slhdsa addresses are accepted. %s is not one.", EncodeDestination(destination)))};
     }
 
     const AllotmentPolicyState state{
@@ -272,37 +229,50 @@ util::Result<AllotmentSignedSpend> CreateSignedAllotmentSpendWithInputs(const Al
         transaction.vout.emplace_back(change_amount, context.funding_script);
     }
 
-    PartiallySignedQuicksilverTransaction psqt{transaction};
-    for (size_t i{0}; i < inputs.size(); ++i) {
-        psqt.inputs[i].witness_utxo = CTxOut{inputs[i].amount, context.funding_script};
-    }
-    const auto txdata{PrecomputePSQTData(psqt)};
-    for (size_t i{0}; i < inputs.size(); ++i) {
-        // False is expected: A signs its half, C is absent, and nothing finalizes.
-        SignPSQTInput(context.signing_provider, psqt, i, &txdata, SIGHASH_DEFAULT, nullptr, /*finalize=*/false);
-        const auto& input{psqt.inputs[i]};
-        if (input.m_tap_script_sigs.size() != 1 || input.m_tap_scripts.size() != 1 || !input.m_tap_key_sig.empty()) {
-            return util::Error{Untranslated("Agent allotment signing failed.")};
+    // A v2 witness is about 7.9 KB per input, so a spend from many small outputs can pass the standard
+    // weight and never relay. Refuse it before spending 0.7 s per input on signatures. Witness bytes:
+    // segwit marker and flag (2), then per input an item count (1), a length prefix (3) and the signature.
+    {
+        const int64_t witness_bytes{2 + static_cast<int64_t>(transaction.vin.size()) * (1 + 3 + static_cast<int64_t>(slhdsa::SIGNATURE_SIZE))};
+        const int64_t estimated_weight{GetTransactionWeight(CTransaction{transaction}) + witness_bytes};
+        if (estimated_weight > MAX_STANDARD_TX_WEIGHT) {
+            return util::Error{Untranslated(strprintf("Agent allotment spend needs %u funding outputs, too many for one transaction to relay. Spend a smaller amount.", transaction.vin.size()))};
         }
-        const auto& leaf{*input.m_tap_scripts.begin()};
-        transaction.vin[i].scriptWitness.stack = {{}, input.m_tap_script_sigs.begin()->second, leaf.first.first, *leaf.second.begin()};
     }
 
+    // F-623: prove first, then sign. A SIGHASH_DEFAULT witness v2 signature covers the proof-of-work
+    // tail, and the proof pre-image leaves out the witness, so the proof is ground on the unsigned
+    // spend. Its target is priced on the signed size: each input carries a placeholder witness of
+    // exactly a signature's size (SLH-DSA signatures have a fixed size, and SIGHASH_DEFAULT adds no
+    // hash-type byte), which the real signature then replaces byte for byte.
     uint256 proof_target;
     if (prove) {
-        auto maximum{MaximumAllotmentSpend(context, psqt)};
-        if (!maximum) return util::Error{util::ErrorString(maximum)};
-        proof_target = GetTxPowTarget(consensus, anchor, CTransaction{*maximum});
+        for (CTxIn& in : transaction.vin) in.scriptWitness.stack = {std::vector<unsigned char>(slhdsa::SIGNATURE_SIZE, 0)};
+        proof_target = GetTxPowTarget(consensus, anchor, CTransaction{transaction});
+        for (CTxIn& in : transaction.vin) in.scriptWitness.SetNull();
         auto proof_result{ProveAgentSpend(transaction, anchor, consensus, proof_target, cancel, allow_cpu_txpow)};
         if (!proof_result) return util::Error{util::ErrorString(proof_result)};
-        psqt.tx->nAnchorHeight = transaction.nAnchorHeight;
-        psqt.tx->nCycle = transaction.nCycle;
-        psqt.tx->nPowNonce = transaction.nPowNonce;
+    }
+
+    // F-724 (D7): the agent signs alone with A, pure deterministic SLH-DSA with the empty context
+    // that witness v2 spends use (about 0.7 s per input). The witness is the signature only. Without
+    // a proof (-prove=0, offline tests only) the signature covers an empty tail, so that spend can
+    // never be valid on its own; it is not meant to relay.
+    std::map<COutPoint, Coin> coins;
+    for (const AllotmentSpendInput& input : inputs) {
+        coins.emplace(input.prevout, Coin{CTxOut{input.amount, context.funding_script}, /*nHeightIn=*/0, /*fCoinBaseIn=*/false});
+    }
+    std::map<int, bilingual_str> input_errors;
+    if (!SignTransaction(transaction, &context.signing_provider, coins, SIGHASH_DEFAULT, input_errors)) {
+        return util::Error{Untranslated("Agent allotment signing failed.")};
+    }
+    // The signed size is the size the proof was priced on.
+    if (prove && GetTxPowTarget(consensus, anchor, CTransaction{transaction}) != proof_target) {
+        return util::Error{Untranslated("Could not produce per-tx proof-of-work")};
     }
 
     return AllotmentSignedSpend{
         .transaction = CTransaction{transaction},
-        .psqt = std::move(psqt),
         .proof_target = proof_target,
         .policy_check = check,
         .change_amount = change_amount,

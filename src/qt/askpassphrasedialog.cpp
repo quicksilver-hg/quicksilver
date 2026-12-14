@@ -76,6 +76,7 @@ AskPassphraseDialog::AskPassphraseDialog(Mode _mode, QWidget *parent, SecureStri
             break;
         case ChangePass: // Ask old passphrase + new passphrase x2
             setWindowTitle(tr("Change passphrase"));
+            ui->passLabel1->setText(tr("Old passphrase"));
             ui->warningLabel->setText(tr("Enter the old passphrase and new passphrase for the vault."));
             break;
     }
@@ -168,7 +169,7 @@ void AskPassphraseDialog::accept()
         {
             if(model->changePassphrase(oldpass, newpass1))
             {
-                auto* box = new QMessageBox(QMessageBox::Information, tr("Vault encrypted"),
+                auto* box = new QMessageBox(QMessageBox::Information, tr("Passphrase changed"),
                                      tr("Vault passphrase was successfully changed."),
                                      QMessageBox::Ok, this);
                 box->setObjectName(QStringLiteral("changePassSuccess"));
@@ -188,7 +189,7 @@ void AskPassphraseDialog::accept()
         }
         else
         {
-            auto* box = new QMessageBox(QMessageBox::Critical, tr("Vault encryption failed"),
+            auto* box = new QMessageBox(QMessageBox::Critical, tr("Passphrase change failed"),
                                  tr("The supplied passphrases do not match."),
                                  QMessageBox::Ok, this);
             box->setObjectName(QStringLiteral("changePassMismatch"));
@@ -217,7 +218,7 @@ void AskPassphraseDialog::finishEncrypt(const SecureString& newpass1, const Secu
                                               "<qt>" +
                                                   tr("Your vault is about to be encrypted. ") + encryption_reminder + " " +
                                                   tr("Are you sure you wish to encrypt your vault?") +
-                                                  "</b></qt>",
+                                                  "</qt>",
                                               QMessageBox::Cancel | QMessageBox::Yes, this);
         msgBoxWarning->setObjectName(QStringLiteral("encryptVaultReminder"));
         msgBoxWarning->setDefaultButton(QMessageBox::Cancel);

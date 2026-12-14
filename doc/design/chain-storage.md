@@ -136,9 +136,12 @@ matches it.
   plus a margin (F-601, measured 2026-11-10 at about 0.07 GB/year). The 128 / 26 GB
   first-year capacity figures above remain the design ceiling.
 - A pruned node keeps the last 2016 blocks, one week at 300 s spacing, and serves them to
-  peers (F-703; upstream's 288 blocks are only one day here). It still asks a pruned peer
-  only for blocks within 288 of that peer's tip, the depth older nodes serve, so old and
-  new nodes work together; a later release raises that once the network has upgraded.
+  peers (F-703; upstream's 288 blocks are only one day here). It asks a pruned peer for
+  blocks within 2016 of that peer's tip, and only once it has all of that peer's headers,
+  so a node more than 2016 blocks behind is not disconnected: it waits for a full peer.
+  It seeks pruned peers only while its own tip is less than 1008 blocks (3.5 days) old.
+  A pruned peer older than v0.1.10 serves only 288 blocks and disconnects a node that
+  asks it for an older one.
 - The desktop keeps the full chain by default. If pruning is selected, its
   whole-GB control has a 4 GB minimum, rounded up from the 2,956 MiB floor.
 - `MIN_DISK_SPACE_FOR_BLOCK_FILES` is 2,956 MiB on main and publictest. Its

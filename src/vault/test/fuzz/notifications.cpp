@@ -58,7 +58,7 @@ FUZZ_TARGET(vault_notifications, .init = initialize_setup)
 {
     SeedRandomStateForTest(SeedRand::ZEROS);
     FuzzedDataProvider fuzzed_data_provider{buffer.data(), buffer.size()};
-    SetMockTime(ConsumeTime(fuzzed_data_provider));
+    SetMockTime(std::chrono::seconds{ConsumeTime(fuzzed_data_provider)});
     // The total amount, to be distributed to the vaults a and b in txs
     // without fee. Thus, the balance of the vaults should always equal the
     // total amount.

@@ -39,11 +39,11 @@ The 2026-07-29 repositioning described a gateway with six components. Measured a
 
 | component | status | what actually exists |
 | --- | --- | --- |
-| policy engine | **partial** | `CheckAllotmentSpend` applies a funding limit and a daily limit (`allotmentpolicy.cpp`) through the `checkpolicy`, `checkbundle` and `signbundle` commands. It is the agent's own check, and the vault enforces the daily limit too: `CVault::CosignAgentAllotmentSpend` refuses a co-signature that would take what it has co-signed for the allotment in the UTC day over the limit (F-661). The funding limit is not checked at co-signing |
-| capability issuance | **partial** | the allotment is a taproot output, `tr(V,multi_a(2,A,C))`. The vault keeps the reclaim key V and the cosigner key C, and its bundle (`CVault::ExportAgentAllotmentPolicyBundle`) gives the agent only A, which cannot spend alone. This is not a capability token |
-| revocation | **shipped** | Stop (`CVault::StopAgentAllotment`) makes the vault refuse every later co-signature, so the agent can produce no new spend. A spend the vault has already co-signed and broadcast still confirms. The vault takes the remaining coins back alone, by key path with V, at the cost of one proof |
+| policy engine | **partial** | `CheckAllotmentSpend` applies a funding limit and a daily limit (`allotmentpolicy.cpp`) through the `checkpolicy` and `spend` commands. It is the agent's own check, and nothing else enforces either limit: the vault takes no part in an agent spend |
+| capability issuance | **partial** | the allotment is a single-key post-quantum address, `slh(A)`, with A fresh random key material. The vault keeps a copy of A, and its bundle (`CVault::ExportAgentAllotmentPolicyBundle`) gives the agent A, which spends alone. This is not a capability token |
+| revocation | **absent** | there is no stop switch. The vault takes the remaining coins back alone, with a coin-control send signed by its copy of A, at the cost of one proof. A spend the agent has already relayed may confirm first |
 | durable job queue | **absent** | nothing |
-| receipts | **shipped** | `allotmentstore` persists payment receipts and their activities, and `checkbundle` merges them |
+| receipts | **shipped** | `allotmentstore` persists payment receipts and their activities, and `spend` merges them |
 | authenticated API distinct from RPC | **absent** | `quicksilver-agent` is a command-line tool. It does not listen |
 
 So the gateway is roughly half built, and the half that is built needed no listener and
@@ -57,17 +57,15 @@ cannot alter or steal the payment. This is backed by existing code — see
 [delegation.md](delegation.md) §1.
 
 **Must never be said: that limits are guarantees.** The script does not contain a limit,
-and the vault co-signs any request for an active allotment that passes its checks. The
-funding limit is the agent's own check; an agent that ignores it is stopped only when the
-user stops the allotment. The daily limit is also checked by the vault before it co-signs.
-Stop binds only spends the vault has not already signed. Do not call it a protocol guarantee either. The
-interface says this in as many words — the word *guarantee* appears once on the agent
+and the agent spends alone. The funding and daily limits are the agent's own check; an
+agent that ignores them is stopped only when the user takes the coins back. The
+interface says this in as many words — the word *guaranteed* appears once on the agent
 screen, negated (`src/qt/agentallotmentpage.cpp`) — and it must stay that way.
 
-The honest summary of what a user gets: a funded allotment whose spending the user can
-review, with receipts. A stolen agent key spends nothing on its own, because every spend
-needs the vault's co-signature. Once the vault has co-signed, the exposure is that
-transaction. The protocol still does not enforce the numeric limit.
+The honest summary of what a user gets: a funded allotment the agent spends on its own,
+with receipts, which the user can take back at any time. A stolen agent key spends
+everything at the allotment's address: what the user funds is what is at risk. The
+protocol does not enforce the numeric limits.
 
 **Trigger for revisiting:** revocation is the component whose absence matters most,
 because it is the difference between "I have decided to stop this agent" and "I must move

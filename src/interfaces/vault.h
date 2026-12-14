@@ -69,12 +69,6 @@ struct CommitOutcome {
     std::optional<std::string> not_accepted_reason;
 };
 
-//! A co-signed agent spend the vault committed.
-struct CosignOutcome {
-    CTransactionRef tx;
-    CommitOutcome commit;
-};
-
 //! Interface for accessing a vault.
 class Vault
 {
@@ -116,26 +110,20 @@ public:
     //! The backup state Home shows.
     virtual vault::BackupState getBackupState() = 0;
 
-    //! Create a co-signed agent allotment and its taproot funding output.
+    //! Create an agent allotment: one fresh SLH-DSA key, slh(A), whose copy this vault keeps.
     virtual util::Result<vault::AgentAllotmentRecord> recordAgentAllotmentSetup(const std::string& label, CAmount funding_limit, CAmount daily_limit) = 0;
 
-    //! Return co-signed agent allotment records stored in the vault.
+    //! Return the agent allotment records stored in the vault.
     virtual std::vector<vault::AgentAllotmentRecord> listAgentAllotmentRecords() = 0;
 
-    //! Build the JSON policy request for a co-signed agent allotment.
+    //! Build the JSON policy request for an agent allotment.
     virtual std::string agentAllotmentPolicyRequest(const vault::AgentAllotmentRecord& record, CAmount funding_available) = 0;
 
     //! Parse and validate an agent allotment policy request.
     virtual util::Result<vault::AgentAllotmentPolicyRequestMetadata> validateAgentAllotmentPolicyRequest(const std::string& request_json) = 0;
 
-    //! Export a co-sign bundle: the public descriptor, the agent's key, and the funding outputs.
+    //! Export the agent's bundle: the public descriptor, the agent's key, and the funding outputs.
     virtual util::Result<vault::AgentAllotmentPolicyBundle> agentAllotmentPolicyBundle(const std::string& request_json) = 0;
-
-    //! Verify and co-sign the agent's proved request, then commit it.
-    virtual util::Result<CosignOutcome> cosignAgentAllotmentSpend(const std::string& psqt_base64) = 0;
-
-    //! Stop co-signing new requests for this allotment.
-    virtual bool stopAgentAllotment(const std::string& id) = 0;
 
     //! Get vault name.
     virtual std::string getVaultName() = 0;
@@ -207,16 +195,16 @@ public:
                                                           VaultOrderForm order_form) = 0;
 
     //! Get a transaction.
-    virtual CTransactionRef getTx(const uint256& txid) = 0;
+    virtual CTransactionRef getTx(const Txid& txid) = 0;
 
     //! Get transaction information.
-    virtual VaultTx getVaultTx(const uint256& txid) = 0;
+    virtual VaultTx getVaultTx(const Txid& txid) = 0;
 
     //! Get list of all vault transactions.
     virtual std::set<VaultTx> getVaultTxs() = 0;
 
     //! Try to get updated status for a particular transaction, if possible without blocking.
-    virtual bool tryGetTxStatus(const uint256& txid,
+    virtual bool tryGetTxStatus(const Txid& txid,
                                 VaultTxStatus& tx_status,
                                 int& num_blocks,
                                 int64_t& block_time) = 0;
@@ -225,7 +213,7 @@ public:
     virtual bool spendsUnconfirmedChange(const CTransaction& tx) = 0;
 
     //! Try to get transaction details, if possible without blocking and with an initialized vault tip.
-    virtual bool tryGetVaultTxDetails(const uint256& txid,
+    virtual bool tryGetVaultTxDetails(const Txid& txid,
                                       VaultTx& tx,
                                       VaultTxStatus& tx_status,
                                       VaultOrderForm& order_form,
@@ -295,6 +283,9 @@ public:
     // Get default address type.
     virtual OutputType getDefaultAddressType() = 0;
 
+    //! Whether witness v2 (SLH-DSA) addresses can be used: the next block is at the post-quantum fork height (F-724).
+    virtual bool isPQActive() = 0;
+
     //! Unload the vault. `load_on_start` is written straight to the startup vault
     //! list: false unlists it, which is what `Close vault` means, and std::nullopt
     //! leaves the list untouched -- for an unload the application intends to reverse
@@ -323,7 +314,7 @@ public:
     virtual std::unique_ptr<Handler> handleAddressBookChanged(AddressBookChangedFn fn) = 0;
 
     //! Register handler for transaction changed messages.
-    using TransactionChangedFn = std::function<void(const uint256& txid, ChangeType status)>;
+    using TransactionChangedFn = std::function<void(const Txid& txid, ChangeType status)>;
     virtual std::unique_ptr<Handler> handleTransactionChanged(TransactionChangedFn fn) = 0;
 
     //! Register handler for a transfer abandoned because its proof expired.
@@ -331,7 +322,7 @@ public:
     virtual std::unique_ptr<Handler> handleTransferExpired(TransferExpiredFn fn) = 0;
 
     //! Transfers abandoned because their proof expired, not yet announced. Each once.
-    virtual std::vector<uint256> takeExpiredTransfers() = 0;
+    virtual std::vector<Txid> takeExpiredTransfers() = 0;
 
     //! Register handler for keypool changed messages.
     using CanGetAddressesChangedFn = std::function<void()>;

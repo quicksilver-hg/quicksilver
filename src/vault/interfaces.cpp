@@ -37,7 +37,6 @@
 using common::PSQTError;
 using interfaces::Chain;
 using interfaces::CommitOutcome;
-using interfaces::CosignOutcome;
 using interfaces::FoundBlock;
 using interfaces::Handler;
 using interfaces::MakeSignalHandler;
@@ -186,13 +185,6 @@ public:
     {
         return m_vault->ValidateAgentAllotmentPolicyRequest(request_json);
     }
-    util::Result<CosignOutcome> cosignAgentAllotmentSpend(const std::string& psqt_base64) override
-    {
-        auto cosigned{m_vault->CosignAgentAllotmentSpend(psqt_base64)};
-        if (!cosigned) return util::Error{util::ErrorString(cosigned)};
-        return CosignOutcome{cosigned->tx, ToCommitOutcome(cosigned->commit)};
-    }
-    bool stopAgentAllotment(const std::string& id) override { return m_vault->StopAgentAllotment(id); }
     util::Result<AgentAllotmentPolicyBundle> agentAllotmentPolicyBundle(const std::string& request_json) override
     {
         return m_vault->ExportAgentAllotmentPolicyBundle(request_json);
@@ -353,7 +345,7 @@ public:
         }
         return ToCommitOutcome(committed);
     }
-    CTransactionRef getTx(const uint256& txid) override
+    CTransactionRef getTx(const Txid& txid) override
     {
         LOCK(m_vault->cs_vault);
         auto mi = m_vault->mapVault.find(txid);
@@ -362,7 +354,7 @@ public:
         }
         return {};
     }
-    VaultTx getVaultTx(const uint256& txid) override
+    VaultTx getVaultTx(const Txid& txid) override
     {
         LOCK(m_vault->cs_vault);
         auto mi = m_vault->mapVault.find(txid);
@@ -380,7 +372,7 @@ public:
         }
         return result;
     }
-    bool tryGetTxStatus(const uint256& txid,
+    bool tryGetTxStatus(const Txid& txid,
                         interfaces::VaultTxStatus& tx_status,
                         int& num_blocks,
                         int64_t& block_time) override
@@ -411,7 +403,7 @@ public:
         LOCK(m_vault->cs_vault);
         return SpendsUnconfirmedChange(*m_vault, tx.vin);
     }
-    bool tryGetVaultTxDetails(const uint256& txid,
+    bool tryGetVaultTxDetails(const Txid& txid,
                               VaultTx& tx,
                               VaultTxStatus& tx_status,
                               VaultOrderForm& order_form,
@@ -567,7 +559,8 @@ public:
         for (const auto& output : outputs) {
             coins.emplace_back();
             auto it = m_vault->mapVault.find(output.hash);
-            if (it != m_vault->mapVault.end()) {
+            // An outpoint past the transaction's outputs gets an empty entry, like an unknown one (S0189-B-02).
+            if (it != m_vault->mapVault.end() && output.n < it->second.tx->vout.size()) {
                 int depth = m_vault->GetTxDepthInMainChain(it->second);
                 if (depth >= 0) {
                     coins.back() = MakeVaultTxOut(*m_vault, it->second, output.n, depth);
@@ -583,7 +576,8 @@ public:
     {
         return m_vault->GetScriptPubKeyMan(type, /*internal=*/false) != nullptr;
     }
-    OutputType getDefaultAddressType() override { return m_vault->m_default_address_type; }
+    OutputType getDefaultAddressType() override { return m_vault->GetDefaultAddressType(); }
+    bool isPQActive() override { return m_vault->IsPQActive(); }
     bool remove(std::optional<bool> load_on_start = false) override
     {
         return RemoveVault(m_context, m_vault, load_on_start);
@@ -610,13 +604,13 @@ public:
     std::unique_ptr<Handler> handleTransactionChanged(TransactionChangedFn fn) override
     {
         return MakeSignalHandler(m_vault->NotifyTransactionChanged.connect(
-            [fn](const uint256& txid, ChangeType status) { fn(txid, status); }));
+            [fn](const Txid& txid, ChangeType status) { fn(txid, status); }));
     }
     std::unique_ptr<Handler> handleTransferExpired(TransferExpiredFn fn) override
     {
         return MakeSignalHandler(m_vault->NotifyTransferExpired.connect(fn));
     }
-    std::vector<uint256> takeExpiredTransfers() override { return m_vault->TakeExpiredTransfers(); }
+    std::vector<Txid> takeExpiredTransfers() override { return m_vault->TakeExpiredTransfers(); }
     std::unique_ptr<Handler> handleCanGetAddressesChanged(CanGetAddressesChangedFn fn) override
     {
         return MakeSignalHandler(m_vault->NotifyCanGetAddressesChanged.connect(fn));
@@ -661,7 +655,7 @@ public:
     }
     void flush() override { return FlushVaults(m_context); }
     void stop() override { return StopVaults(m_context); }
-    void setMockTime(int64_t time) override { return SetMockTime(time); }
+    void setMockTime(int64_t time) override { return SetMockTime(std::chrono::seconds{time}); }
     void schedulerMockForward(std::chrono::seconds delta) override { Assert(m_context.scheduler)->MockForward(delta); }
 
     //! VaultLoader methods

@@ -214,6 +214,18 @@ class MiningZeroClaimTest(QuicksilverTestFramework):
         assert_equal(reindexed, node0.gettxoutsetinfo("muhash"))
         self.assert_zero_claim_block(tip_height)
 
+        self.log.info("Zero-claim mining crosses the post-quantum fork: its OP_RETURN payout stays allowed (D8)")
+        fork = node0.getblockcount() + 3
+        for i in range(self.num_nodes):
+            self.restart_node(i, extra_args=self.extra_args[i] + [f"-testactivationheight=pqfork@{fork}"])
+        self.connect_nodes(0, 1)
+        crossed = self.mine_zero_claim(node0, 5)
+        assert_greater_than(crossed[-1], fork)
+        assert_equal(node0.getbestblockhash(), node1.getbestblockhash())
+        for height in crossed:
+            self.assert_zero_claim_block(height)
+        self.log.info("zero-claim heights %d..%d across the fork at %d", crossed[0], crossed[-1], fork)
+
         self.log.info("Neither mining role had a block refused")
         for node in self.nodes:
             assert b"rejected reason=" not in node.debug_log_path.read_bytes()

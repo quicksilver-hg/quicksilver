@@ -18,7 +18,6 @@ class QObject;
 
 namespace gpusituation {
 void RunDiscovery(uint8_t edgebits, QObject* receiver, std::function<void(const cuckatoo::GpuDiscovery&)> done);
-QString ReasonClause(const cuckatoo::GpuDevice& device);
 enum class RowMode { kAutomatic, kChoose };
 QString RowState(const cuckatoo::GpuDevice& device, RowMode mode, bool ticked);
 QString MissingRowState();

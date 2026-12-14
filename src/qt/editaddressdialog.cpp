@@ -147,6 +147,14 @@ void EditAddressDialog::accept()
             // Only adding a receiving row sets these, and this dialog adds only
             // sending rows (S0222-A-02).
             break;
+        case AddressTableModel::VAULT_WRITE_FAILURE: {
+            auto* box = new QMessageBox(QMessageBox::Warning, windowTitle(),
+                tr("The vault could not save this change to the address book."),
+                QMessageBox::Ok, this);
+            box->setObjectName(QStringLiteral("editAddressWriteFailed"));
+            GUIUtil::ShowModalDialogAsynchronously(box);
+            break;
+        }
         }
         return;
     }

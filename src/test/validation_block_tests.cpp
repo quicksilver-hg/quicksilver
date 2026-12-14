@@ -26,7 +26,9 @@
 using node::BlockAssembler;
 
 namespace validation_block_tests {
-struct MinerTestingSetup : public SandboxingSetup {
+struct MinerTestingSetup : public TestingSetup {
+    // The chain pays anyone-can-spend P2WSH, which the relay rule refuses (F-677); the subject is reorgs, not standardness.
+    MinerTestingSetup() : TestingSetup{ChainType::SANDBOX, {.extra_args = {"-acceptnonstdtxn=1"}}} {}
     std::shared_ptr<CBlock> Block(const uint256& prev_hash);
     std::shared_ptr<const CBlock> GoodBlock(const uint256& prev_hash);
     std::shared_ptr<const CBlock> BadBlock(const uint256& prev_hash);

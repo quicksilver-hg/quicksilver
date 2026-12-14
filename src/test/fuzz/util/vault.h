@@ -67,6 +67,24 @@ struct FuzzedVault {
     CTxDestination GetDestination(FuzzedDataProvider& fuzzed_data_provider)
     {
         auto type{fuzzed_data_provider.PickValueInArray(OUTPUT_TYPES)};
+        if (type == OutputType::SLHDSA) {
+            // The fuzz chain has no fork height (F-724), so the vault must refuse an SLH-DSA destination.
+            assert(vault->RefuseSLHDSABeforeFork());
+            assert(!vault->GetNewDestination(type, ""));
+            assert(!vault->GetNewChangeDestination(type));
+        }
+        if (type == OutputType::BECH32M) {
+            // F-677: the vault makes no Taproot address or change, though it holds tr() descriptors.
+            assert(vault->RefuseBech32m(type));
+            assert(!vault->GetNewDestination(type, ""));
+            assert(!vault->GetNewChangeDestination(type));
+        }
+        if (type == OutputType::SLHDSA || type == OutputType::BECH32M) {
+            static constexpr auto MADE_TYPES = std::array{OutputType::BASE58, OutputType::BECH32};
+            type = fuzzed_data_provider.PickValueInArray(MADE_TYPES);
+        }
+        // The mirror (D8): with no fork height every other type stays allowed.
+        assert(!vault->RefuseTypeFromFork(type));
         if (fuzzed_data_provider.ConsumeBool()) {
             return *Assert(vault->GetNewDestination(type, ""));
         } else {

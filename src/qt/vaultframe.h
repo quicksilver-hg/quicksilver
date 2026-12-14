@@ -40,11 +40,9 @@ inline constexpr char CONSENSUS_ENABLED_SETTING[] = "Desktop/ConsensusEnabled";
 inline constexpr char CONSENSUS_CHOICE_MADE_SETTING[] = "Desktop/ConsensusChoiceMade";
 
 /**
- * A container for embedding all vault-related
- * controls into QuicksilverGUI. The purpose of this class is to allow future
- * refinements of the vault controls with minimal need for further
- * modifications to QuicksilverGUI, thus greatly simplifying merges while
- * reducing the risk of breaking top-level stuff.
+ * The desktop's page area inside QuicksilverGUI: the vault views, and also the
+ * node-level pages (launch, consensus review, network), the mining model and the
+ * saved consensus opt-in.
  */
 class VaultFrame : public QFrame
 {
@@ -60,7 +58,7 @@ public:
     void setMiningStatus(const interfaces::MiningStatus& status);
     //! Block tip for the Home Node panel. A negative height means it is not known yet.
     void setChainTip(int height, const QDateTime& block_time);
-    //! GUI sync snapshot for the Home Node panel and every Network page.
+    //! GUI sync snapshot for the Home Node panel and the Network page.
     void setSyncState(ClientModel::SyncState sync_state, double progress, int peers, int blocks, int answered, bool behind_known_headers);
     void setVaultRuntimeAvailable(bool available);
 
@@ -105,6 +103,8 @@ Q_SIGNALS:
     void miningRequested();
     //! The top-level Mine page, the one in use with no vault open, asked for the solver setting.
     void solverSettingsRequested();
+    //! The Network page asked for the Tor recipe in Settings > Options > Network.
+    void torSetupRequested();
     //! Home asked for the Ledger page.
     void ledgerRequested();
     void miningStatusUpdated(const interfaces::MiningStatus& status);
@@ -156,10 +156,10 @@ public:
 
     /** Undo a consensus opt-in the user declined to see through.
      *
-     * The opt-in is saved by the page that offers it, before anything is asked of the
-     * open vault. If the user then backs out of closing it, the saved answer has to go
-     * back with them -- otherwise the desktop believes consensus is on while nothing
-     * has started it, which is the state a failed start already leaves behind.
+     * The opt-in is saved before anything is asked of the open vault. If the user then
+     * backs out of closing it, the saved answer has to go back with them -- otherwise
+     * the desktop believes consensus is on while nothing has started it. A failed
+     * start turns the setting off the same way (markConsensusInitializationFailed).
      */
     void revertConsensusOptIn() { setConsensusEnabled(false); }
 

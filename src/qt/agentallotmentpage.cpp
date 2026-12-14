@@ -13,13 +13,7 @@
 #include <agent/allotmentpolicy.h>
 #include <chainparams.h>
 #include <common/args.h>
-#include <consensus/params.h>
-#include <core_io.h>
-#include <interfaces/node.h>
 #include <key_io.h>
-#include <node/context.h>
-#include <psqt.h>
-#include <script/solver.h>
 #include <util/fs.h>
 #include <util/fs_helpers.h>
 #include <util/readwritefile.h>
@@ -35,7 +29,6 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
-#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
@@ -170,16 +163,6 @@ QString ScantxoutsetRecoveryCommand(const QString& address)
              ShellQuote(address));
 }
 
-//! The base64 PSQT from a pasted spend request: the value of its psqt= line, or
-//! the whole paste when there is no such line.
-QString PastedSpendRequest(const QString& pasted)
-{
-    for (const QString& line : pasted.split(QLatin1Char('\n'))) {
-        if (line.trimmed().startsWith(QStringLiteral("psqt="))) return line.trimmed().mid(5).trimmed();
-    }
-    return pasted.trimmed();
-}
-
 void ClearLayout(QLayout* layout)
 {
     while (QLayoutItem* item = layout->takeAt(0)) {
@@ -215,7 +198,7 @@ AgentAllotmentPage::AgentAllotmentPage(QWidget* parent)
     root->setSpacing(14);
 
     auto* intro = MakeMutedLabel(
-        tr("Create an allotment, fund its address, and review every spend request from the agent."),
+        tr("Create an allotment, fund its address, and give the agent its bundle. The agent spends alone."),
         contents);
     intro->setObjectName(QStringLiteral("agentAllotmentIntro"));
 
@@ -227,15 +210,15 @@ AgentAllotmentPage::AgentAllotmentPage(QWidget* parent)
     intro->setParent(risk_panel);
     risk_layout->addWidget(intro);
 
-    auto* dishonest_agent = MakeMutedLabel(tr("The agent holds one key and this vault holds the other. The agent cannot spend without this vault's signature."), risk_panel);
+    auto* dishonest_agent = MakeMutedLabel(tr("The agent holds the allotment's key and spends without this vault. This vault keeps a copy of the key and can take unspent funds back at any time."), risk_panel);
     dishonest_agent->setObjectName(QStringLiteral("agentAllotmentDishonestAgentRisk"));
     risk_layout->addWidget(dishonest_agent);
 
-    auto* compromised_host = MakeMutedLabel(tr("Stop an allotment and this vault refuses every later request. A request the vault has already signed and broadcast still confirms."), risk_panel);
+    auto* compromised_host = MakeMutedLabel(tr("Anyone who takes the agent's key can spend everything at the allotment's address. What you fund is what is at risk."), risk_panel);
     compromised_host->setObjectName(QStringLiteral("agentAllotmentCompromisedHostRisk"));
     risk_layout->addWidget(compromised_host);
 
-    auto* guarantee = MakeMutedLabel(tr("The agent checks its spending limits, and this vault also refuses a spend over the daily limit. Limits are not guaranteed."), risk_panel);
+    auto* guarantee = MakeMutedLabel(tr("The agent enforces its own spending limits. Nothing on the chain enforces them, so they are not guaranteed."), risk_panel);
     guarantee->setObjectName(QStringLiteral("agentAllotmentGuaranteeRisk"));
     risk_layout->addWidget(guarantee);
 
@@ -284,7 +267,7 @@ AgentAllotmentPage::AgentAllotmentPage(QWidget* parent)
     acceptance_layout->setContentsMargins(0, 6, 0, 0);
     acceptance_layout->setSpacing(10);
 
-    m_acceptance = new QCheckBox(tr("I understand that every spend by this agent needs this vault to co-sign it,\nand that I must back up this vault again after creating it."), acceptance_panel);
+    m_acceptance = new QCheckBox(tr("I understand that the agent spends without this vault's approval, that everything I fund is at risk\nif the agent's computer is compromised, and that I must back up this vault again after creating it."), acceptance_panel);
     m_acceptance->setObjectName(QStringLiteral("agentAllotmentAcceptanceCheck"));
     acceptance_layout->addWidget(m_acceptance);
 
@@ -295,7 +278,7 @@ AgentAllotmentPage::AgentAllotmentPage(QWidget* parent)
     m_create_button = new QPushButton(tr("Create agent allotment"), acceptance_panel);
     m_create_button->setObjectName(QStringLiteral("agentAllotmentCreateButton"));
     m_create_button->setProperty("class", QStringLiteral("primaryActionButton"));
-    m_create_button->setToolTip(tr("Creates an allotment with separate agent and vault keys and reserves its funding address."));
+    m_create_button->setToolTip(tr("Creates an allotment with a new key for the agent, keeps a copy in this vault, and reserves its funding address."));
     action_row->addWidget(m_create_button);
 
     m_state_label = new QLabel(acceptance_panel);
@@ -392,40 +375,6 @@ AgentAllotmentPage::AgentAllotmentPage(QWidget* parent)
     receipt_layout->addLayout(receipt_action_row);
     root->addWidget(receipt_panel);
 
-    auto* cosign_panel = new QFrame(contents);
-    cosign_panel->setObjectName(QStringLiteral("agentAllotmentCosignPanel"));
-    QVBoxLayout* cosign_layout = BenchPanel::Install(cosign_panel, tr("Agent spend request")).body;
-    cosign_layout->setSpacing(8);
-    m_cosign_edit = new QPlainTextEdit(cosign_panel);
-    m_cosign_edit->setObjectName(QStringLiteral("agentAllotmentCosignEdit"));
-    m_cosign_edit->setPlaceholderText(tr("Paste the agent's spend request (psqt=…)"));
-    m_cosign_edit->setMinimumHeight(84);
-    m_cosign_edit->setTabChangesFocus(true);
-    cosign_layout->addWidget(m_cosign_edit);
-    auto* cosign_actions = new QHBoxLayout();
-    cosign_actions->setContentsMargins(0, 0, 0, 0);
-    cosign_actions->setSpacing(10);
-    m_cosign_review_button = new QPushButton(tr("Review"), cosign_panel);
-    m_cosign_review_button->setObjectName(QStringLiteral("agentAllotmentReviewCosignButton"));
-    m_cosign_review_button->setProperty("class", QStringLiteral("benchQuiet"));
-    cosign_actions->addWidget(m_cosign_review_button);
-    m_cosign_button = new QPushButton(tr("Co-sign and broadcast"), cosign_panel);
-    // DU's unchanged viewport guard locates the final action by this object name.
-    m_cosign_button->setObjectName(QStringLiteral("agentAllotmentSubmitSignedSpendButton"));
-    m_cosign_button->setProperty("class", QStringLiteral("benchQuiet"));
-    cosign_actions->addWidget(m_cosign_button);
-    m_cosign_refuse_button = new QPushButton(tr("Refuse"), cosign_panel);
-    m_cosign_refuse_button->setObjectName(QStringLiteral("agentAllotmentRefuseButton"));
-    m_cosign_refuse_button->setProperty("class", QStringLiteral("benchQuiet"));
-    cosign_actions->addWidget(m_cosign_refuse_button);
-    cosign_actions->addStretch(1);
-    cosign_layout->addLayout(cosign_actions);
-    m_cosign_state = MakeMutedLabel(QString(), cosign_panel);
-    m_cosign_state->setObjectName(QStringLiteral("agentAllotmentCosignState"));
-    m_cosign_state->setTextFormat(Qt::PlainText);
-    m_cosign_state->setText(tr("Paste a spend request and review it before co-signing."));
-    cosign_layout->addWidget(m_cosign_state);
-    root->addWidget(cosign_panel);
     root->addStretch();
     scroll_area->setWidget(contents);
 
@@ -439,27 +388,10 @@ AgentAllotmentPage::AgentAllotmentPage(QWidget* parent)
     connect(m_payment_receipt_edit, &QPlainTextEdit::textChanged, this, &AgentAllotmentPage::updatePaymentReceiptReviewState);
     connect(m_payment_receipt_review_button, &QPushButton::clicked, this, &AgentAllotmentPage::reviewPaymentReceipt);
     connect(m_payment_receipt_save_button, &QPushButton::clicked, this, &AgentAllotmentPage::savePaymentReceiptToAgentInbox);
-    connect(m_cosign_edit, &QPlainTextEdit::textChanged, this, [this] {
-        m_reviewed_request.clear();
-        ++m_cosign_generation;
-        SetLabelClass(m_cosign_state, QStringLiteral("policyReviewReady"));
-        m_cosign_state->setText(tr("Paste a spend request and review it before co-signing."));
-        updateCosignState();
-    });
-    connect(m_cosign_review_button, &QPushButton::clicked, this, &AgentAllotmentPage::reviewAgentSpendRequest);
-    connect(m_cosign_button, &QPushButton::clicked, this, &AgentAllotmentPage::cosignAgentSpendRequest);
-    connect(m_cosign_refuse_button, &QPushButton::clicked, this, [this] {
-        m_cosign_edit->clear();
-        m_reviewed_request.clear();
-        ++m_cosign_generation;
-        m_cosign_state->setText(tr("Refused. Nothing was signed."));
-        updateCosignState();
-    });
     updateRecordedSetups();
     updateCreateState();
     updatePolicyReviewState();
     updatePaymentReceiptReviewState();
-    updateCosignState();
 }
 
 void AgentAllotmentPage::setModel(VaultModel* model)
@@ -467,19 +399,14 @@ void AgentAllotmentPage::setModel(VaultModel* model)
     if (m_model) {
         disconnect(m_model, &VaultModel::balanceChanged, this, &AgentAllotmentPage::updateRecordedSetups);
     }
-    if (m_model) disconnect(m_model, &VaultModel::agentAllotmentConsensusChanged, this, &AgentAllotmentPage::updateCosignState);
-    m_reviewed_request.clear();
-    ++m_cosign_generation;
     m_model = model;
     if (m_model) {
         connect(m_model, &VaultModel::balanceChanged, this, &AgentAllotmentPage::updateRecordedSetups, Qt::UniqueConnection);
-        connect(m_model, &VaultModel::agentAllotmentConsensusChanged, this, &AgentAllotmentPage::updateCosignState);
     }
     updateRecordedSetups();
     updateCreateState();
     updatePolicyReviewState();
     updatePaymentReceiptReviewState();
-    updateCosignState();
 }
 
 void AgentAllotmentPage::setDisplayUnit(QuicksilverUnit unit)
@@ -548,18 +475,13 @@ void AgentAllotmentPage::reviewAgentAllotmentPolicyRequest()
     const QString funding_limit = QuicksilverUnits::formatWithUnit(m_display_unit, request->funding_limit, false, QuicksilverUnits::SeparatorStyle::ALWAYS);
     const QString funding_available = QuicksilverUnits::formatWithUnit(m_display_unit, request->funding_available, false, QuicksilverUnits::SeparatorStyle::ALWAYS);
     const QString daily_limit = request->daily_limit > 0 ? QuicksilverUnits::formatWithUnit(m_display_unit, request->daily_limit, false, QuicksilverUnits::SeparatorStyle::ALWAYS) : tr("none");
-    const auto records = m_model->listAgentAllotmentRecords();
-    const bool stopped = std::any_of(records.begin(), records.end(), [&](const auto& record) {
-        return record.id == request->id && record.stopped_time != 0;
-    });
     SetLabelClass(m_policy_review_state, QStringLiteral("policyReviewValid"));
-    m_policy_review_state->setText(tr("Valid request for %1 at %2. Funding %3 of %4; daily guardrail %5; status %6. The agent checks the spending limits, and this vault also refuses to co-sign a spend over the daily limit.")
+    m_policy_review_state->setText(tr("Valid request for %1 at %2. Funding %3 of %4; daily guardrail %5. The agent enforces these limits itself; nothing on the chain does.")
                                        .arg(QString::fromStdString(request->label),
                                             QString::fromStdString(request->funding_address),
                                             funding_available,
                                             funding_limit,
-                                            daily_limit,
-                                            stopped ? tr("Stopped") : tr("Co-signed by this vault")));
+                                            daily_limit));
 }
 
 void AgentAllotmentPage::reviewPaymentReceipt()
@@ -666,7 +588,6 @@ void AgentAllotmentPage::updateRecordedSetups()
         if (record.daily_limit > 0) {
             summary += tr(", daily guardrail %1").arg(QuicksilverUnits::formatWithUnit(m_display_unit, record.daily_limit, false, QuicksilverUnits::SeparatorStyle::ALWAYS));
         }
-        summary += record.stopped_time == 0 ? tr(", Co-signed by this vault") : tr(", Stopped");
         if (!record.funding_address.empty()) {
             summary += tr(", funding address %1").arg(QString::fromStdString(record.funding_address));
         }
@@ -689,12 +610,10 @@ void AgentAllotmentPage::updateRecordedSetups()
             funding_state->setProperty("class", QStringLiteral("launchCapabilityState"));
             row_layout->addWidget(funding_state);
 
-            const bool stopped{record.stopped_time != 0};
-            auto* policy_state = new QLabel(stopped ? tr("Stopped") : tr("Co-signed by this vault"), row);
-            policy_state->setObjectName(QStringLiteral("agentAllotmentPolicyState"));
-            policy_state->setProperty("class", QStringLiteral("launchCapabilityState"));
-            policy_state->setToolTip(stopped ? tr("This allotment is stopped.") : tr("This vault co-signs spends from this allotment."));
-            row_layout->addWidget(policy_state);
+            // F-724 (D7): an allotment made for the removed co-sign flow (tr(V,multi_a(2,A,C))) still
+            // loads. It is neither funded nor handed over again; its coins come back by a coin-control send.
+            const bool retired{!record.funding_descriptor.starts_with("slh(")};
+            const QString retired_text{tr("This allotment was made for the co-sign flow, which is gone. Take its coins back with a coin-control send.")};
 
             const QString funding_text = funding_available <= 0 ? tr("%1 awaits funding up to %2.")
                                                                       .arg(QString::fromStdString(record.label), formatted_limit) :
@@ -710,8 +629,8 @@ void AgentAllotmentPage::updateRecordedSetups()
             auto* fund_button = new QPushButton(funding_confirmed ? tr("Funding complete") : (funding_available > 0 ? tr("Fund remaining") : tr("Fund setup")), row);
             fund_button->setObjectName(QStringLiteral("agentAllotmentFundSetupButton"));
             fund_button->setProperty("class", QStringLiteral("benchQuiet"));
-            fund_button->setEnabled(!funding_confirmed && !stopped);
-            fund_button->setToolTip(stopped ? tr("This allotment is stopped. Create a new allotment to fund the agent again.") :
+            fund_button->setEnabled(!funding_confirmed && !retired);
+            fund_button->setToolTip(retired ? retired_text :
                                     funding_confirmed ? tr("This setup's reserved address has at least the requested funding amount.") :
                                                         tr("Prefills the transfer screen with this setup's reserved vault funding address and remaining requested funding amount."));
             row_layout->addWidget(fund_button);
@@ -731,7 +650,8 @@ void AgentAllotmentPage::updateRecordedSetups()
             handoff_layout->setContentsMargins(0, 0, 0, 0);
             handoff_layout->setSpacing(10);
 
-            const QString handoff_text = funding_confirmed ? tr("Copy a co-sign bundle for this funded setup. The bundle includes the policy request, the agent's key, and current spendable outputs.") : tr("Policy request export becomes available after the reserved address has the requested funding.");
+            const QString handoff_text = retired ? retired_text :
+                                         funding_confirmed ? tr("Copy the agent's bundle for this funded setup. The bundle includes the policy request, the agent's key, and current spendable outputs.") : tr("Policy request export becomes available after the reserved address has the requested funding.");
             auto* handoff_label = MakeMutedLabel(handoff_text, handoff_row);
             handoff_label->setObjectName(QStringLiteral("agentAllotmentPolicyHandoffLabel"));
             handoff_layout->addWidget(handoff_label, 1);
@@ -739,38 +659,18 @@ void AgentAllotmentPage::updateRecordedSetups()
             auto* copy_policy_button = new QPushButton(tr("Copy agent bundle"), handoff_row);
             copy_policy_button->setObjectName(QStringLiteral("agentAllotmentCopyPolicyButton"));
             copy_policy_button->setProperty("class", QStringLiteral("benchQuiet"));
-            copy_policy_button->setEnabled(funding_confirmed);
-            copy_policy_button->setToolTip(funding_confirmed ? tr("Copies a JSON policy, agent key, and funding-output bundle.") : tr("Fund this setup before copying a policy request."));
+            copy_policy_button->setEnabled(funding_confirmed && !retired);
+            copy_policy_button->setToolTip(retired ? retired_text :
+                                           funding_confirmed ? tr("Copies a JSON policy, agent key, and funding-output bundle.") : tr("Fund this setup before copying a policy request."));
             handoff_layout->addWidget(copy_policy_button);
-
-            auto* stop_button = new QPushButton(tr("Stop"), handoff_row);
-            stop_button->setObjectName(QStringLiteral("agentAllotmentStopButton"));
-            stop_button->setProperty("class", QStringLiteral("benchQuiet"));
-            stop_button->setEnabled(!stopped);
-            handoff_layout->addWidget(stop_button);
-            connect(stop_button, &QPushButton::clicked, this, [this, id = QString::fromStdString(record.id)] {
-                auto* box = new QMessageBox(QMessageBox::Question, tr("Stop agent allotment"),
-                    tr("Stop this allotment? This vault will refuse every later spend request from this agent. This cannot be undone; create a new allotment to fund the agent again."),
-                    QMessageBox::Yes | QMessageBox::Cancel, this);
-                box->setObjectName(QStringLiteral("agentAllotmentStopConfirmation"));
-                box->setDefaultButton(QMessageBox::Cancel);
-                QPointer<VaultModel> model(m_model);
-                connect(box, &QMessageBox::finished, this, [this, model, id](int result) {
-                    if (result != QMessageBox::Yes || !model || m_model != model) return;
-                    if (!model->stopAgentAllotment(id)) {
-                        m_state_label->setText(tr("Could not stop this agent allotment."));
-                        return;
-                    }
-                    updateRecordedSetups();
-                });
-                GUIUtil::ShowModalDialogAsynchronously(box);
-            });
 
             auto* save_receipts_button = new QPushButton(tr("Save receipts"), handoff_row);
             save_receipts_button->setObjectName(QStringLiteral("agentAllotmentSaveFundingReceiptsButton"));
             save_receipts_button->setProperty("class", QStringLiteral("benchQuiet"));
-            save_receipts_button->setEnabled(funding_confirmed);
-            save_receipts_button->setToolTip(funding_confirmed ? tr("Writes this setup's current spendable funding outputs into the local quicksilver-agent receipt inbox.") : tr("Fund this setup before saving funding receipts."));
+            // Saving receipts exports the bundle, which the vault refuses for a retired allotment.
+            save_receipts_button->setEnabled(funding_confirmed && !retired);
+            save_receipts_button->setToolTip(retired ? retired_text :
+                                             funding_confirmed ? tr("Writes this setup's current spendable funding outputs into the local quicksilver-agent receipt inbox.") : tr("Fund this setup before saving funding receipts."));
             handoff_layout->addWidget(save_receipts_button);
 
             auto* copy_recovery_button = new QPushButton(tr("Copy recovery import"), handoff_row);
@@ -911,132 +811,4 @@ void AgentAllotmentPage::copyAgentBundle(const vault::AgentAllotmentRecord& reco
     }
     QApplication::clipboard()->setText(QString::fromStdString(bundle->bundle_json));
     m_state_label->setText(tr("Agent bundle copied with current spendable outputs."));
-}
-
-void AgentAllotmentPage::updateCosignState()
-{
-    const bool running = m_model && m_model->canCosignAgentAllotmentSpend();
-    const bool reviewed = !m_reviewed_request.isEmpty() && m_reviewed_request == m_cosign_edit->toPlainText();
-    const bool has_request = !m_cosign_edit->toPlainText().trimmed().isEmpty();
-    m_cosign_review_button->setEnabled(m_model && has_request);
-    m_cosign_refuse_button->setEnabled(has_request);
-    m_cosign_button->setEnabled(running && reviewed);
-    m_cosign_button->setToolTip(running ? tr("Co-signs this reviewed request and broadcasts it through this desktop's node.") :
-        tr("Turn on Consensus to co-sign: this desktop broadcasts the spend through its own node."));
-}
-
-void AgentAllotmentPage::reviewAgentSpendRequest()
-{
-    if (!m_model) return;
-    m_reviewed_request.clear();
-    ++m_cosign_generation;
-    const QString pasted = m_cosign_edit->toPlainText();
-    const QString encoded = PastedSpendRequest(pasted);
-    PartiallySignedQuicksilverTransaction request;
-    std::string error;
-    auto refuse_review = [this](const QString& message) {
-        SetLabelClass(m_cosign_state, QStringLiteral("policyReviewError"));
-        m_cosign_state->setText(message);
-        updateCosignState();
-    };
-    if (!DecodeBase64PSQT(request, encoded.toStdString(), error)) {
-        refuse_review(QString::fromStdString(error));
-        return;
-    }
-    if (!request.tx || request.inputs.empty() || request.tx->vout.empty()) {
-        refuse_review(tr("Agent spend request has no inputs or outputs."));
-        return;
-    }
-    const auto records = m_model->listAgentAllotmentRecords();
-    const vault::AgentAllotmentRecord* allotment = nullptr;
-    CAmount input_total{0};
-    for (const auto& input : request.inputs) {
-        const auto found = std::find_if(records.begin(), records.end(), [&](const auto& record) {
-            return input.witness_utxo.scriptPubKey == GetScriptForDestination(DecodeDestination(record.funding_address));
-        });
-        if (found == records.end() || (allotment && allotment->id != found->id)) {
-            refuse_review(tr("Agent spend request must spend outputs from one allotment in this vault."));
-            return;
-        }
-        allotment = &*found;
-        if (!MoneyRange(input.witness_utxo.nValue) || !MoneyRange(input_total + input.witness_utxo.nValue)) {
-            refuse_review(tr("Agent spend request has an invalid input amount."));
-            return;
-        }
-        input_total += input.witness_utxo.nValue;
-    }
-    const auto format = [this](CAmount value) {
-        return QuicksilverUnits::formatWithUnit(m_display_unit, value, false, QuicksilverUnits::SeparatorStyle::ALWAYS);
-    };
-    QStringList details{tr("Allotment: %1").arg(QString::fromStdString(allotment->label)),
-                        tr("Input total: %1").arg(format(input_total))};
-    const CScript funding_script = GetScriptForDestination(DecodeDestination(allotment->funding_address));
-    CAmount change{0};
-    CAmount output_total{0};
-    for (const auto& output : request.tx->vout) {
-        if (!MoneyRange(output.nValue) || !MoneyRange(output_total + output.nValue)) {
-            refuse_review(tr("Agent spend request has an invalid output amount."));
-            return;
-        }
-        output_total += output.nValue;
-        CTxDestination destination;
-        if (!ExtractDestination(output.scriptPubKey, destination)) {
-            refuse_review(tr("Agent spend request has an output without an address."));
-            return;
-        }
-        details << tr("Output: %1 — %2").arg(QString::fromStdString(EncodeDestination(destination)), format(output.nValue));
-        if (output.scriptPubKey == funding_script) change += output.nValue;
-    }
-    if (output_total != input_total) {
-        refuse_review(tr("Agent spend request's output total does not match its input total."));
-        return;
-    }
-    details << tr("Change back to the allotment: %1").arg(format(change));
-    const auto* context = m_model->node().context();
-    const bool have_chain{context && context->chainman};
-    const int64_t anchor_age = have_chain ? int64_t{m_model->node().getNumBlocks()} - request.tx->nAnchorHeight : 0;
-    const QString age = have_chain ? QString::number(anchor_age) : tr("unavailable");
-    details << tr("Anchor age: %1 blocks out of %2 maximum").arg(age, QString::number(Params().GetConsensus().nMaxAnchorAge));
-    if (allotment->stopped_time != 0) details << tr("This allotment is stopped.");
-    if (have_chain && anchor_age > Params().GetConsensus().nMaxAnchorAge) {
-        details << tr("The anchor has expired.");
-    }
-    SetLabelClass(m_cosign_state, QStringLiteral("policyReviewValid"));
-    m_cosign_state->setText(details.join(QLatin1Char('\n')));
-    m_reviewed_request = pasted;
-    updateCosignState();
-}
-
-void AgentAllotmentPage::cosignAgentSpendRequest()
-{
-    if (!m_model || m_reviewed_request.isEmpty() || m_reviewed_request != m_cosign_edit->toPlainText() ||
-        !m_model->canCosignAgentAllotmentSpend()) return;
-    const QString reviewed = m_reviewed_request;
-    const quint64 generation = m_cosign_generation;
-    QPointer<AgentAllotmentPage> page(this);
-    QPointer<VaultModel> model(m_model);
-    m_model->requestUnlock([page, model, reviewed, generation](std::shared_ptr<VaultModel::UnlockContext> unlock) {
-        if (!page || !model || page->m_model != model || !unlock->isValid() ||
-            generation != page->m_cosign_generation ||
-            reviewed != page->m_reviewed_request || reviewed != page->m_cosign_edit->toPlainText()) return;
-        const auto result = model->cosignAgentAllotmentSpend(PastedSpendRequest(reviewed));
-        page->m_reviewed_request.clear();
-        if (!result) {
-            SetLabelClass(page->m_cosign_state, QStringLiteral("policyReviewError"));
-            page->m_cosign_state->setText(QString::fromStdString(util::ErrorString(result).original));
-        } else if (const auto& reason{result->commit.not_accepted_reason}) {
-            // Kept, not sent yet: neither a success nor a failure, so the page's
-            // neutral style. The label is plain text, so the signed lead
-            // sentence carries no bold here.
-            SetLabelClass(page->m_cosign_state, QStringLiteral("policyReviewReady"));
-            page->m_cosign_state->setText(*reason == "relaypool full"
-                ? tr("Spend saved, not sent yet. This node's relay pool is full, so it did not accept the spend. Your vault will offer it again automatically. A spend carrying more proof of work is more likely to be accepted.")
-                : tr("Spend saved, not sent yet. This node did not accept it: %1. Your vault will offer it again automatically.").arg(QString::fromStdString(*reason)));
-        } else {
-            SetLabelClass(page->m_cosign_state, QStringLiteral("policyReviewValid"));
-            page->m_cosign_state->setText(QString::fromStdString(result->tx->GetHash().ToString()));
-        }
-        page->updateCosignState();
-        page->updateRecordedSetups();
-    });
 }

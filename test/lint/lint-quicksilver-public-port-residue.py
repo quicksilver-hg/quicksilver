@@ -44,6 +44,7 @@ SKIP_PATHS = {
     # vectors, so they are excluded by path rather than by pattern.
     Path("src/test/data/sighash.json"),
     Path("src/test/data/blockfilters.json"),
+    Path("src/test/data/slhdsa_sha2_128s.json"),
 }
 
 FORBIDDEN = re.compile(r"(?<![0-9])(?:8332|8333|18332|18333|18443|18444|38332|38333)(?![0-9])")

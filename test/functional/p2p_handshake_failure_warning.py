@@ -8,6 +8,7 @@ A sandbox node and a publictest node cannot talk: their network magic differs.
 Outbound attempts from one to the other close before the handshake, which must
 raise a node warning naming the running network. A completed outbound handshake
 clears it, inbound failures never raise it, and it is logged once per raise.
+A dial that reaches this node itself is not a failure, and is not repeated.
 """
 
 import time
@@ -146,7 +147,34 @@ class HandshakeFailureWarningTest(QuicksilverTestFramework):
             self.wait_until(lambda: self.has_warning(sandbox, "sandbox"))
         self.stop_nodes()
 
+    def test_self_dial(self):
+        self.log.info("Dialling this node's own address is not a handshake failure (F-725)")
+        self.start_pair(v2=False)
+        sandbox = self.nodes[0]
+        own = f"127.0.0.1:{p2p_port(0)}"
+
+        with sandbox.assert_debug_log(expected_msgs=["unlinked reason=connected-to-self"]):
+            self.fail_outbound(sandbox, 0)
+        assert not self.has_warning(sandbox, "sandbox")
+
+        self.log.info("The address is not dialled again")
+        with sandbox.assert_debug_log(expected_msgs=[f"rejected reason=connected-to-self dest={own}"],
+                                      unexpected_msgs=["unlinked reason=connected-to-self"]):
+            for _ in range(THRESHOLD):
+                sandbox.addnode(own, "onetry")
+                assert_equal(len(sandbox.getpeerinfo()), 0)
+        assert not self.has_warning(sandbox, "sandbox")
+
+        self.log.info("Genuine failures still count from zero and raise the warning at the threshold")
+        for _ in range(THRESHOLD - 1):
+            self.fail_outbound(sandbox, 1)
+        assert not self.has_warning(sandbox, "sandbox")
+        self.fail_outbound(sandbox, 1)
+        self.wait_until(lambda: self.has_warning(sandbox, "sandbox"))
+        self.stop_nodes()
+
     def run_test(self):
+        self.test_self_dial()
         self.test_v1_outbound()
         self.test_v1_inbound_only()
         self.test_v2_outbound()

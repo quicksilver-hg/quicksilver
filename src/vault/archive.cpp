@@ -36,8 +36,8 @@ constexpr uint32_t VAULT_ARCHIVE_MAGIC{0x41565351};
 //! The container is versioned separately from the body: the container describes how the
 //! bytes are protected, the body describes what they mean.
 constexpr uint32_t VAULT_ARCHIVE_CONTAINER_VERSION{1};
-//! Deliberately above the 25,000 used for vault key encryption. An archive is decrypted
-//! once by hand, never on a hot path, so a slower derivation costs the user nothing.
+//! Fixed, and stored in the container. An archive is decrypted once by hand, never on a
+//! hot path, so a slower derivation costs the user nothing.
 constexpr unsigned int VAULT_ARCHIVE_DERIVE_ROUNDS{200'000};
 constexpr uint32_t MAX_ARCHIVE_DERIVE_ROUNDS{1'000'000};
 //! Refuse absurd inputs rather than allocating from a hostile file.
@@ -412,7 +412,7 @@ util::Result<VaultArchiveImportResult> ImportVaultArchive(CVault& vault, const V
         if (Parse(archived.descriptor, keys, error, /*require_checksum=*/false).empty()) {
             return util::Error{strprintf(_("Vault archive descriptor could not be parsed: %s"), error)};
         }
-        if (!keys.keys.empty()) {
+        if (!keys.keys.empty() || !keys.slh_keys.empty()) {
             return util::Error{_("Vault archive descriptor carries private keys; an archive holds public descriptors only.")};
         }
         if (!fits_int32(archived.range_start) || !fits_int32(archived.range_end) ||

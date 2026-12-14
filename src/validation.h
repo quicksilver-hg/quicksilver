@@ -711,10 +711,23 @@ private:
      *
      * Passing fAddToRelayPool=false will skip trying to add the transactions back,
      * and instead just erase from the relaypool as needed.
+     *
+     * old_tip_height is the tip height before the blocks were disconnected, and fork_height the
+     * lowest tip height reached since; they decide whether the reorg crossed an F-724 boundary.
      */
     void MaybeUpdateRelayPoolForReorg(
         DisconnectedBlockTransactions& disconnectpool,
-        bool fAddToRelayPool) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_relaypool->cs);
+        bool fAddToRelayPool,
+        int old_tip_height,
+        int fork_height) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_relaypool->cs);
+
+    /** F-724: remove relay pool transactions (with their descendants) that the next block's rules no
+     *  longer allow: scripts that fail the next block's policy script flags (the secp256k1 sunset
+     *  tightens them at one height, and a transaction accepted before it would otherwise make every
+     *  block template invalid), and, while the witness v2 rules are not active for the next block
+     *  (a reorg back below the fork), outputs that are 32-byte witness v2 programs.
+     *  A script whose input is not available right now (mid-reorg) is left alone. */
+    void RemoveRelayPoolTxsFailingNextBlockRules() EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_relaypool->cs);
 
     /** Check warning conditions and do some notifications on new chain tip set. */
     void UpdateTip(const CBlockIndex* pindexNew)

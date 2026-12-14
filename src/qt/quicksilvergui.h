@@ -183,8 +183,6 @@ private:
     QAction* m_restore_vault_action{nullptr};
     QAction* m_close_vault_action{nullptr};
     QAction* m_close_all_vaults_action{nullptr};
-    QAction* m_vault_selector_label_action = nullptr;
-    QAction* m_vault_selector_action = nullptr;
     QAction* m_mask_values_action{nullptr};
 
     QLabel *m_vault_selector_label = nullptr;

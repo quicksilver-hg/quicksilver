@@ -106,12 +106,6 @@ struct CommitTransactionResult {
     explicit operator bool() const { return error == node::TransactionError::OK; }
 };
 
-//! A co-signed agent spend the vault committed, and what the commit reported.
-struct AgentCosignResult {
-    CTransactionRef tx;
-    CommitTransactionResult commit;
-};
-
 //! F-687: the step of CVault::SaveCheckedBackup that stopped it, or DONE.
 enum class BackupStep {
     DONE,     //!< Saved, checked and renamed onto the destination.
@@ -161,6 +155,10 @@ class CCoinControl;
 
 //! Default for -addresstype
 constexpr OutputType DEFAULT_ADDRESS_TYPE{OutputType::BECH32};
+//! Address types a new vault gets a descriptor for. Taproot (BECH32M) is left out (D5): its
+//! outputs show the key on the chain. The vault makes no Taproot descriptor at all (F-677).
+//! F-724: a new vault also gets slh() descriptors (witness v2, SLH-DSA), used from the post-quantum fork height.
+static constexpr auto DEFAULT_DESCRIPTOR_TYPES = std::array{OutputType::BASE58, OutputType::BECH32, OutputType::SLHDSA};
 
 static constexpr uint64_t KNOWN_VAULT_FLAGS =
     VAULT_FLAG_AVOID_REUSE | VAULT_FLAG_BLANK_VAULT | VAULT_FLAG_DISABLE_PRIVATE_KEYS | VAULT_FLAG_DESCRIPTORS | VAULT_FLAG_EXTERNAL_SIGNER;
@@ -325,7 +323,7 @@ private:
     /** The next scheduled rebroadcast of vault transactions. */
     NodeClock::time_point m_next_resend{GetDefaultNextResend()};
     //! Expired transfers abandoned and not yet announced. Not stored: abandoning is.
-    std::vector<uint256> m_expired_unannounced GUARDED_BY(cs_vault);
+    std::vector<Txid> m_expired_unannounced GUARDED_BY(cs_vault);
     /** Whether this vault will submit newly created transactions to the node's relaypool and
      * prompt rebroadcasts (see ResendVaultTransactions()). */
     bool fBroadcastTransactions = false;
@@ -341,9 +339,9 @@ private:
      * detect and report conflicts (double-spends or
      * mutated transactions where the mutant gets mined).
      */
-    typedef std::unordered_multimap<COutPoint, uint256, SaltedOutpointHasher> TxSpends;
+    typedef std::unordered_multimap<COutPoint, Txid, SaltedOutpointHasher> TxSpends;
     TxSpends mapTxSpends GUARDED_BY(cs_vault);
-    void AddToSpends(const COutPoint& outpoint, const uint256& wtxid, VaultBatch* batch = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
+    void AddToSpends(const COutPoint& outpoint, const Txid& txid, VaultBatch* batch = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
     void AddToSpends(const CVaultTx& wtx, VaultBatch* batch = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
 
     /**
@@ -365,7 +363,7 @@ private:
     bool AddToVaultIfInvolvingMe(const CTransactionRef& tx, const SyncTxState& state, bool fUpdate, bool rescanning_old_block) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
 
     /** Mark a transaction (and its in-vault descendants) as conflicting with a particular block. */
-    void MarkConflicted(const uint256& hashBlock, int conflicting_height, const uint256& hashTx);
+    void MarkConflicted(const uint256& hashBlock, int conflicting_height, const Txid& hashTx);
 
     enum class TxUpdate { UNCHANGED,
                           CHANGED,
@@ -374,8 +372,8 @@ private:
     using TryUpdatingStateFn = std::function<TxUpdate(CVaultTx& wtx)>;
 
     /** Mark a transaction (and its in-vault descendants) as a particular tx state. */
-    void RecursiveUpdateTxState(const uint256& tx_hash, const TryUpdatingStateFn& try_updating_state) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
-    void RecursiveUpdateTxState(VaultBatch* batch, const uint256& tx_hash, const TryUpdatingStateFn& try_updating_state) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
+    void RecursiveUpdateTxState(const Txid& tx_hash, const TryUpdatingStateFn& try_updating_state) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
+    void RecursiveUpdateTxState(VaultBatch* batch, const Txid& tx_hash, const TryUpdatingStateFn& try_updating_state) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
 
     /** Mark a transaction's inputs dirty, thus forcing the outputs to be recomputed */
     void MarkInputsDirty(const CTransactionRef& tx) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
@@ -520,6 +518,7 @@ public:
 
     bool IsCrypted() const;
     bool IsLocked() const override;
+    bool IsPQActive() const override;
     bool Lock();
 
     /** Interface to assert chain access */
@@ -527,7 +526,7 @@ public:
 
     /** Map from txid to CVaultTx for all transactions this vault is
      * interested in, including received and sent transactions. */
-    std::unordered_map<uint256, CVaultTx, SaltedTxidHasher> mapVault GUARDED_BY(cs_vault);
+    std::unordered_map<Txid, CVaultTx, SaltedTxidHasher> mapVault GUARDED_BY(cs_vault);
 
     typedef std::multimap<int64_t, CVaultTx*> TxItems;
     TxItems wtxOrdered GUARDED_BY(cs_vault);
@@ -557,9 +556,9 @@ public:
         return *m_chain;
     }
 
-    const CVaultTx* GetVaultTx(const uint256& hash) const EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
+    const CVaultTx* GetVaultTx(const Txid& hash) const EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
 
-    std::set<uint256> GetTxConflicts(const CVaultTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
+    std::set<Txid> GetTxConflicts(const CVaultTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
 
     /**
      * Return depth of transaction in blockchain:
@@ -588,7 +587,7 @@ public:
 
     // Whether this or any known scriptPubKey with the same single key has been spent.
     bool IsSpentKey(const CScript& scriptPubKey) const EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
-    void SetSpentKeyState(VaultBatch& batch, const uint256& hash, unsigned int n, bool used, std::set<CTxDestination>& tx_destinations) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
+    void SetSpentKeyState(VaultBatch& batch, const Txid& hash, unsigned int n, bool used, std::set<CTxDestination>& tx_destinations) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
 
     bool IsLockedCoin(const COutPoint& output) const EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
     bool LockCoin(const COutPoint& output, VaultBatch* batch = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
@@ -652,7 +651,7 @@ public:
      * @return the recently added wtx pointer or nullptr if there was a db write error.
      */
     CVaultTx* AddToVault(CTransactionRef tx, const TxState& state, const UpdateVaultTxFn& update_wtx = nullptr, bool fFlushOnClose = true, bool rescanning_old_block = false, std::optional<std::pair<int64_t, uint32_t>> archived_times = std::nullopt);
-    bool LoadToVault(const uint256& hash, const UpdateVaultTxFn& fill_wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
+    bool LoadToVault(const Txid& hash, const UpdateVaultTxFn& fill_wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
     void transactionAddedToRelayPool(const CTransactionRef& tx) override;
     void blockConnected(const interfaces::BlockInfo& block) override;
     void blockDisconnected(const interfaces::BlockInfo& block) override;
@@ -689,7 +688,7 @@ public:
     void AbandonExpiredTransactions();
     /** The transfers AbandonExpiredTransactions abandoned and nobody has announced yet,
      *  oldest first; the caller announces them. Each is returned once. */
-    std::vector<uint256> TakeExpiredTransfers();
+    std::vector<Txid> TakeExpiredTransfers();
 
     OutputType TransactionChangeType(const std::optional<OutputType>& change_type, const std::vector<CRecipient>& vecSend) const;
 
@@ -745,6 +744,45 @@ public:
     bool m_spend_zero_conf_change{DEFAULT_SPEND_ZEROCONF_CHANGE};
 
     OutputType m_default_address_type{DEFAULT_ADDRESS_TYPE};
+    //! Whether -addresstype set m_default_address_type. Unset, the default follows the chain:
+    //! bech32 before the post-quantum fork height, slhdsa from it (F-724; see GetDefaultAddressType).
+    bool m_address_type_explicit{false};
+    //! D8: whether the log already says that -addresstype / -changetype are ignored from the fork height.
+    mutable std::atomic<bool> m_warned_address_type_ignored{false};
+    mutable std::atomic<bool> m_warned_change_type_ignored{false};
+
+    //! The address type to use when the caller names none (F-724): slhdsa once the next block is at the
+    //! post-quantum fork height, the only type allowed from then on (D8; a -addresstype of another type
+    //! is ignored from then, with one warning in the log); before that, -addresstype if it was given,
+    //! else m_default_address_type (bech32).
+    OutputType GetDefaultAddressType() const;
+    //! Whether the secp256k1 sunset applies to the next block: coins locked by secp256k1 keys can no longer move (F-724).
+    bool IsSecpSunsetActive() const;
+    //! The refusal for an SLH-DSA output before the post-quantum fork height, or nothing once allowed.
+    std::optional<bilingual_str> RefuseSLHDSABeforeFork() const;
+    //! D8: from the post-quantum fork height the vault makes only slhdsa addresses and change. The
+    //! refusal for a new address or change of `type`, or nothing when it is allowed.
+    std::optional<bilingual_str> RefuseTypeFromFork(OutputType type) const;
+    //! F-677: the vault makes no Taproot (bech32m) address, descriptor or change at any height. The
+    //! refusal for a new address, descriptor or change of `type`, or nothing when it is not bech32m.
+    //! A vault that already holds a Taproot descriptor still loads and can spend its coins.
+    std::optional<bilingual_str> RefuseBech32m(OutputType type) const;
+    //! The refusal for a payment or change output paying `script`, naming its address, or nothing when
+    //! allowed. D8: from the post-quantum fork height a block may create only witness v2 (slhdsa) and
+    //! OP_RETURN outputs. F-677: before it, only P2PKH, P2WPKH and OP_RETURN outputs are relayed
+    //! (IsAllowedOutputBeforePQFork; witness v2 is refused by RefuseSLHDSABeforeFork).
+    std::optional<bilingual_str> RefuseOutput(const CScript& script) const;
+    //! F-677: the refusal for a new address or change from `spk_man` when its descriptor makes outputs
+    //! RefuseOutput refuses (wsh(), sh(), tr() and the like, from an imported descriptor), naming the
+    //! address it would hand out next, or nothing when allowed. Such a vault still loads and tracks and spends its coins.
+    std::optional<bilingual_str> RefuseDescriptorOutputs(ScriptPubKeyMan& spk_man, OutputType type) const;
+
+    /** F-724: give a vault that holds its own HD seed the slh() receive and change descriptors it lacks,
+     *  derived from that seed (m/360h/<coin>h/0h/<0|1>h/<index>h), so no new backup is needed. Runs at load and,
+     *  for an encrypted vault that was locked then, at the next unlock. A no-op once both exist, for a
+     *  vault without private keys, and when the seed cannot be found (no active bech32 descriptor whose
+     *  key is a master key held in the vault). Returns whether descriptors were added. */
+    bool MaybeAddSLHDSADescriptors();
     /**
      * Default output type for change outputs. When unset, automatically choose type
      * based on address type setting and the types other of non-change outputs
@@ -813,8 +851,8 @@ public:
     DBErrors LoadVault();
 
     /** Erases the provided transactions from the vault. */
-    util::Result<void> RemoveTxs(std::vector<uint256>& txs_to_remove) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
-    util::Result<void> RemoveTxs(VaultBatch& batch, std::vector<uint256>& txs_to_remove) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
+    util::Result<void> RemoveTxs(std::vector<Txid>& txs_to_remove) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
+    util::Result<void> RemoveTxs(VaultBatch& batch, std::vector<Txid>& txs_to_remove) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
 
     bool SetAddressBook(const CTxDestination& address, const std::string& strName, const std::optional<AddressPurpose>& purpose);
 
@@ -841,7 +879,7 @@ public:
     }
 
     //! Get vault transactions that conflict with given transaction (spend same outputs)
-    std::set<uint256> GetConflicts(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
+    std::set<Txid> GetConflicts(const Txid& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
 
     //! Check if a given transaction has any of its outputs spent by another transaction in the vault
     bool HasVaultSpend(const CTransactionRef& tx) const EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
@@ -868,7 +906,7 @@ public:
      * Vault transaction added, removed or updated.
      * @note called with lock cs_vault held.
      */
-    boost::signals2::signal<void(const uint256& hashTx, ChangeType status)> NotifyTransactionChanged;
+    boost::signals2::signal<void(const Txid& hashTx, ChangeType status)> NotifyTransactionChanged;
 
     /** A transfer from this vault was abandoned because its proof expired. Take them with
      *  TakeExpiredTransfers().
@@ -906,7 +944,7 @@ public:
     void SetBroadcastTransactions(bool broadcast) { fBroadcastTransactions = broadcast; }
 
     /* Mark a transaction (and it in-vault descendants) as abandoned so its inputs may be respent. */
-    bool AbandonTransaction(const uint256& hashTx);
+    bool AbandonTransaction(const Txid& hashTx);
     bool AbandonTransaction(CVaultTx& tx) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
 
     /* Initializes the vault, returns a new CVault instance or a null pointer in case of an error */
@@ -952,10 +990,11 @@ public:
     //! F-567 Q4: forget the backup state a restored copy carried in, so it starts at Needed.
     bool ForgetBackupState() const EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
     util::Result<AgentAllotmentRecord> RecordAgentAllotmentSetup(const std::string& label, CAmount funding_limit, CAmount daily_limit);
-    //! Stop an allotment once. A second call leaves the recorded time unchanged.
-    bool StopAgentAllotment(const std::string& id);
-    util::Result<AgentCosignResult> CosignAgentAllotmentSpend(const std::string& psqt_base64) EXCLUSIVE_LOCKS_REQUIRED(!cs_vault);
     std::vector<AgentAllotmentRecord> ListAgentAllotmentRecords() const;
+    /** F-724 (D7): lock every output of tx paid to an agent allotment, so that ordinary coin selection
+     *  leaves it to the agent, which spends alone. That covers the funding and the change of the agent's
+     *  own spends, which the vault learns of only from the chain. A reclaim selects them with coin control. */
+    void LockAgentAllotmentOutputs(const CTransaction& tx, VaultBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
     std::string AgentAllotmentPolicyRequest(const AgentAllotmentRecord& record, CAmount funding_available) const;
     util::Result<AgentAllotmentPolicyRequestMetadata> ValidateAgentAllotmentPolicyRequest(const std::string& request_json) const;
     util::Result<AgentAllotmentPolicyBundle> ExportAgentAllotmentPolicyBundle(const std::string& request_json) EXCLUSIVE_LOCKS_REQUIRED(!cs_vault);

@@ -92,7 +92,7 @@ FUZZ_TARGET(scriptpubkeyman, .init = initialize_spkm)
 {
     SeedRandomStateForTest(SeedRand::ZEROS);
     FuzzedDataProvider fuzzed_data_provider{buffer.data(), buffer.size()};
-    SetMockTime(ConsumeTime(fuzzed_data_provider));
+    SetMockTime(std::chrono::seconds{ConsumeTime(fuzzed_data_provider)});
     const auto& node{g_setup->m_node};
     Chainstate& chainstate{node.chainman->ActiveChainstate()};
     std::unique_ptr<CVault> vault_ptr{std::make_unique<CVault>(node.chain.get(), "", CreateMockableVaultDatabase())};
@@ -124,7 +124,7 @@ FUZZ_TARGET(scriptpubkeyman, .init = initialize_spkm)
     // S0212-C-03: also run against an encrypted, locked vault. Encryption is
     // after the descriptors are added, as a user would encrypt an existing vault.
     // The state is the one EncryptVault leaves, built without its timed key
-    // derivation (two calibration rounds aimed at 100 ms each) or its strong-random
+    // derivation (CalibrateDeriveIterations, aimed at VAULT_KDF_TARGET) or its strong-random
     // master key and seed, so each input is cheap and replays byte for byte: the
     // master key, salt and new seed come from the fuzz input, and the passphrase key
     // takes one derivation round.
@@ -198,7 +198,8 @@ FUZZ_TARGET(scriptpubkeyman, .init = initialize_spkm)
                 auto spks{spk_manager->GetScriptPubKeys()};
                 if (!spks.empty()) {
                     auto& spk{PickValue(fuzzed_data_provider, spks)};
-                    (void)spk_manager->MarkUnusedAddresses(spk);
+                    VaultBatch batch{vault.GetDatabase()};
+                    (void)spk_manager->MarkUnusedAddresses(batch, spk);
                 }
             },
             [&] {

@@ -169,7 +169,7 @@ class TransactionTimeRescanTest(QuicksilverTestFramework):
         self.log.info('Test handling of invalid parameters for rescanblockchain')
         assert_raises_rpc_error(-8, "Invalid start_height", restorewo_vault.rescanblockchain, -1, 10)
         assert_raises_rpc_error(-8, "Invalid stop_height", restorewo_vault.rescanblockchain, 1, -1)
-        assert_raises_rpc_error(-8, "stop_height must be greater than start_height", restorewo_vault.rescanblockchain, 20, 10)
+        assert_raises_rpc_error(-8, "stop_height must be greater than or equal to start_height", restorewo_vault.rescanblockchain, 20, 10)
 
         self.log.info("Test `rescanblockchain` fails when vault is encrypted and locked")
         usernode.createvault(vault_name="enc_vault", passphrase="passphrase")

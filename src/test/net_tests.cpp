@@ -272,6 +272,44 @@ BOOST_AUTO_TEST_CASE(shutdown_is_not_a_handshake_failure)
     BOOST_CHECK(!warnings.Unset(node::Warning::HANDSHAKE_FAILURES));
 }
 
+BOOST_AUTO_TEST_CASE(self_connection_is_not_a_handshake_failure)
+{
+    // F-725: an outbound connection that reaches this node itself is found by
+    // its nonce on the inbound half. Its close must not count toward the G-02
+    // warning, and its address must be remembered so it is not dialled again.
+    in_addr ipv4Addr;
+    ipv4Addr.s_addr = 0xa0b0c001;
+    const CAddress self_addr{CService{ipv4Addr, 7777}, NODE_NETWORK};
+    const CAddress other_addr{CService{ipv4Addr, 7778}, NODE_NETWORK};
+
+    node::Warnings warnings;
+    ConnmanTestMsg connman{0x1337, 0x1337, *m_node.addrman, *m_node.netgroupman, Params()};
+    auto peerman{PeerManager::make(connman, *m_node.addrman, nullptr, *m_node.chainman, *m_node.relaypool, warnings, {})};
+    std::vector<CNode*> nodes; // owned by connman, deleted by ClearTestNodes()
+    for (NodeId id{0}; id < 3; ++id) {
+        const uint64_t nonce{1000 + static_cast<uint64_t>(id)};
+        nodes.push_back(new CNode{id, /*sock=*/nullptr, self_addr, /*nKeyedNetGroupIn=*/0, /*nLocalHostNonceIn=*/nonce,
+                                     CAddress{}, /*pszDest=*/"", ConnectionType::OUTBOUND_FULL_RELAY, /*inbound_onion=*/false});
+        peerman->InitializeNode(*nodes.back(), NODE_NETWORK);
+        connman.AddTestNode(*nodes.back());
+    }
+    BOOST_CHECK(!connman.IsSelfAddress(self_addr));
+    // An unrelated nonce marks nothing.
+    BOOST_CHECK(connman.CheckIncomingNonce(42));
+    for (const auto& node : nodes) BOOST_CHECK(!node->m_self_connection);
+
+    for (const auto& node : nodes) {
+        BOOST_CHECK(!connman.CheckIncomingNonce(node->GetLocalNonce()));
+        BOOST_CHECK(node->m_self_connection);
+        BOOST_CHECK(node->fDisconnect);
+    }
+    BOOST_CHECK(connman.IsSelfAddress(self_addr));
+    BOOST_CHECK(!connman.IsSelfAddress(other_addr));
+    for (const auto& node : nodes) peerman->FinalizeNode(*node);
+    BOOST_CHECK(!warnings.Unset(node::Warning::HANDSHAKE_FAILURES));
+    connman.ClearTestNodes();
+}
+
 BOOST_AUTO_TEST_CASE(cnetaddr_basic)
 {
     CNetAddr addr;

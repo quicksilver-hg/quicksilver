@@ -20,6 +20,7 @@ add_library(quicksilver_crypto STATIC EXCLUDE_FROM_ALL
   sha3.cpp
   sha512.cpp
   siphash.cpp
+  slhdsa/slhdsa.cpp
   ../support/cleanse.cpp
 )
 

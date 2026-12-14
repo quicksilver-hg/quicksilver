@@ -119,7 +119,7 @@ static void initialize()
 
     // Set time to the sandbox genesis timestamp for deterministic initialization.
     // Chain parameters are not selected yet at this point.
-    SetMockTime(1750000000);
+    SetMockTime(std::chrono::seconds{1750000000});
 
     // Terminate immediately if a fuzzing harness ever tries to create a socket.
     // Individual tests can override this by pointing CreateSock to a mocked alternative.

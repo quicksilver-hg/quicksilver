@@ -181,26 +181,36 @@ BOOST_AUTO_TEST_CASE(calibrated_emission_lock_test)
     BOOST_CHECK_EQUAL(c.nTailSubsidy,      1 * COIN);   // tail
     BOOST_CHECK_EQUAL(c.nBootstrapBlocks, 1'051'920);   // N = 10yr @ 5-min
 
-    // 2) Total-bootstrap-supply lock, exact ==, no magic literal.
-    // `expected` is recomputed from the CALIBRATED LITERALS (not c.*), mirroring
-    // GetBlockSubsidy's integer floor arithmetic bit-for-bit, so any drift in
-    // chainparams' S0/tail/N breaks this ==. Analytical cross-check for the floored
-    // sum is Gauss's identity  Σ_{h=1}^{N-1} floor(m*h/N) = ((m-1)(N-1)+gcd(m,N)-1)/2;
-    // the loop below is what we assert (readable, no obscure identity to trust).
+    // 1b) The 1.0 fork (F-724): from F the subsidy follows curve I, 5 Hg at F down to the tail at N.
+    BOOST_CHECK_EQUAL(c.nPQForkHeight,      27'000);    // F (owner, 2026-12-14)
+    BOOST_CHECK_EQUAL(c.nSecpSunsetHeight,  27'288);    // S = F + 288 (owner, 2026-12-08)
+    BOOST_CHECK_EQUAL(c.nForkSubsidy,       5 * COIN);
+
+    // 2) Below F: the linear ramp, exact ==, no magic literal. `expected` is recomputed from the
+    // CALIBRATED LITERALS (not c.*), mirroring GetBlockSubsidy's integer floor arithmetic
+    // bit-for-bit, so any drift in chainparams' S0/tail/N breaks this ==.
     const CAmount kS0 = 50 * COIN, kTail = 1 * COIN;
     const int     kN  = 1'051'920;
+    const int     kF  = 27'000;
     const CAmount kDrop = kS0 - kTail;
     // int64 is exact here: max kDrop*h = 49*COIN*(kN-1) ≈ 5.15e15, ~1790x under INT64_MAX,
     // mirroring GetBlockSubsidy's int64 floor(drop*h/N) bit-for-bit (MSVC lacks __int128).
-    CAmount expected = 0;
-    for (int h = 0; h < kN; ++h)
-        expected += kS0 - kDrop * h / kN;
+    CAmount expected_linear = 0;
+    for (int h = 0; h < kF; ++h)
+        expected_linear += kS0 - kDrop * h / kN;
+    CAmount actual_linear = 0;
+    for (int h = 0; h < kF; ++h)
+        actual_linear += GetBlockSubsidy(h, c);
+    BOOST_CHECK_EQUAL(actual_linear, expected_linear);
 
+    // 3) Total bootstrap supply, F = 27,000 included, exact ==. The literal is the sum over
+    // h < N from contrib/devtools/curve-i-vectors.py's subsidy(h, 27000, 1051920), an independent
+    // exact-arithmetic reference: 133,302,167,621,301 below F + 254,727,639,939,108 from F.
     CAmount actual = 0;
     for (int h = 0; h < c.nBootstrapBlocks; ++h)
         actual += GetBlockSubsidy(h, c);
-
-    BOOST_CHECK_EQUAL(actual, expected);
+    BOOST_CHECK_EQUAL(actual, CAmount{388'029'807'560'409});
+    BOOST_CHECK_EQUAL(GetBlockSubsidy(kN, c), kTail);
 }
 
 BOOST_AUTO_TEST_CASE(block_malleation)
@@ -267,9 +277,9 @@ BOOST_AUTO_TEST_CASE(block_malleation)
         // Block with a single coinbase tx is mutated if the merkle root is not
         // equal to the coinbase tx's hash.
         block.vtx.push_back(create_coinbase_tx());
-        BOOST_CHECK(block.vtx[0]->GetHash() != block.hashMerkleRoot);
+        BOOST_CHECK(block.vtx[0]->GetHash().ToUint256() != block.hashMerkleRoot);
         BOOST_CHECK(is_mutated(block, /*check_witness_root=*/false));
-        block.hashMerkleRoot = block.vtx[0]->GetHash();
+        block.hashMerkleRoot = block.vtx[0]->GetHash().ToUint256();
         BOOST_CHECK(is_not_mutated(block, /*check_witness_root=*/false));
 
         // Block with two transactions is mutated if the merkle root does not
@@ -314,7 +324,7 @@ BOOST_AUTO_TEST_CASE(block_malleation)
             mtx.vout.resize(1);
             mtx.vout[0].scriptPubKey.resize(4);  // upstream: exactly 64 bytes
             block.vtx.push_back(MakeTransactionRef(mtx));
-            block.hashMerkleRoot = block.vtx.back()->GetHash();
+            block.hashMerkleRoot = block.vtx.back()->GetHash().ToUint256();
             BOOST_REQUIRE(block.vtx.back()->IsCoinBase());
 
             // Structural invariant that closes the 64-byte malleation vector:
@@ -680,11 +690,11 @@ BOOST_AUTO_TEST_CASE(mainnet_chaintxdata_bounds_guess_verification_progress)
     BOOST_CHECK_MESSAGE(data.nTime != 0, "F-425: mainnet ChainTxData.nTime is 0; sync progress reads 100%");
     BOOST_CHECK_MESSAGE(data.tx_count != 0, "F-425: mainnet ChainTxData.tx_count is 0; sync progress reads 100%");
     BOOST_CHECK_MESSAGE(data.dTxRate != 0.0, "F-425: mainnet ChainTxData.dTxRate is 0; sync progress reads 100%");
-    BOOST_CHECK_EQUAL(data.nTime, 1795825984);
-    BOOST_CHECK_EQUAL(data.tx_count, uint64_t{21124});
-    BOOST_CHECK_EQUAL(data.dTxRate, 0.003115404595678137);
+    BOOST_CHECK_EQUAL(data.nTime, 1796916638);
+    BOOST_CHECK_EQUAL(data.tx_count, uint64_t{24675});
+    BOOST_CHECK_EQUAL(data.dTxRate, 0.003262056314718033);
 
-    SetMockTime(1795825984);
+    SetMockTime(std::chrono::seconds{1796916638});
 
     CBlockIndex genesis;
     genesis.m_chain_tx_count = 1;
@@ -692,8 +702,8 @@ BOOST_AUTO_TEST_CASE(mainnet_chaintxdata_bounds_guess_verification_progress)
     const double genesis_progress = m_node.chainman->GuessVerificationProgress(&genesis);
 
     CBlockIndex at_reading;
-    at_reading.m_chain_tx_count = 21124;
-    at_reading.nTime = uint32_t{1795825984};
+    at_reading.m_chain_tx_count = 24675;
+    at_reading.nTime = uint32_t{1796916638};
     const double reading_progress = m_node.chainman->GuessVerificationProgress(&at_reading);
 
     SetMockTime(0s);

@@ -42,13 +42,13 @@ QString TransactionDesc::FormatTxStatus(const interfaces::VaultTxStatus& status,
         if (inRelayPool) {
             /*: Text explaining the current status of a transaction, shown in the
                 status field of the details window for this transaction. This status
-                represents an unconfirmed transaction that is in the memory pool. */
-            s = tr("0/unconfirmed, in memory pool");
+                represents an unconfirmed transaction that is in the relay pool. */
+            s = tr("0/unconfirmed, in relay pool");
         } else {
             /*: Text explaining the current status of a transaction, shown in the
                 status field of the details window for this transaction. This status
-                represents an unconfirmed transaction that is not in the memory pool. */
-            s = tr("0/unconfirmed, not in memory pool");
+                represents an unconfirmed transaction that is not in the relay pool. */
+            s = tr("0/unconfirmed, not in relay pool");
         }
         if (status.is_abandoned) {
             /*: Text explaining the current status of a transaction, shown in the

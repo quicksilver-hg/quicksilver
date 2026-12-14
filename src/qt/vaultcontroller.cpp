@@ -380,7 +380,7 @@ void VaultController::closeAllVaults(QWidget* parent)
     auto* box = new QMessageBox(parent);
     box->setObjectName(QStringLiteral("closeAllVaultsConfirm"));
     box->setIcon(QMessageBox::Question);
-    box->setWindowTitle(tr("Close all vault"));
+    box->setWindowTitle(tr("Close all vaults"));
     box->setText(tr("Are you sure you wish to close all vaults?"));
     box->setStandardButtons(QMessageBox::Yes|QMessageBox::Cancel);
     box->setDefaultButton(QMessageBox::Yes);
@@ -562,7 +562,7 @@ void CreateVaultActivity::createVault()
 {
     showProgressDialog(
         //: Title of window indicating the progress of creation of a new vault.
-        tr("Create Vault"),
+        tr("Create vault"),
         /*: Descriptive text of the create vault progress window which indicates
             to the user which vault is currently being created. */
         tr("Creating Vault <b>%1</b>…").arg(m_create_vault_dialog->vaultName().toHtmlEscaped()));

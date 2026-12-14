@@ -90,6 +90,7 @@ VaultFrame::VaultFrame(const PlatformStyle* _platformStyle, QWidget* parent)
     connect(m_network_page, &NetworkPage::restartRequested, this, &VaultFrame::networkRestartRequested);
     connect(m_network_page, &NetworkPage::addPeerRequested, this, &VaultFrame::addPeer);
     connect(m_network_page, &NetworkPage::reviewConsensusRequested, this, &VaultFrame::gotoConsensusReviewPage);
+    connect(m_network_page, &NetworkPage::torSetupRequested, this, &VaultFrame::torSetupRequested);
     vaultStack->addWidget(m_network_page);
 
     m_mining_page = new MineMintPage(vaultStack);
@@ -494,7 +495,7 @@ void VaultFrame::gotoLoadPSQT(bool from_clipboard)
                 if (!self || filename.isEmpty()) return;
                 const fs::path path{GUIUtil::QStringToPath(filename)};
                 if (GetFileSize(path, MAX_FILE_SIZE_PSQT) == MAX_FILE_SIZE_PSQT) {
-                    Q_EMIT self->message(self->tr("Error"), self->tr("PSQT file must be smaller than 100 MiB"), CClientUIInterface::MSG_ERROR);
+                    Q_EMIT self->message(self->tr("Error"), self->tr("PSQT file must be smaller than 100 MB"), CClientUIInterface::MSG_ERROR);
                     return;
                 }
                 std::ifstream in{path, std::ios::binary};

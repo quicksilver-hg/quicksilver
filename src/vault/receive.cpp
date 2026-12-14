@@ -249,7 +249,7 @@ bool CachedTxIsFromMe(const CVault& vault, const CVaultTx& wtx, const isminefilt
 }
 
 // NOLINTNEXTLINE(misc-no-recursion)
-bool CachedTxIsTrusted(const CVault& vault, const CVaultTx& wtx, std::set<uint256>& trusted_parents)
+bool CachedTxIsTrusted(const CVault& vault, const CVaultTx& wtx, std::set<Txid>& trusted_parents)
 {
     AssertLockHeld(vault.cs_vault);
     if (wtx.isConfirmed()) return true;
@@ -266,6 +266,8 @@ bool CachedTxIsTrusted(const CVault& vault, const CVaultTx& wtx, std::set<uint25
         // Transactions not sent by us: not trusted
         const CVaultTx* parent = vault.GetVaultTx(txin.prevout.hash);
         if (parent == nullptr) return false;
+        // A corrupt record naming an output the parent lacks is not trusted (S0190-A-01).
+        if (txin.prevout.n >= parent->tx->vout.size()) return false;
         const CTxOut& parentOut = parent->tx->vout[txin.prevout.n];
         // Check that this specific input being spent is trusted
         if (vault.IsMine(parentOut) != ISMINE_SPENDABLE) return false;
@@ -280,7 +282,7 @@ bool CachedTxIsTrusted(const CVault& vault, const CVaultTx& wtx, std::set<uint25
 
 bool CachedTxIsTrusted(const CVault& vault, const CVaultTx& wtx)
 {
-    std::set<uint256> trusted_parents;
+    std::set<Txid> trusted_parents;
     LOCK(vault.cs_vault);
     return CachedTxIsTrusted(vault, wtx, trusted_parents);
 }
@@ -330,7 +332,7 @@ static CAmount TxGetDelegatedCredit(const CVault& vault, const CVaultTx& wtx, co
 //! Only transactions that are inactive and not abandoned compete; one with no stamp is oldest.
 //! The walk through parents keeps its own stack, so a long revived chain cannot overflow the
 //! thread's stack; it visits and memoizes in the same order a recursive walk would.
-static bool IsSupersededRevival(const CVault& vault, const CVaultTx& wtx, std::map<uint256, bool>& memo) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault)
+static bool IsSupersededRevival(const CVault& vault, const CVaultTx& wtx, std::map<Txid, bool>& memo) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault)
 {
     AssertLockHeld(vault.cs_vault);
     if (const auto it{memo.find(wtx.GetHash())}; it != memo.end()) return it->second;
@@ -338,7 +340,7 @@ static bool IsSupersededRevival(const CVault& vault, const CVaultTx& wtx, std::m
     // Whether a rival of the transaction itself is from a more recent disconnect.
     const auto has_newer_rival{[&](const CVaultTx& tx) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault) {
         const int64_t own{tx.GetRevivalSequence().value_or(0)};
-        for (const uint256& rival_id : vault.GetTxConflicts(tx)) {
+        for (const Txid& rival_id : vault.GetTxConflicts(tx)) {
             const auto rival{vault.mapVault.find(rival_id)};
             if (rival == vault.mapVault.end() || !competes(rival->second)) continue;
             if (rival->second.GetRevivalSequence().value_or(0) > own) return true;
@@ -398,8 +400,8 @@ static bool IsSupersededRevival(const CVault& vault, const CVaultTx& wtx, std::m
 //!
 //! The walk through kept parents keeps its own stack, so a long kept chain cannot overflow the
 //! thread's stack; it visits and memoizes in the same order a recursive walk would.
-static bool IsKeptTx(const CVault& vault, const CVaultTx& wtx, std::map<uint256, bool>& superseded_memo,
-                     std::map<uint256, bool>& kept_memo) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault)
+static bool IsKeptTx(const CVault& vault, const CVaultTx& wtx, std::map<Txid, bool>& superseded_memo,
+                     std::map<Txid, bool>& kept_memo) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault)
 {
     AssertLockHeld(vault.cs_vault);
     if (const auto it{kept_memo.find(wtx.GetHash())}; it != kept_memo.end()) return it->second;
@@ -461,9 +463,9 @@ Balance GetBalance(const CVault& vault, const int min_depth, bool avoid_reuse)
         vault.ListLockedCoins(locked_outpoints);
         const std::set<CScript> funding_scripts{locked_outpoints.empty() ? std::set<CScript>{} : AgentFundingScripts(vault)};
 
-        std::set<uint256> trusted_parents;
-        std::map<uint256, bool> superseded_revivals;
-        std::map<uint256, bool> kept_txs;
+        std::set<Txid> trusted_parents;
+        std::map<Txid, bool> superseded_revivals;
+        std::map<Txid, bool> kept_txs;
         for (const auto& entry : vault.mapVault)
         {
             const CVaultTx& wtx = entry.second;
@@ -485,9 +487,12 @@ Balance GetBalance(const CVault& vault, const int min_depth, bool avoid_reuse)
             // whole change the moment it is kept (F-579). The conditions are IsSpent's,
             // so an abandoned or conflicted one frees its inputs instead. Others'
             // transactions still need the pool. IsKeptTx holds the rest (F-698, F-712).
+            // Value handed to an agent is not pending: it shows as Delegated once the
+            // transaction is trusted, and under neither figure before (F-688 S0190-A-04,
+            // owner ruling 9B, 2026-12-01).
             const bool kept{IsKeptTx(vault, wtx, superseded_revivals, kept_txs)};
             if (!is_trusted && tx_depth == 0 && (wtx.InRelayPool() || kept)) {
-                ret.m_mine_untrusted_pending += tx_credit_mine;
+                ret.m_mine_untrusted_pending += tx_credit_mine - tx_delegated;
             }
             ret.m_mine_immature += CachedTxGetImmatureCredit(vault, wtx, ISMINE_SPENDABLE);
         }
@@ -501,7 +506,7 @@ std::map<CTxDestination, CAmount> GetAddressBalances(const CVault& vault)
 
     {
         LOCK(vault.cs_vault);
-        std::set<uint256> trusted_parents;
+        std::set<Txid> trusted_parents;
         for (const auto& vaultEntry : vault.mapVault)
         {
             const CVaultTx& wtx = vaultEntry.second;
@@ -524,7 +529,7 @@ std::map<CTxDestination, CAmount> GetAddressBalances(const CVault& vault)
                 if(!ExtractDestination(output.scriptPubKey, addr))
                     continue;
 
-                CAmount n = vault.IsSpent(COutPoint(Txid::FromUint256(vaultEntry.first), i)) ? 0 : output.nValue;
+                CAmount n = vault.IsSpent(COutPoint(vaultEntry.first, i)) ? 0 : output.nValue;
                 balances[addr] += n;
             }
         }

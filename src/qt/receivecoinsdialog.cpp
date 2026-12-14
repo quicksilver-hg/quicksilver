@@ -10,6 +10,7 @@
 #include <qt/benchpanel.h>
 #include <qt/guiutil.h>
 #include <qt/optionsmodel.h>
+#include <qt/quicksilverunits.h>
 #include <qt/receiverequestdialog.h>
 #include <qt/recentrequeststablemodel.h>
 #include <qt/vaultmodel.h>
@@ -24,7 +25,7 @@
 #include <QSignalBlocker>
 #include <QVariant>
 
-ReceiveCoinsDialog::ReceiveCoinsDialog(const PlatformStyle* /*platformStyle*/, QWidget *parent) :
+ReceiveCoinsDialog::ReceiveCoinsDialog(QWidget *parent) :
     QDialog(parent, GUIUtil::dialog_flags),
     ui(new Ui::ReceiveCoinsDialog)
 {
@@ -58,10 +59,20 @@ ReceiveCoinsDialog::ReceiveCoinsDialog(const PlatformStyle* /*platformStyle*/, Q
     ui->gridLayout->setHorizontalSpacing(12);
     ui->gridLayout->setVerticalSpacing(8);
     ui->recentRequestsView->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    // The page scrolls in the main window, which gives it its preferred height for
+    // the width it has. The list's preferred height is Qt's default box (192 px),
+    // which made the page 36 px taller than a 1200x800 window's viewport and put
+    // Show and Remove below the fold (F-722). The list takes the room left over
+    // instead, and keeps a header and three rows before the page scrolls.
+    ui->recentRequestsView->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Ignored);
+    ui->recentRequestsView->ensurePolished();
+    ui->recentRequestsView->setMinimumHeight(ui->recentRequestsView->horizontalHeader()->sizeHint().height()
+                                             + 3 * ui->recentRequestsView->verticalHeader()->defaultSectionSize()
+                                             + 2 * ui->recentRequestsView->frameWidth());
 
     // context menu
     contextMenu = new QMenu(this);
-    contextMenu->addAction(tr("Copy &URI"), this, &ReceiveCoinsDialog::copyURI);
+    copyURIAction = contextMenu->addAction(tr("Copy &URI"), this, &ReceiveCoinsDialog::copyURI);
     contextMenu->addAction(tr("&Copy address"), this, &ReceiveCoinsDialog::copyAddress);
     copyLabelAction = contextMenu->addAction(tr("Copy &label"), this, &ReceiveCoinsDialog::copyLabel);
     copyMessageAction = contextMenu->addAction(tr("Copy &message"), this, &ReceiveCoinsDialog::copyMessage);
@@ -120,6 +131,10 @@ void ReceiveCoinsDialog::updateAddressTypes()
     const QSignalBlocker block(ui->addressType);
     ui->addressType->clear();
     int keep{-1};
+    // F-724: slhdsa (witness v2) is offered from the post-quantum fork height; the vault makes none before.
+    const bool offer_slhdsa{model->vault().isPQActive() && model->vault().hasActiveReceiveDescriptor(OutputType::SLHDSA)};
+    const bool slhdsa_changed{offer_slhdsa != m_slhdsa_offered};
+    m_slhdsa_offered = offer_slhdsa;
     auto add_address_type = [&](OutputType type, const QString& text, const QString& tooltip) {
         if (!model->vault().hasActiveReceiveDescriptor(type)) return;
         const auto index = ui->addressType->count();
@@ -128,15 +143,31 @@ void ReceiveCoinsDialog::updateAddressTypes()
         if (previous.isValid() && previous.toInt() == int(type)) keep = index;
         if (model->vault().getDefaultAddressType() == type) ui->addressType->setCurrentIndex(index);
     };
-    add_address_type(OutputType::BECH32, tr("Bech32 (recommended)"), tr("Recommended. Smaller transfers and better protection against mistyped addresses."));
-    add_address_type(OutputType::BECH32M, tr("Bech32m"), tr("Same benefits as Bech32, with a stronger checksum."));
-    add_address_type(OutputType::BASE58, tr("Base58"), tr("Not recommended: larger transfers and weaker typo protection."));
-    if (keep >= 0) ui->addressType->setCurrentIndex(keep);
+    // D8: from the fork height slhdsa is the only type, so there is no choice to show.
+    const bool pq_only{model->vault().isPQActive()};
+    if (offer_slhdsa) {
+        // The hidden combo only carries the type the receive button asks for, so the item needs no text.
+        add_address_type(OutputType::SLHDSA, QString(), QString());
+    }
+    if (!pq_only) {
+        add_address_type(OutputType::BECH32, tr("Bech32 (recommended)"), tr("Recommended. Smaller transfers and better protection against mistyped addresses."));
+        add_address_type(OutputType::BASE58, tr("Base58"), tr("Not recommended: larger transfers and weaker typo protection."));
+    }
+    if (keep >= 0 && !slhdsa_changed) ui->addressType->setCurrentIndex(keep);
     ui->addressFormatAdvice->setText(ui->addressType->currentData(Qt::ToolTipRole).toString());
+    ui->addressFormatLabel->setVisible(!pq_only);
+    ui->addressType->setVisible(!pq_only);
+    ui->addressFormatAdvice->setVisible(!pq_only);
 
     // The button needs a vault that can give out addresses and a type to ask for:
     // an empty combo would otherwise read as OutputType 0 (Base58).
     ui->receiveButton->setEnabled(model->vault().canGetAddresses() && ui->addressType->count() > 0);
+}
+
+void ReceiveCoinsDialog::showEvent(QShowEvent* event)
+{
+    QDialog::showEvent(event);
+    updateAddressTypes();
 }
 
 ReceiveCoinsDialog::~ReceiveCoinsDialog()
@@ -252,6 +283,7 @@ void ReceiveCoinsDialog::finishReceiveRequest(const QString& address, const QStr
     case AddressTableModel::EditStatus::INVALID_ADDRESS:
     case AddressTableModel::EditStatus::DUPLICATE_ADDRESS:
     case AddressTableModel::EditStatus::NO_CHANGES:
+    case AddressTableModel::EditStatus::VAULT_WRITE_FAILURE:
         assert(false);
     }
     clear();
@@ -320,6 +352,11 @@ void ReceiveCoinsDialog::copyColumnToClipboard(int column)
     GUIUtil::setClipboard(model->getRecentRequestsTableModel()->index(firstIndex.row(), column).data(Qt::EditRole).toString());
 }
 
+bool ReceiveCoinsDialog::valuesHidden() const
+{
+    return model && model->getOptionsModel() && model->getOptionsModel()->getMaskValues();
+}
+
 // context menu
 void ReceiveCoinsDialog::showMenu(const QPoint &point)
 {
@@ -336,7 +373,10 @@ void ReceiveCoinsDialog::showMenu(const QPoint &point)
     const RecentRequestEntry& req = submodel->entry(sel.row());
     copyLabelAction->setDisabled(req.recipient.label.isEmpty());
     copyMessageAction->setDisabled(req.recipient.message.isEmpty());
-    copyAmountAction->setDisabled(req.recipient.amount == 0);
+    // Hidden balances put no amount on the clipboard, nor a URI that carries one (S0226-A-05).
+    const bool hidden = valuesHidden();
+    copyURIAction->setDisabled(hidden);
+    copyAmountAction->setDisabled(req.recipient.amount == 0 || hidden);
 
     contextMenu->exec(ui->recentRequestsView->viewport()->mapToGlobal(point));
 }
@@ -345,7 +385,7 @@ void ReceiveCoinsDialog::showMenu(const QPoint &point)
 void ReceiveCoinsDialog::copyURI()
 {
     const QModelIndex sel = menuRow();
-    if (!sel.isValid()) {
+    if (!sel.isValid() || valuesHidden()) {
         return;
     }
 
@@ -382,5 +422,12 @@ void ReceiveCoinsDialog::copyMessage()
 // context menu action: copy amount
 void ReceiveCoinsDialog::copyAmount()
 {
-    copyColumnToClipboard(RecentRequestsTableModel::Amount);
+    const QModelIndex sel = menuRow();
+    if (!sel.isValid() || valuesHidden()) {
+        return;
+    }
+
+    const RecentRequestsTableModel* const submodel = model->getRecentRequestsTableModel();
+    const CAmount amount = submodel->entry(sel.row()).recipient.amount;
+    GUIUtil::setClipboard(QuicksilverUnits::formatForCopy(model->getOptionsModel()->getDisplayUnit(), amount));
 }

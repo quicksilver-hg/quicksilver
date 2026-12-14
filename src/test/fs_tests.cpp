@@ -3,7 +3,9 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 //
+#include <random.h>
 #include <test/util/setup_common.h>
+#include <tinyformat.h>
 #include <util/fs.h>
 #include <util/fs_helpers.h>
 
@@ -12,6 +14,7 @@
 #include <fstream>
 #include <ios>
 #include <string>
+#include <system_error>
 
 BOOST_FIXTURE_TEST_SUITE(fs_tests, BasicTestingSetup)
 
@@ -153,8 +156,29 @@ BOOST_AUTO_TEST_CASE(rename)
     fs::remove(path2);
 }
 
-#ifndef __MINGW64__ // no symlinks on mingw
-BOOST_AUTO_TEST_CASE(create_directories)
+namespace {
+//! Whether this process can create a directory symlink. Windows grants that right only to an
+//! elevated process or with Developer Mode on, and MinGW's runtime does not implement it; the
+//! case below is then reported as skipped, with the reason, instead of failing (S0341-B-01).
+boost::test_tools::assertion_result DirectorySymlinksAvailable(boost::unit_test::test_unit_id)
+{
+    std::error_code ec;
+    const fs::path tmp{fs::temp_directory_path(ec)};
+    const fs::path probe{tmp / fs::u8path(strprintf("qs_symlink_probe_%016x", FastRandomContext{}.rand64()))};
+    if (!ec) fs::create_directory(probe, ec);
+    if (!ec) fs::create_directory(probe / "a", ec);
+    if (!ec) fs::create_directory_symlink(probe / "a", probe / "b", ec);
+    const std::error_code failure{ec};
+    fs::remove_all(probe, ec);
+    if (!failure) return true;
+    boost::test_tools::assertion_result skipped(false);
+    skipped.message() << "this process cannot create a directory symlink (" << failure.message()
+                      << "); the symlink case is skipped";
+    return skipped;
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(create_directories, *boost::unit_test::precondition(DirectorySymlinksAvailable))
 {
     // Test fs::create_directories workaround.
     const fs::path tmpfolder{m_args.GetDataDirBase()};
@@ -175,6 +199,5 @@ BOOST_AUTO_TEST_CASE(create_directories)
     fs::remove(symlink);
     fs::remove(dir);
 }
-#endif // __MINGW64__
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -923,7 +923,7 @@ static std::optional<std::string> CommandLineError(int argc, char* argv[], ArgsM
         }
 #endif
         if (payment_server_token_seen && arg.startsWith('-')) {
-            return strprintf("Options ('%s') cannot follow a BIP-21 payment URI", argv[i]);
+            return strprintf("Options ('%s') cannot follow a quicksilver: payment URI", argv[i]);
         }
         if (invalid_token) {
             return strprintf("Command line contains unexpected token '%s', see quicksilver -h "
@@ -1060,7 +1060,7 @@ int GuiMain(int argc, char* argv[])
     }
 
     // Error out when loose non-argument tokens are encountered on command line
-    // However, allow BIP-21 URIs only if no options follow
+    // However, allow quicksilver: payment URIs only if no options follow
     bool payment_server_token_seen = false;
     for (int i = 1; i < argc; i++) {
         QString arg(argv[i]);
@@ -1072,10 +1072,10 @@ int GuiMain(int argc, char* argv[])
         }
 #endif
         if (payment_server_token_seen && arg.startsWith("-")) {
-            InitError(Untranslated(strprintf("Options ('%s') cannot follow a BIP-21 payment URI", argv[i])));
+            InitError(Untranslated(strprintf("Options ('%s') cannot follow a quicksilver: payment URI", argv[i])));
             QMessageBox::critical(nullptr, CLIENT_NAME,
                                   // message cannot be translated because translations have not been initialized
-                                  QString::fromStdString("Options ('%1') cannot follow a BIP-21 payment URI").arg(QString::fromStdString(argv[i])));
+                                  QString::fromStdString("Options ('%1') cannot follow a quicksilver: payment URI").arg(QString::fromStdString(argv[i])));
             return EXIT_FAILURE;
         }
         if (invalid_token) {
@@ -1094,7 +1094,6 @@ int GuiMain(int argc, char* argv[])
     // must be set before OptionsModel is initialized or translations are loaded,
     // as it is used to locate QSettings
     QApplication::setOrganizationName(QAPP_ORG_NAME);
-    QApplication::setOrganizationDomain(QAPP_ORG_DOMAIN);
     QApplication::setApplicationName(QAPP_APP_NAME_DEFAULT);
 
     /// 4. Initialization of translations, so that intro dialog is in user's language

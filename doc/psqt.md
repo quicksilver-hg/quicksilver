@@ -14,8 +14,8 @@ scenarios.
 PSQT is an interchange format for Quicksilver transactions that are not fully signed
 yet, together with relevant metadata to help entities work towards signing it.
 It is intended to simplify workflows where multiple parties need to cooperate to
-produce a transaction. Examples include hardware signers, multisig setups, and
-[CoinJoin] transactions.
+produce a transaction, such as signing on an offline computer (see the
+[offline signing tutorial](offline-signing-tutorial.md)).
 
 ### Overall workflow
 
@@ -49,6 +49,17 @@ useful in understanding the underlying steps, but in practice, software and
 hardware implementations will typically implement multiple roles simultaneously.
 
 ## PSQT in Quicksilver
+
+### Proof of work
+
+Every Quicksilver transaction carries its own proof of work. A PSQT made by
+the vault (`vaultcreatefundedpsqt`, or `send` and `sendall` with the `psqt`
+option) already carries it, ground against an estimate of the signed size, so
+signers add signatures without grinding. From the post-quantum fork height a
+witness v2 (`slh`) signature with the default or `ALL` signature hash covers the
+proof of work too, and the vault refuses to make one over a transaction that
+does not carry its proof yet. Changing a PSQT's inputs or outputs makes it a
+different transaction: the proof it carries no longer applies.
 
 ### RPCs
 
@@ -84,66 +95,12 @@ hardware implementations will typically implement multiple roles simultaneously.
   different versions of the same PSQT. In particular it is useful to combine the
   output of multiple Updaters or Signers.
 - **`joinpsqts`** (Creator) is a utility RPC that joins multiple PSQTs together,
-  concatenating the inputs and outputs. This can be used to construct CoinJoin
-  transactions.
+  concatenating the inputs and outputs. The joined transaction is a different
+  transaction, so the proof of work of the PSQTs it joins does not apply to it.
 - **`decodepsqt`** is a diagnostic utility RPC which will show all information in
   a PSQT in human-readable form.
 - **`analyzepsqt`** is a utility RPC that examines a PSQT and reports the
   current status of its inputs, the next step in the workflow if known, and if
   possible, estimates the final virtual size.
-
-
-### Workflows
-
-#### Multisig with multiple Quicksilver instances
-
-For a quick start see [Basic M-of-N multisig example using vaults and PSQTs](./descriptors.md#basic-multisig-example).
-
-Alice, Bob, and Carol want to create a 2-of-3 multisig address. They're all using
-Quicksilver. We assume their vaults only contain the multisig funds. In case
-they also have a personal vault, this can be accomplished through the
-multivault feature - possibly resulting in a need to add `-rpcvault=name` to
-the command line in case `quicksilver-cli` is used.
-
-Setup:
-- All three call `getnewaddress` to create a new address; call these addresses
-  *Aalice*, *Abob*, and *Acarol*.
-- All three call `getaddressinfo "X"`, with *X* their respective address, and
-  remember the corresponding public keys. Call these public keys *Kalice*,
-  *Kbob*, and *Kcarol*.
-- All three now run `addmultisigaddress 2 ["Kalice","Kbob","Kcarol"]` to teach
-  their vault about the multisig script. Call the address produced by this
-  command *Amulti*. They may be required to explicitly specify the same
-  addresstype option each, to avoid constructing different versions due to
-  differences in configuration.
-- Others can verify the produced address by running
-  `createmultisig 2 ["Kalice","Kbob","Kcarol"]`, and expecting *Amulti* as
-  output. Again, it may be necessary to explicitly specify the addresstype
-  in order to get a result that matches. This command won't enable them to
-  initiate transactions later, however.
-- They can now give out *Amulti* as address others can pay to.
-
-Later, when *V* Hg has been received on *Amulti*, and Bob and Carol want to
-move the coins in their entirety to address *Asend*, with no change. Alice
-does not need to be involved.
-- One of them - let's assume Carol here - initiates the creation. She runs
-  `vaultcreatefundedpsqt [] {"Asend":V} 0`.
-  We call the resulting PSQT *P*. *P* does not contain any signatures.
-- Carol needs to sign the transaction herself. In order to do so, she runs
-  `vaultprocesspsqt "P"`, and gives the resulting PSQT *P2* to Bob.
-- Bob inspects the PSQT using `decodepsqt "P2"` to determine if the transaction
-  has indeed just the expected input and an output to *Asend*. If he agrees, he calls `vaultprocesspsqt "P2"` to sign. The
-  resulting PSQT *P3* contains both Carol's and Bob's signature.
-- Now anyone can call `finalizepsqt "P3"` to extract a fully signed transaction
-  *T*.
-- Finally anyone can broadcast the transaction using `sendrawtransaction "T"`.
-
-In case there are more signers, it may be advantageous to let them all sign in
-parallel, rather than passing the PSQT from one signer to the next one. In the
-above example this would translate to Carol handing a copy of *P* to each signer
-separately. They can then all invoke `vaultprocesspsqt "P"`, and end up with
-their individually-signed PSQT structures. They then all send those back to
-Carol (or anyone) who can combine them using `combinepsqt`. The last two steps
-(`finalizepsqt` and `sendrawtransaction`) remain unchanged.
 
 Stock HWI tools use a different partially-signed transaction magic and derivation interface. Quicksilver's PSQT magic and qpub/squb derivation intentionally make that interoperability out of scope.

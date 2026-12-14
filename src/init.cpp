@@ -71,6 +71,7 @@
 #include <rpc/util.h>
 #include <scheduler.h>
 #include <script/sigcache.h>
+#include <support/lockedpool.h>
 #include <sync.h>
 #include <tor/bundled_tor.h>
 #include <torcontrol.h>
@@ -399,6 +400,9 @@ void Shutdown(NodeContext& node)
 
     RemovePidFile(*node.args);
 
+    // The notifier refers to node.warnings, which goes away with the context.
+    LockedPoolManager::Instance().SetLockingFailedNotifier(nullptr);
+
     LogInfo(HgLog::INIT, "down stage=complete\n");
 }
 
@@ -626,8 +630,10 @@ void SetupServerArgs(ArgsManager& argsman)
                              "is of this size or less (default: %u)",
                              MAX_OP_RETURN_RELAY),
                    ArgsManager::ALLOW_ANY, OptionsCategory::NODE_RELAY);
-    argsman.AddArg("-permitbaremultisig", strprintf("Relay transactions creating non-P2SH multisig outputs (default: %u)", DEFAULT_PERMIT_BAREMULTISIG), ArgsManager::ALLOW_ANY,
-                   OptionsCategory::NODE_RELAY);
+    // F-677: the relay pool refuses bare multisig outputs with every other output type it does not
+    // take, so -permitbaremultisig was removed. It stays accepted, hidden and ignored, so a
+    // configuration that still sets it starts.
+    argsman.AddHiddenArgs({"-permitbaremultisig"});
     argsman.AddArg("-blockmaxweight=<n>", strprintf("Set maximum BIP141 block weight (default: %d)", DEFAULT_BLOCK_MAX_WEIGHT), ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
     argsman.AddArg("-blockreservedweight=<n>", strprintf("Reserve space for the fixed-size block header plus the largest coinbase transaction the mining software may add to the block. (default: %d).", DEFAULT_BLOCK_RESERVED_WEIGHT), ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
     argsman.AddArg("-blockversion=<n>", "Override block version to test forking scenarios", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::BLOCK_CREATION);
@@ -1009,7 +1015,7 @@ bool AppInitParameterInteraction(const ArgsManager& args)
     if (mock_time != 0 && !chainparams.IsMockableChain()) {
         return InitError(Untranslated("-mocktime is for regression testing on sandbox only."));
     }
-    SetMockTime(mock_time); // SetMockTime(0) is a no-op
+    SetMockTime(std::chrono::seconds{mock_time}); // SetMockTime(0) is a no-op
 
     const std::vector<std::string> test_options = args.GetArgs("-test");
     if (!test_options.empty()) {
@@ -1307,6 +1313,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         // Detailed error printed inside StartLogging().
         return false;
     }
+    // F-622: tell the operator when vault key memory could not be locked, also
+    // when that happened before logging started.
+    node::WarnOnLockedMemoryFailure(LockedPoolManager::Instance(), *Assert(node.warnings));
     // F-414: an F-265 capture goes to debug.log, where CI greps for it, not to stderr,
     // which fails the functional test it happens in. Not rate-limited: the line is the
     // replay data, and the solver writes it at most twice per graph.
@@ -1321,6 +1330,8 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         LogWarning(HgLog::INIT, "ready datadir=%s relative_to=%s warn=fragile-relative-datadir\n",
                   args.GetArg("-datadir", ""), fs::PathToString(fs::current_path()));
     }
+
+    if (args.IsArgSet("-permitbaremultisig")) LogInfo(HgLog::INIT, "-permitbaremultisig was removed and is ignored\n");
 
     assert(!node.scheduler);
     node.scheduler = std::make_unique<CScheduler>();

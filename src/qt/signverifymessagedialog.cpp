@@ -147,7 +147,7 @@ void SignVerifyMessageDialog::on_signMessageButton_SM_clicked()
         if (!self) return;
         if (!ctx || !ctx->isValid()) {
             ui->statusLabel_SM->setStyleSheet("QLabel { color: red; }");
-            ui->statusLabel_SM->setText(tr("Vault unlock was cancelled."));
+            ui->statusLabel_SM->setText(tr("The vault was not unlocked, so the message was not signed."));
             return;
         }
 

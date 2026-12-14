@@ -47,8 +47,6 @@ using util::ToString;
 
 typedef std::vector<unsigned char> valtype;
 
-static bool g_bare_multi{DEFAULT_PERMIT_BAREMULTISIG};
-
 static std::map<std::string, unsigned int> mapFlagNames = {
     {std::string("P2SH"), (unsigned int)SCRIPT_VERIFY_P2SH},
     {std::string("STRICTENC"), (unsigned int)SCRIPT_VERIFY_STRICTENC},
@@ -71,6 +69,10 @@ static std::map<std::string, unsigned int> mapFlagNames = {
     {std::string("DISCOURAGE_UPGRADABLE_PUBKEYTYPE"), (unsigned int)SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE},
     {std::string("DISCOURAGE_OP_SUCCESS"), (unsigned int)SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS},
     {std::string("DISCOURAGE_UPGRADABLE_TAPROOT_VERSION"), (unsigned int)SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION},
+    {std::string("PQ"), (unsigned int)SCRIPT_VERIFY_PQ},
+    // SCRIPT_VERIFY_NO_SECP is deliberately absent: it invalidates every secp256k1 signature, so no
+    // vector in tx_valid.json could be valid under "all flags". tx_valid treats it as always excluded,
+    // and pq_tests covers it.
 };
 
 unsigned int ParseScriptFlags(std::string strFlags)
@@ -247,7 +249,8 @@ BOOST_AUTO_TEST_CASE(tx_valid)
             BOOST_CHECK(state.IsValid());
 
             PrecomputedTransactionData txdata(tx);
-            unsigned int verify_flags = ParseScriptFlags(test[2].get_str());
+            // The listed flags are the ones excluded; the secp256k1 sunset (F-724) is always excluded too.
+            unsigned int verify_flags = ParseScriptFlags(test[2].get_str()) | SCRIPT_VERIFY_NO_SECP;
 
             // Check that the test gives a valid combination of flags (otherwise VerifyScript will throw). Don't edit the flags.
             if (~verify_flags != FillFlags(~verify_flags)) {
@@ -810,12 +813,12 @@ BOOST_AUTO_TEST_CASE(test_IsStandard)
 
     constexpr auto CheckIsStandard = [](const auto& t) {
         std::string reason;
-        BOOST_CHECK(IsStandardTx(CTransaction{t}, MAX_OP_RETURN_RELAY, g_bare_multi, reason));
+        BOOST_CHECK(IsStandardTx(CTransaction{t}, MAX_OP_RETURN_RELAY, /*pq_active=*/false, reason));
         BOOST_CHECK(reason.empty());
     };
     constexpr auto CheckIsNotStandard = [](const auto& t, const std::string& reason_in) {
         std::string reason;
-        BOOST_CHECK(!IsStandardTx(CTransaction{t}, MAX_OP_RETURN_RELAY, g_bare_multi, reason));
+        BOOST_CHECK(!IsStandardTx(CTransaction{t}, MAX_OP_RETURN_RELAY, /*pq_active=*/false, reason));
         BOOST_CHECK_EQUAL(reason_in, reason);
     };
 
@@ -966,20 +969,16 @@ BOOST_AUTO_TEST_CASE(test_IsStandard)
     BOOST_CHECK_EQUAL(GetTransactionWeight(CTransaction(t)), 400004);
     CheckIsNotStandard(t, "tx-size");
 
-    // Check bare multisig (standard if policy flag g_bare_multi is set)
-    g_bare_multi = true;
+    // Check bare multisig (an IsStandardTx template; the relay pool refuses it earlier, F-677)
     t.vout[0].scriptPubKey = GetScriptForMultisig(1, {key.GetPubKey()}); // simple 1-of-1
     t.vin.resize(1);
     t.vin[0].scriptSig = CScript() << std::vector<unsigned char>(65, 0);
     CheckIsStandard(t);
 
-    g_bare_multi = false;
-    CheckIsNotStandard(t, "bare-multisig");
-    g_bare_multi = DEFAULT_PERMIT_BAREMULTISIG;
-
     // Quicksilver is feeless/exact-change: there is no per-output-type dust threshold. Verify each
     // standard output type is relayable even at a 1-atom value.
-    // The dust machinery was removed in Class C.
+    // The dust machinery was removed in Class C. (These are IsStandardTx's script templates; the relay
+    // pool also takes only P2PKH, P2WPKH and OP_RETURN outputs before the fork, F-677: pq_chain_tests.)
     t.vout.resize(1);
     t.vout[0].nValue = 1;
     const std::vector<CScript> standard_spks{
@@ -1002,10 +1001,6 @@ BOOST_AUTO_TEST_CASE(test_IsStandard)
         CheckIsStandard(t);
     }
 
-    // Anchor outputs remain recognized and standard.
-    t.vout[0].scriptPubKey = CScript() << OP_1 << std::vector<unsigned char>{0x4e, 0x73};
-    BOOST_CHECK(t.vout[0].scriptPubKey.IsPayToAnchor());
-    CheckIsStandard(t);
 }
 
 BOOST_AUTO_TEST_CASE(max_standard_legacy_sigops)

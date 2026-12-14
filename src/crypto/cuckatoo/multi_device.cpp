@@ -173,6 +173,7 @@ MultiDeviceResult MultiDeviceSolveBytes(const unsigned char* prepow, size_t len,
             SetState(device, GpuDeviceState::kSolving, GpuSolveStatus::kNoCycle);
             bool faulted{false};
             GpuSolveStatus last{GpuSolveStatus::kNoCycle};
+            std::string detail;
             while (!accepted.load(std::memory_order_acquire)) {
                 if (coordinated_cancel()) { last = GpuSolveStatus::kCancelled; break; }
                 const uint64_t offset = next.fetch_add(block_attempts, std::memory_order_relaxed);
@@ -194,13 +195,14 @@ MultiDeviceResult MultiDeviceSolveBytes(const unsigned char* prepow, size_t len,
                     };
                     const bool solved = GpuSolveBytes(prepow, len, edgebits, device, from,
                                                       block_left, cycle, won, device_progress,
-                                                      coordinated_cancel, &last);
+                                                      coordinated_cancel, &last, &detail);
                     if (!solved) {
                         if (FaultStatus(last)) faulted = true;
                         break;
                     }
                     if (!ProofValidForNonce(prepow, len, edgebits, cycle, won)) {
                         last = GpuSolveStatus::kSolverError;
+                        detail = "the helper reported a cycle that does not verify";
                         faulted = true;
                         break;
                     }
@@ -234,7 +236,7 @@ MultiDeviceResult MultiDeviceSolveBytes(const unsigned char* prepow, size_t len,
             if (faulted) {
                 {
                     std::lock_guard<std::mutex> lock{result_mutex};
-                    result.faults.push_back({device, last});
+                    result.faults.push_back({device, last, detail});
                 }
                 benched.fetch_add(1, std::memory_order_relaxed);
                 SetState(device, GpuDeviceState::kFaulted, last);

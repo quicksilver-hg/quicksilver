@@ -124,7 +124,7 @@ AddressBookPage::AddressBookPage(const PlatformStyle *platformStyle, Mode _mode,
         ui->newAddress->setVisible(true);
         break;
     case ReceivingTab:
-        ui->labelExplanation->setText(tr("These are your Quicksilver receiving addresses. Use the 'Generate receiving address' button in the request tab to create new addresses.\nMessage signing is only possible with Base58 addresses."));
+        ui->labelExplanation->setText(tr("These are your Quicksilver receiving addresses. Use the 'Generate receiving address' button on the Request page to create new addresses.\nMessage signing is only possible with Base58 addresses."));
         ui->deleteAddress->setVisible(false);
         ui->newAddress->setVisible(false);
         break;
@@ -247,9 +247,17 @@ void AddressBookPage::on_deleteAddress_clicked()
     box->setObjectName(QStringLiteral("addressBookDeleteConfirm"));
     box->setTextFormat(Qt::PlainText);
     box->setDefaultButton(QMessageBox::Cancel);
-    connect(box, &QMessageBox::finished, this, [this, row](int result) {
+    connect(box, &QMessageBox::finished, this, [this, row, address](int result) {
         if (result != QMessageBox::Yes || !row.isValid()) return;
-        ui->tableView->model()->removeRow(row.row());
+        if (ui->tableView->model()->removeRow(row.row())) return;
+        // The vault did not delete it (S0215-A-04): the row stays, and says so.
+        auto* failed = new QMessageBox(QMessageBox::Warning, tr("Delete address"),
+            //: %1 is the saved address.
+            tr("The vault could not delete the saved address %1.").arg(address),
+            QMessageBox::Ok, this);
+        failed->setObjectName(QStringLiteral("addressBookDeleteFailed"));
+        failed->setTextFormat(Qt::PlainText);
+        GUIUtil::ShowModalDialogAsynchronously(failed);
     });
     GUIUtil::ShowModalDialogAsynchronously(box);
 }

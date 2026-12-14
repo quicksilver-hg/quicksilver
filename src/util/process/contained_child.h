@@ -59,7 +59,7 @@ enum class ChildStdout {
 //! node's environment can already name the program it runs.
 enum class SpawnFault {
     kNone,
-    kPipe,         //!< the stdout pipe cannot be created
+    kPipe,         //!< the stdout (or stdin) pipe cannot be created
     kSpawn,        //!< fork()/CreateProcess() fails
     kContainment,  //!< the process group / job object cannot be established
 };
@@ -82,9 +82,19 @@ public:
     //! Spawn `argv` (argv[0] is the program) contained. Returns nullptr if the
     //! child could not be started AND contained -- in which case nothing is
     //! left running: a child that cannot be contained is never allowed to exec.
+    //!
+    //! A non-empty `stdin_data` is written to the child's standard input through
+    //! a pipe, which is then closed so the child reads end of stream. Data of any
+    //! size goes this way rather than on the command line, which Windows caps at
+    //! 32,767 characters and Linux at 128 KiB per argument (F-727). A thread of
+    //! this object does the writing, so a child that reads slowly, or never
+    //! reads at all, cannot block the caller: the write ends when the child has
+    //! read everything, or when the child and everything it started is gone.
+    //! With `stdin_data` empty the child's standard input is left as before.
     static std::unique_ptr<ContainedChild> Spawn(const std::vector<std::string>& argv,
                                                  ChildStdout stdout_mode,
-                                                 SpawnFault inject = SpawnFault::kNone);
+                                                 SpawnFault inject = SpawnFault::kNone,
+                                                 std::string stdin_data = {});
 
     //! Kills the group and reaps, if the caller has not already.
     ~ContainedChild();

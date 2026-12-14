@@ -14,7 +14,7 @@ from typing import (
 )
 from test_framework.address import (
     address_to_scriptpubkey,
-    create_deterministic_address_shg1_p2tr_op_true,
+    create_deterministic_address_shg1_p2wpkh,
     key_to_p2pkh,
     key_to_p2wpkh,
     output_key_to_p2tr,
@@ -32,7 +32,6 @@ from test_framework.messages import (
     CTxIn,
     CTxInWitness,
     CTxOut,
-    hash256,
     ser_compact_size,
 )
 from test_framework.script import (
@@ -41,11 +40,13 @@ from test_framework.script import (
     OP_NOP,
     OP_RETURN,
     OP_TRUE,
+    SIGHASH_ANYONECANPAY,
+    SIGHASH_NONE,
+    SegwitV0SignatureHash,
     sign_input_legacy,
     taproot_construct,
 )
 from test_framework.script_util import (
-    key_to_p2pk_script,
     key_to_p2pkh_script,
     key_to_p2wpkh_script,
 )
@@ -64,12 +65,16 @@ from test_framework.vault_util import generate_keypair
 class MiniVaultMode(Enum):
     """Determines the transaction type the MiniVault is creating and spending.
 
-    For most purposes, the default mode ADDRESS_OP_TRUE should be sufficient;
-    it simply uses a fixed bech32m P2TR address whose coins are spent with a
-    witness stack of OP_TRUE, i.e. following an anyone-can-spend policy.
+    For most purposes, the default mode ADDRESS_P2WPKH should be sufficient;
+    it uses a fixed bech32 P2WPKH address of a public test key. Before the
+    post-quantum fork the relay pool takes only P2PKH, P2WPKH and OP_RETURN
+    outputs (F-677), so the default coins are P2WPKH. Each input is signed
+    SIGHASH_NONE|SIGHASH_ANYONECANPAY, so a caller may change the outputs or add
+    inputs after creating a transaction; a change to the input's nSequence, to
+    nLockTime or to the version needs sign_tx again.
     However, if the transactions need to be modified by the user (e.g. prepending
     scriptSig for testing opcodes that are activated by a soft-fork), or the txs
-    should contain an actual signature, the raw modes RAW_OP_TRUE and RAW_P2PK
+    should contain an actual signature, the raw modes RAW_OP_TRUE and RAW_P2PKH
     can be useful. In order to avoid mixing of UTXOs between different MiniVault
     instances, a tag name can be passed to the default mode, to create different
     output scripts. Note that the UTXOs from the pre-generated test chain can
@@ -78,36 +83,39 @@ class MiniVaultMode(Enum):
                     |      output       |           |  tx is   | can modify |  needs
          mode       |    description    |  address  | standard | scriptSig  | signing
     ----------------+-------------------+-----------+----------+------------+----------
-    ADDRESS_OP_TRUE | anyone-can-spend  |  bech32m  |   yes    |    no      |   no
+    ADDRESS_P2WPKH  | public test key   |  bech32   |   yes    |    no      |   no
     RAW_OP_TRUE     | anyone-can-spend  |  - (raw)  |   no     |    yes     |   no
-    RAW_P2PK        | pay-to-public-key |  - (raw)  |   yes    |    yes     |   yes
+    RAW_P2PKH       | pay-to-pubkey-hash|  - (raw)  |   yes    |    yes     |   yes
     """
-    ADDRESS_OP_TRUE = 1
+    ADDRESS_P2WPKH = 1
     RAW_OP_TRUE = 2
-    RAW_P2PK = 3
+    RAW_P2PKH = 3
 
 
 class MiniVault:
-    def __init__(self, test_node, *, mode=MiniVaultMode.ADDRESS_OP_TRUE, tag_name=None):
+    def __init__(self, test_node, *, mode=MiniVaultMode.ADDRESS_P2WPKH, tag_name=None):
         self._test_node = test_node
         self._utxos = []
         self._mode = mode
+        # Value (in Hg) of every coin seen, by outpoint: a P2WPKH signature commits to it.
+        self._values = {}
 
         assert isinstance(mode, MiniVaultMode)
         if mode == MiniVaultMode.RAW_OP_TRUE:
             assert tag_name is None
             self._scriptPubKey = bytes(CScript([OP_TRUE]))
-        elif mode == MiniVaultMode.RAW_P2PK:
-            # use simple deterministic private key (k=1)
+        elif mode == MiniVaultMode.RAW_P2PKH:
+            # use simple deterministic private key (k=1). P2PKH, not P2PK: the relay pool takes
+            # only key-hash outputs before the post-quantum fork (F-677).
             assert tag_name is None
             self._priv_key = ECKey()
             self._priv_key.set((1).to_bytes(32, 'big'), True)
             pub_key = self._priv_key.get_pubkey()
-            self._scriptPubKey = key_to_p2pk_script(pub_key.get_bytes())
-        elif mode == MiniVaultMode.ADDRESS_OP_TRUE:
-            internal_key = None if tag_name is None else compute_xonly_pubkey(hash256(tag_name.encode()))[0]
-            self._address, self._taproot_info = create_deterministic_address_shg1_p2tr_op_true(internal_key)
+            self._scriptPubKey = key_to_p2pkh_script(pub_key.get_bytes())
+        elif mode == MiniVaultMode.ADDRESS_P2WPKH:
+            self._address, self._priv_key = create_deterministic_address_shg1_p2wpkh(tag_name)
             self._scriptPubKey = address_to_scriptpubkey(self._address)
+            self._script_code = key_to_p2pkh_script(self._priv_key.get_pubkey().get_bytes())
 
         # When the pre-mined test framework chain is used, it contains coinbase
         # outputs to the MiniVault's default address in blocks 76-100
@@ -117,6 +125,7 @@ class MiniVault:
         self.rescan_utxos()
 
     def _create_utxo(self, *, txid, vout, value, height, coinbase, confirmations):
+        self._values[(txid, vout)] = value
         return {"txid": txid, "vout": vout, "value": value, "height": height, "coinbase": coinbase, "confirmations": confirmations}
 
     def _bulk_tx(self, tx, target_vsize):
@@ -140,16 +149,21 @@ class MiniVault:
         prove_tx_pow(tx, anchor_height=self._test_node.getblockcount(), target_int=target_int)
 
     def bump_tx_work(self, tx, *, target_int=REPLACEMENT_TXPOW_TARGET):
-        """Re-prove `tx` at a tighter target so it carries strictly more surplus work.
+        """Turn `tx` into a conflicting replacement that carries strictly more surplus work.
 
         A conflicting transaction replaces an incumbent by out-ranking it in surplus
-        per-tx PoW work (#6 replace-by-surplus-work). This helper performs that work bump.
+        per-tx PoW work (#6 replace-by-surplus-work). Relay refuses a replacement that
+        differs from the incumbent only in its PoW tail (F-623, `replacement-pow-tail-only`),
+        so the bump first appends a zero-value OP_RETURN output, then re-proves at a tighter
+        target.
 
-        Safe to call on an already-built tx: the PoW tail is serialized into the txid
-        but excluded from the signature preimage (see CTransaction.serialize_without_witness
-        vs serialize_legacy_sighash), so re-proving yields a new, conflicting txid without
-        invalidating any signature. Mutates `tx` in place and returns it.
+        Needs signatures that leave the outputs out: ADDRESS_P2WPKH signs
+        SIGHASH_NONE|SIGHASH_ANYONECANPAY and RAW_OP_TRUE signs nothing, so neither signature
+        breaks. Mutates `tx` in place and returns it.
         """
+        assert self._mode in (MiniVaultMode.ADDRESS_P2WPKH, MiniVaultMode.RAW_OP_TRUE)
+        self._bumps = getattr(self, "_bumps", 0) + 1
+        tx.vout.append(CTxOut(nValue=0, scriptPubKey=CScript([OP_RETURN, self._bumps.to_bytes(4, "little")])))
         self._prove_tx_pow(tx, target_int=target_int)
         return tx
 
@@ -195,30 +209,52 @@ class MiniVault:
         for tx in txs:
             self.scan_tx(tx)
 
-    def sign_tx(self, tx, fixed_length=True):
-        if self._mode == MiniVaultMode.RAW_P2PK:
+    def sign_tx(self, tx, fixed_length=True, *, spend_values=None):
+        """Sign tx's inputs. In ADDRESS_P2WPKH mode spend_values, a list of the spent amounts in
+        cinnabar (one per input), signs inputs whose coins this MiniVault never scanned, such
+        as outputs of a transaction that was built but not sent."""
+        if self._mode == MiniVaultMode.RAW_P2PKH:
             # Keep signature size stable for weight and txid (default >49.89% probability):
             # 65 bytes: high-R val (33 bytes) + low-S val (32 bytes)
             # with the DER header/skeleton data of 6 bytes added, plus 2 bytes scriptSig overhead
-            # (OP_PUSHn and SIGHASH_ALL), this leads to a scriptSig target size of 73 bytes
+            # (OP_PUSHn and SIGHASH_ALL), this leads to a signature push of 73 bytes, and the
+            # 34-byte compressed public key push makes the scriptSig 107 bytes
+            pubkey = self._priv_key.get_pubkey().get_bytes()
             tx.vin[0].scriptSig = b''
-            while not len(tx.vin[0].scriptSig) == 73:
-                tx.vin[0].scriptSig = b''
+            while not len(tx.vin[0].scriptSig) == 107:
+                tx.vin[0].scriptSig = bytes(CScript([pubkey]))
                 sign_input_legacy(tx, 0, self._scriptPubKey, self._priv_key)
                 if not fixed_length:
                     break
         elif self._mode == MiniVaultMode.RAW_OP_TRUE:
             for i in tx.vin:
                 i.scriptSig = CScript([OP_NOP] * 43)  # pad to identical size
-        elif self._mode == MiniVaultMode.ADDRESS_OP_TRUE:
-            tx.wit.vtxinwit = [CTxInWitness()] * len(tx.vin)
-            for i in tx.wit.vtxinwit:
-                assert_equal(len(self._taproot_info.leaves), 1)
-                leaf_info = list(self._taproot_info.leaves.values())[0]
-                i.scriptWitness.stack = [
-                    leaf_info.script,
-                    bytes([leaf_info.version | self._taproot_info.negflag]) + self._taproot_info.internal_pubkey,
-                ]
+        elif self._mode == MiniVaultMode.ADDRESS_P2WPKH:
+            # SIGHASH_NONE|SIGHASH_ANYONECANPAY: the signature covers only its own input, so callers
+            # may still change the outputs and add inputs. The DER signature is kept at 70 bytes (a
+            # low-R and low-S one, about half of all), so the weight and the txid are stable.
+            hash_type = SIGHASH_NONE | SIGHASH_ANYONECANPAY
+            pubkey = self._priv_key.get_pubkey().get_bytes()
+            tx.wit.vtxinwit = [CTxInWitness() for _ in tx.vin]
+            for index, txin in enumerate(tx.vin):
+                if spend_values is not None:
+                    amount = spend_values[index]
+                else:
+                    value = self._values.get((f"{txin.prevout.hash:064x}", txin.prevout.n))
+                    if value is None:
+                        # Not one of our coins (e.g. a foreign input the caller signs): leave its witness empty.
+                        continue
+                    amount = int(COIN * value)
+                sighash = SegwitV0SignatureHash(self._script_code, tx, index, hash_type, amount)
+                # Deterministic nonces keep the wtxid, and so a block's witness commitment, the same
+                # from run to run, as the unsigned Taproot spends were.
+                counter = 0
+                while True:
+                    der_sig = self._priv_key.sign_ecdsa(sighash, rfc6979=True, extra_entropy=counter.to_bytes(4, 'little') if counter else b'')
+                    if not fixed_length or len(der_sig) == 70:
+                        break
+                    counter += 1
+                tx.wit.vtxinwit[index].scriptWitness.stack = [der_sig + bytes([hash_type]), pubkey]
         else:
             assert False
 
@@ -247,7 +283,7 @@ class MiniVault:
         return descsum_create(f'raw({self._scriptPubKey.hex()})')
 
     def get_address(self):
-        assert_equal(self._mode, MiniVaultMode.ADDRESS_OP_TRUE)
+        assert_equal(self._mode, MiniVaultMode.ADDRESS_P2WPKH)
         return self._address
 
     def get_utxo(self, *, txid: str = '', vout: Optional[int] = None, mark_as_spent=True, confirmed_only=False) -> dict:
@@ -300,10 +336,12 @@ class MiniVault:
         self.sendrawtransaction(from_node=from_node, tx_hex=tx['hex'])
         return tx
 
-    def send_to(self, *, from_node, scriptPubKey, amount):
+    def create_to(self, *, scriptPubKey, amount):
         """
-        Create and send a tx with an output to a given scriptPubKey/amount,
-        plus a change output to our internal address.
+        Create a tx with an output to a given scriptPubKey/amount, plus a change
+        output to our internal address. The relay pool takes only P2PKH, P2WPKH and
+        OP_RETURN outputs before the fork (F-677); a test that needs a coin of
+        another kind mines this tx with generateblock and then calls scan_tx.
 
         Note that this method fails if there is no single internal utxo
         available that can cover the amount (the utxo with the largest value
@@ -314,14 +352,28 @@ class MiniVault:
         tx.vout[0].nValue -= amount                   # change output -> MiniVault
         tx.vout.append(CTxOut(amount, scriptPubKey))  # arbitrary output -> to be returned
         self._prove_tx_pow(tx)
-        txid = self.sendrawtransaction(from_node=from_node, tx_hex=tx.serialize().hex())
         return {
             "sent_vout": 1,
-            "txid": txid,
+            "txid": tx.rehash(),
             "wtxid": tx.getwtxid(),
             "hex": tx.serialize().hex(),
             "tx": tx,
         }
+
+    def mine_to(self, *, scriptPubKey, amount):
+        """Mine a coin of amount (in cinnabar) at scriptPubKey in a new block on this
+        MiniVault's node, for an output type the relay pool no longer takes (F-677).
+        The node needs -txpownocycle=1. Returns the coin's outpoint as {"txid", "vout"}."""
+        tx = self.create_to(scriptPubKey=scriptPubKey, amount=amount)
+        self._test_node.generateblock(self._test_node.get_deterministic_priv_key().address, [tx["hex"]], called_by_framework=True)
+        self.scan_tx(self._test_node.decoderawtransaction(tx["hex"]))
+        return {"txid": tx["txid"], "vout": tx["sent_vout"]}
+
+    def send_to(self, *, from_node, scriptPubKey, amount):
+        """Call create_to and send the transaction."""
+        tx = self.create_to(scriptPubKey=scriptPubKey, amount=amount)
+        self.sendrawtransaction(from_node=from_node, tx_hex=tx["hex"])
+        return tx
 
     def send_self_transfer_multi(self, *, from_node, **kwargs):
         """Call create_self_transfer_multi and send the transaction."""
@@ -368,7 +420,9 @@ class MiniVault:
         tx.version = version
         tx.nLockTime = locktime
 
-        self.sign_tx(tx)
+        # The values come with the utxos: a utxo the caller built (a child of an unsent
+        # transaction, say) is not in self._values.
+        self.sign_tx(tx, spend_values=[int(COIN * utxo['value']) for utxo in utxos_to_spend])
 
         if target_vsize:
             self._bulk_tx(tx, target_vsize)
@@ -407,10 +461,12 @@ class MiniVault:
         """
         utxo_to_spend = utxo_to_spend or self.get_utxo(confirmed_only=confirmed_only)
         assert surplus >= 0
-        if self._mode in (MiniVaultMode.RAW_OP_TRUE, MiniVaultMode.ADDRESS_OP_TRUE):
+        if self._mode == MiniVaultMode.RAW_OP_TRUE:
             vsize = Decimal(280)  # anyone-can-spend + Quicksilver tx-pow tail
-        elif self._mode == MiniVaultMode.RAW_P2PK:
-            vsize = Decimal(344)  # P2PK + Quicksilver tx-pow tail
+        elif self._mode == MiniVaultMode.ADDRESS_P2WPKH:
+            vsize = Decimal(286)  # P2WPKH + Quicksilver tx-pow tail
+        elif self._mode == MiniVaultMode.RAW_P2PKH:
+            vsize = Decimal(368)  # P2PKH + Quicksilver tx-pow tail
         else:
             assert False
         send_value = utxo_to_spend["value"] - surplus
@@ -461,7 +517,7 @@ class MiniVault:
         return chain
 
 
-def getnewdestination(address_type='bech32m'):
+def getnewdestination(address_type='bech32'):
     """Generate a random destination of the specified type and return the
        corresponding public key, scriptPubKey and address. Supported types are
        'base58', 'bech32' and 'bech32m'. Can be used when a random destination is needed,

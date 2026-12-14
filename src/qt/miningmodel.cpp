@@ -58,7 +58,9 @@ void MiningModel::stop()
 QString MiningModel::freshPayoutAddress()
 {
     if (!m_vault_model) return QString();
-    auto dest = m_vault_model->vault().getNewDestination(OutputType::BECH32, "mining");
+    // F-724: the vault's default type, so slhdsa from the post-quantum fork height. The miner refuses
+    // a secp256k1 payout from then on: after the secp256k1 sunset such a coinbase could not be spent.
+    auto dest = m_vault_model->vault().getNewDestination(m_vault_model->vault().getDefaultAddressType(), "mining");
     if (!dest) return QString();
     return QString::fromStdString(EncodeDestination(*dest));
 }

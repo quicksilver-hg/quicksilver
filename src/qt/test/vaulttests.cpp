@@ -37,6 +37,7 @@
 #include <qt/addressbookpage.h>
 #include <qt/addresstablemodel.h>
 #include <qt/desktoplaunchpage.h>
+#include <qt/editaddressdialog.h>
 #include <qt/developeroptionstoggle.h>
 #include <qt/fittingscrollarea.h>
 #include <qt/gpusituation.h>
@@ -50,6 +51,7 @@
 #include <qt/quicksilver.h>
 #include <qt/quicksilvergui.h>
 #include <qt/optionsdialog.h>
+#include <qt/torsetupadvice.h>
 #include <qt/optionsmodel.h>
 #include <qt/platformstyle.h>
 #include <qt/psqtoperationsdialog.h>
@@ -167,6 +169,7 @@
 #include <QStandardItemModel>
 #include <QStackedWidget>
 #include <QTabWidget>
+#include <QBoxLayout>
 #include <QTableView>
 #include <QTemporaryDir>
 
@@ -179,6 +182,7 @@
 #include <QTimer>
 #include <QDir>
 #include <QMainWindow>
+#include <QToolBar>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -346,10 +350,6 @@ public:
     CAmount immature{0};
     CAmount delegated{0};
     std::vector<vault::AgentAllotmentRecord> agent_records;
-    int cosign_calls{0};
-    CTransactionRef cosign_result;
-    //! When set with cosign_result, the vault kept the spend but the node refused it for this reason.
-    std::optional<std::string> cosign_not_accepted_reason;
     bool crypted{false};
     //! Atomic: the transfer worker reads it while the GUI thread locks.
     std::atomic<bool> locked{false};
@@ -371,6 +371,8 @@ public:
     bool auto_selection_bound_uninitialized{false};
     //! The avoid_reuse vault flag; the transfer dialog reads it for each send (F-696).
     bool avoid_reuse{true};
+    //! Whether the next block is at the post-quantum fork height (D8).
+    bool pq_active{false};
     int selected_balance_calls{0};
     int try_list_coin_calls{0};
     int try_get_coin_calls{0};
@@ -378,11 +380,20 @@ public:
     int commit_calls{0};
     std::vector<TransactionChangedFn> transaction_changed_handlers;
     std::vector<ShowProgressFn> progress_handlers;
-    std::map<uint256, interfaces::VaultTx> ledger_transactions;
+    std::map<Txid, interfaces::VaultTx> ledger_transactions;
     std::vector<interfaces::VaultValueMap> committed_value_maps;
     std::vector<interfaces::VaultOrderForm> committed_order_forms;
     std::optional<interfaces::VaultTx> details_tx;
     int set_address_calls{0};
+    //! The address book getAddresses() returns, and the handlers its changes reach (S0215-A-03).
+    std::vector<interfaces::VaultAddress> address_book;
+    std::vector<AddressBookChangedFn> address_book_handlers;
+    //! Run once, right after getAddresses() has taken its copy: a write that lands in between.
+    std::function<void()> after_address_snapshot;
+    //! What each address-book write returns, and the writes in order, "set <addr>"/"del <addr>" (S0215-A-04).
+    bool set_address_ok{true};
+    bool del_address_ok{false};
+    std::vector<std::string> address_book_writes;
     int new_mining_destination_calls{0};
     std::optional<bilingual_str> commit_error;
     //! When set, fillPSQT fails with this error.
@@ -430,18 +441,6 @@ public:
     std::string agentAllotmentPolicyRequest(const vault::AgentAllotmentRecord&, CAmount) override { return {}; }
     util::Result<vault::AgentAllotmentPolicyRequestMetadata> validateAgentAllotmentPolicyRequest(const std::string&) override { return util::Error{Untranslated("unsupported")}; }
     util::Result<vault::AgentAllotmentPolicyBundle> agentAllotmentPolicyBundle(const std::string&) override { return util::Error{Untranslated("unsupported")}; }
-    util::Result<interfaces::CosignOutcome> cosignAgentAllotmentSpend(const std::string&) override
-    {
-        ++cosign_calls;
-        if (cosign_result) return interfaces::CosignOutcome{cosign_result, {cosign_not_accepted_reason}};
-        return util::Error{Untranslated(agent_records.at(0).stopped_time ?
-            "This agent allotment is stopped. The vault no longer co-signs for it." : "backend refusal verbatim")};
-    }
-    bool stopAgentAllotment(const std::string& id) override
-    {
-        for (auto& record : agent_records) if (record.id == id) { record.stopped_time = 1; return true; }
-        return false;
-    }
     std::string getVaultName() override { return name; }
     util::Result<CTxDestination> getNewDestination(const OutputType, const std::string& label) override
     {
@@ -450,14 +449,24 @@ public:
     }
     SigningResult signMessage(const std::string&, const PKHash&, std::string&) override { return SigningResult::PRIVATE_KEY_NOT_AVAILABLE; }
     bool isSpendable(const CTxDestination&) override { return false; }
-    bool setAddressBook(const CTxDestination&, const std::string&, const std::optional<vault::AddressPurpose>&) override
+    bool setAddressBook(const CTxDestination& dest, const std::string&, const std::optional<vault::AddressPurpose>&) override
     {
         ++set_address_calls;
-        return true;
+        address_book_writes.push_back("set " + EncodeDestination(dest));
+        return set_address_ok;
     }
-    bool delAddressBook(const CTxDestination&) override { return false; }
+    bool delAddressBook(const CTxDestination& dest) override
+    {
+        address_book_writes.push_back("del " + EncodeDestination(dest));
+        return del_address_ok;
+    }
     bool getAddress(const CTxDestination&, std::string*, vault::isminetype*, vault::AddressPurpose*) override { return false; }
-    std::vector<interfaces::VaultAddress> getAddresses() override { return {}; }
+    std::vector<interfaces::VaultAddress> getAddresses() override
+    {
+        std::vector<interfaces::VaultAddress> snapshot{address_book};
+        if (after_address_snapshot) std::exchange(after_address_snapshot, {})();
+        return snapshot;
+    }
     std::vector<std::string> getAddressReceiveRequests() override { return receive_requests; }
     bool setAddressReceiveRequest(const CTxDestination&, const std::string& id, const std::string& value) override
     {
@@ -492,16 +501,16 @@ public:
         committed_order_forms.push_back(std::move(order_form));
         return interfaces::CommitOutcome{commit_not_accepted_reason};
     }
-    CTransactionRef getTx(const uint256&) override { return {}; }
-    interfaces::VaultTx getVaultTx(const uint256& hash) override
+    CTransactionRef getTx(const Txid&) override { return {}; }
+    interfaces::VaultTx getVaultTx(const Txid& hash) override
     {
         const auto it = ledger_transactions.find(hash);
         return it == ledger_transactions.end() ? interfaces::VaultTx{} : it->second;
     }
     std::set<interfaces::VaultTx> getVaultTxs() override { return {}; }
-    bool tryGetTxStatus(const uint256&, interfaces::VaultTxStatus&, int&, int64_t&) override { return false; }
+    bool tryGetTxStatus(const Txid&, interfaces::VaultTxStatus&, int&, int64_t&) override { return false; }
     bool spendsUnconfirmedChange(const CTransaction&) override { return false; }
-    bool tryGetVaultTxDetails(const uint256&, interfaces::VaultTx& tx, interfaces::VaultTxStatus& status, interfaces::VaultOrderForm& order_form, bool& in_relaypool, int& num_blocks) override
+    bool tryGetVaultTxDetails(const Txid&, interfaces::VaultTx& tx, interfaces::VaultTxStatus& status, interfaces::VaultOrderForm& order_form, bool& in_relaypool, int& num_blocks) override
     {
         if (!details_tx) return false;
         tx = *details_tx;
@@ -574,7 +583,8 @@ public:
     bool privateKeysDisabled() override { return false; }
     bool avoidAddressReuse() override { return avoid_reuse; }
     bool hasActiveReceiveDescriptor(OutputType) override { return true; }
-    OutputType getDefaultAddressType() override { return OutputType::BECH32M; }
+    OutputType getDefaultAddressType() override { return OutputType::BECH32; }
+    bool isPQActive() override { return pq_active; }
     bool remove(std::optional<bool> load_on_start = false) override { remove_load_on_start = load_on_start; return remove_result; }
 
     std::unique_ptr<interfaces::Handler> handleUnload(UnloadFn) override
@@ -590,8 +600,9 @@ public:
     {
         return interfaces::MakeCleanupHandler([] {});
     }
-    std::unique_ptr<interfaces::Handler> handleAddressBookChanged(AddressBookChangedFn) override
+    std::unique_ptr<interfaces::Handler> handleAddressBookChanged(AddressBookChangedFn fn) override
     {
+        address_book_handlers.push_back(std::move(fn));
         return interfaces::MakeCleanupHandler([] {});
     }
     std::unique_ptr<interfaces::Handler> handleTransactionChanged(TransactionChangedFn fn) override
@@ -611,7 +622,7 @@ public:
     {
         return interfaces::MakeCleanupHandler([] {});
     }
-    std::vector<uint256> takeExpiredTransfers() override { return {}; }
+    std::vector<Txid> takeExpiredTransfers() override { return {}; }
 };
 
 //! Press "Yes" or "Cancel" buttons in modal send confirmation dialog.
@@ -631,7 +642,7 @@ bool ConfirmOpenSendDialog(QString* text = nullptr, QMessageBox::StandardButton 
 }
 
 //! Transfer funds to address and return txid.
-uint256 SendCoins(CVault& vault, SendCoinsDialog& sendCoinsDialog, const CTxDestination& address, CAmount amount,
+Txid SendCoins(CVault& vault, SendCoinsDialog& sendCoinsDialog, const CTxDestination& address, CAmount amount,
                   QMessageBox::StandardButton confirm_type = QMessageBox::Yes,
                   QString* confirmation_text = nullptr)
 {
@@ -654,8 +665,8 @@ uint256 SendCoins(CVault& vault, SendCoinsDialog& sendCoinsDialog, const CTxDest
     SENDCOINS_REQUIRE(pay_to && pay_amount);
     pay_to->setText(QString::fromStdString(EncodeDestination(address)));
     pay_amount->setValue(amount);
-    uint256 txid;
-    boost::signals2::scoped_connection c(vault.NotifyTransactionChanged.connect([&txid](const uint256& hash, ChangeType status) {
+    Txid txid;
+    boost::signals2::scoped_connection c(vault.NotifyTransactionChanged.connect([&txid](const Txid& hash, ChangeType status) {
         if (status == CT_NEW) txid = hash;
     }));
 
@@ -741,7 +752,7 @@ uint256 SendCoins(CVault& vault, SendCoinsDialog& sendCoinsDialog, const CTxDest
 }
 
 //! Find index of txid in transaction list.
-QModelIndex FindTx(const QAbstractItemModel& model, const uint256& txid)
+QModelIndex FindTx(const QAbstractItemModel& model, const Txid& txid)
 {
     QString hash = QString::fromStdString(txid.ToString());
     int rows = model.rowCount({});
@@ -968,7 +979,8 @@ void TestGUI(interfaces::Node& node, const std::shared_ptr<CVault>& vault)
     TransactionTableModel* transactionTableModel = vaultModel.getTransactionTableModel();
     QCOMPARE(transactionTableModel->rowCount({}), 105);
     QString send_confirmation_text;
-    uint256 txid1 = SendCoins(*vault.get(), sendCoinsDialog, PKHash(), 5 * COIN, QMessageBox::Yes, &send_confirmation_text);
+    // From the fork payments go only to slhdsa addresses (D8).
+    Txid txid1 = SendCoins(*vault.get(), sendCoinsDialog, WitnessV2SLHDSA{}, 5 * COIN, QMessageBox::Yes, &send_confirmation_text);
     if (QTest::currentTestFailed()) return;
     QVERIFY(send_confirmation_text.contains(QStringLiteral("Sending uses proof-of-work")));
     QVERIFY(send_confirmation_text.contains(QStringLiteral("Nothing is deducted from the amount")));
@@ -989,7 +1001,7 @@ void TestGUI(interfaces::Node& node, const std::shared_ptr<CVault>& vault)
     QCOMPARE(SendCoinsDialog::sendWorkGraphsConfirmationTextForTesting(1), QStringLiteral("Proof-of-work completed after 1 graph tried."));
     QCOMPARE(SendCoinsDialog::sendWorkGraphsConfirmationTextForTesting(2), QStringLiteral("Proof-of-work completed after 2 graphs tried."));
     QVERIFY(send_work_progress->isHidden());
-    uint256 txid2 = SendCoins(*vault.get(), sendCoinsDialog, PKHash(), 10 * COIN);
+    Txid txid2 = SendCoins(*vault.get(), sendCoinsDialog, WitnessV2SLHDSA{}, 10 * COIN);
     if (QTest::currentTestFailed()) return;
     QVERIFY(send_work_progress->isHidden());
     // Transaction table model updates on a QueuedConnection, so process events to ensure it's updated.
@@ -997,6 +1009,48 @@ void TestGUI(interfaces::Node& node, const std::shared_ptr<CVault>& vault)
     QCOMPARE(transactionTableModel->rowCount({}), 107);
     QVERIFY(FindTx(*transactionTableModel, txid1).isValid());
     QVERIFY(FindTx(*transactionTableModel, txid2).isValid());
+
+    // F-681 S0248-A-08: Copy amount and Copy full transaction details name the
+    // display unit after the stored amount.
+    {
+        auto* ledger_table = transactionView.findChild<QTableView*>(QStringLiteral("transactionView"));
+        QVERIFY(ledger_table);
+        const QModelIndex sent = FindTx(*ledger_table->model(), txid1);
+        QVERIFY(sent.isValid());
+        ledger_table->selectionModel()->select(sent, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        // A fresh settings file defaults to HgS; this block's strings are in Hg.
+        const QuicksilverUnit unit_before = vaultModel.getOptionsModel()->getDisplayUnit();
+        QVERIFY(vaultModel.getOptionsModel()->setOption(OptionsModel::DisplayUnit, QVariant::fromValue(QuicksilverUnit::HG)));
+        QCOMPARE(vaultModel.getOptionsModel()->getDisplayUnit(), QuicksilverUnit::HG);
+        const QString expected_amount{QStringLiteral("-5.00000000 Hg")};
+        QVERIFY(QMetaObject::invokeMethod(&transactionView, "copyAmount"));
+        QCOMPARE(QApplication::clipboard()->text(), expected_amount);
+        QVERIFY(QMetaObject::invokeMethod(&transactionView, "copyTxPlainText"));
+        QVERIFY2(QApplication::clipboard()->text().endsWith(QLatin1Char(' ') + expected_amount), qPrintable(QApplication::clipboard()->text()));
+        // F-681 S0226-A-05: hidden, neither copy nor Ctrl+C puts the amount on the clipboard.
+        vaultModel.getOptionsModel()->setOption(OptionsModel::MaskValues, true);
+        const QString untouched{QStringLiteral("clipboard before the copy")};
+        QApplication::clipboard()->setText(untouched);
+        QVERIFY(QMetaObject::invokeMethod(&transactionView, "copyAmount"));
+        QCOMPARE(QApplication::clipboard()->text(), untouched);
+        QVERIFY(QMetaObject::invokeMethod(&transactionView, "copyTxPlainText"));
+        QCOMPARE(QApplication::clipboard()->text(), untouched);
+        // QApplication keeps the Ctrl of a sent key event as held. Release it, or
+        // a later selectRow() in this test toggles the row instead of selecting it.
+        const auto press_ctrl_c = [&] {
+            QTest::keyClick(ledger_table, Qt::Key_C, Qt::ControlModifier);
+            QTest::keyRelease(ledger_table, Qt::Key_Control);
+            QCOMPARE(QGuiApplication::keyboardModifiers(), Qt::KeyboardModifiers{Qt::NoModifier});
+        };
+        ledger_table->setCurrentIndex(sent);
+        press_ctrl_c();
+        QCOMPARE(QApplication::clipboard()->text(), untouched);
+        vaultModel.getOptionsModel()->setOption(OptionsModel::MaskValues, false);
+        press_ctrl_c();
+        QVERIFY2(QApplication::clipboard()->text().endsWith(QLatin1Char(' ') + expected_amount), qPrintable(QApplication::clipboard()->text()));
+        QVERIFY(vaultModel.getOptionsModel()->setOption(OptionsModel::DisplayUnit, QVariant::fromValue(unit_before)));
+        ledger_table->clearSelection();
+    }
 
     VaultView vaultView(&vaultModel, platformStyle.get(), nullptr);
     vaultView.setClientModel(mini_gui.clientModel.get());
@@ -1248,11 +1302,11 @@ void TestGUI(interfaces::Node& node, const std::shared_ptr<CVault>& vault)
     QCOMPARE(agent_allotment_page->objectName(), QStringLiteral("agentAllotmentPage"));
     // No page heading: the breadcrumb names the page.
     QVERIFY(!agent_allotment_page->findChild<QLabel*>(QStringLiteral("agentAllotmentTitle")));
-    QVERIFY(agent_allotment_page->findChild<QLabel*>(QStringLiteral("agentAllotmentDishonestAgentRisk"))->text().contains(QStringLiteral("cannot spend without this vault")));
-    QVERIFY(agent_allotment_page->findChild<QLabel*>(QStringLiteral("agentAllotmentCompromisedHostRisk"))->text().contains(QStringLiteral("refuses every later request")));
+    QVERIFY(agent_allotment_page->findChild<QLabel*>(QStringLiteral("agentAllotmentDishonestAgentRisk"))->text().contains(QStringLiteral("spends without this vault")));
+    QVERIFY(agent_allotment_page->findChild<QLabel*>(QStringLiteral("agentAllotmentCompromisedHostRisk"))->text().contains(QStringLiteral("What you fund is what is at risk.")));
     QLabel* guarantee_risk = agent_allotment_page->findChild<QLabel*>(QStringLiteral("agentAllotmentGuaranteeRisk"));
     QVERIFY(guarantee_risk);
-    QVERIFY(guarantee_risk->text().contains(QStringLiteral("Limits are not guaranteed")));
+    QVERIFY(guarantee_risk->text().contains(QStringLiteral("they are not guaranteed")));
     QLineEdit* agent_name = agent_allotment_page->findChild<QLineEdit*>(QStringLiteral("agentAllotmentNameEdit"));
     QVERIFY(agent_name);
     QuicksilverAmountField* agent_funding = agent_allotment_page->findChild<QuicksilverAmountField*>(QStringLiteral("agentAllotmentFundingLimit"));
@@ -1287,20 +1341,20 @@ void TestGUI(interfaces::Node& node, const std::shared_ptr<CVault>& vault)
     QCOMPARE(agent_records[0].daily_limit, COIN / 2);
     QVERIFY(agent_records[0].risk_accepted_time > 0);
     QCOMPARE(agent_records[0].stopped_time, static_cast<int64_t>(0));
-    QVERIFY(!agent_records[0].funding_descriptor.empty());
+    // F-724 (D7): a new allotment is a single-key witness v2 address.
+    QVERIFY(agent_records[0].funding_descriptor.starts_with("slh("));
     QVERIFY(IsValidDestinationString(agent_records[0].funding_address));
     QVERIFY(backend_state->text().contains(QStringLiteral("Agent allotment created. Back up this vault again.")));
     QVERIFY(recorded_setups->text().contains(QStringLiteral("test-agent")));
     QVERIFY(recorded_setups->text().contains(QStringLiteral("daily guardrail")));
-    QVERIFY(recorded_setups->text().contains(QStringLiteral("Co-signed by this vault")));
+    QVERIFY(!recorded_setups->text().contains(QStringLiteral("Co-signed"), Qt::CaseInsensitive));
     QVERIFY(recorded_setups->text().contains(QString::fromStdString(agent_records[0].funding_address)));
     QCOMPARE(vaultModel.agentAllotmentFundingAvailable(agent_records[0]), CAmount{0});
     QLabel* agent_funding_state = agent_allotment_page->findChild<QLabel*>(QStringLiteral("agentAllotmentFundingState"));
     QVERIFY(agent_funding_state);
     QCOMPARE(agent_funding_state->text(), QStringLiteral("Awaiting funding"));
-    QLabel* agent_policy_state = agent_allotment_page->findChild<QLabel*>(QStringLiteral("agentAllotmentPolicyState"));
-    QVERIFY(agent_policy_state);
-    QCOMPARE(agent_policy_state->text(), QStringLiteral("Co-signed by this vault"));
+    // F-724 (D7): no co-sign or stop state on the row.
+    QVERIFY(!agent_allotment_page->findChild<QLabel*>(QStringLiteral("agentAllotmentPolicyState")));
     QLabel* agent_funding_row = agent_allotment_page->findChild<QLabel*>(QStringLiteral("agentAllotmentFundingRowLabel"));
     QVERIFY(agent_funding_row);
     QVERIFY(agent_funding_row->text().contains(QStringLiteral("awaits funding")));
@@ -1329,9 +1383,6 @@ void TestGUI(interfaces::Node& node, const std::shared_ptr<CVault>& vault)
     agent_funding_state = agent_allotment_page->findChild<QLabel*>(QStringLiteral("agentAllotmentFundingState"));
     QVERIFY(agent_funding_state);
     QCOMPARE(agent_funding_state->text(), QStringLiteral("Awaiting funding"));
-    agent_policy_state = agent_allotment_page->findChild<QLabel*>(QStringLiteral("agentAllotmentPolicyState"));
-    QVERIFY(agent_policy_state);
-    QCOMPARE(agent_policy_state->text(), QStringLiteral("Co-signed by this vault"));
     agent_funding_row = agent_allotment_page->findChild<QLabel*>(QStringLiteral("agentAllotmentFundingRowLabel"));
     QVERIFY(agent_funding_row);
     QVERIFY(agent_funding_row->text().contains(QStringLiteral("remains")));
@@ -1367,9 +1418,6 @@ void TestGUI(interfaces::Node& node, const std::shared_ptr<CVault>& vault)
     agent_funding_state = agent_allotment_page->findChild<QLabel*>(QStringLiteral("agentAllotmentFundingState"));
     QVERIFY(agent_funding_state);
     QCOMPARE(agent_funding_state->text(), QStringLiteral("Funded"));
-    agent_policy_state = agent_allotment_page->findChild<QLabel*>(QStringLiteral("agentAllotmentPolicyState"));
-    QVERIFY(agent_policy_state);
-    QCOMPARE(agent_policy_state->text(), QStringLiteral("Co-signed by this vault"));
     agent_funding_row = agent_allotment_page->findChild<QLabel*>(QStringLiteral("agentAllotmentFundingRowLabel"));
     QVERIFY(agent_funding_row);
     QVERIFY(agent_funding_row->text().contains(QStringLiteral("confirmed funding")));
@@ -1388,14 +1436,15 @@ void TestGUI(interfaces::Node& node, const std::shared_ptr<CVault>& vault)
     QVERIFY(agent_recovery_scan_button->isEnabled());
     agent_policy_button->click();
     const QString agent_bundle = QApplication::clipboard()->text();
-    QVERIFY(agent_bundle.contains(QStringLiteral("\"type\":\"quicksilver.agent_allotment_cosign_bundle\"")));
+    QVERIFY(agent_bundle.contains(QStringLiteral("\"type\":\"quicksilver.agent_allotment_bundle\"")));
     QVERIFY(agent_bundle.contains(QStringLiteral("\"version\":1")));
     QVERIFY(agent_bundle.contains(QStringLiteral("\"policy_request\":{")));
-    QVERIFY(agent_bundle.contains(QStringLiteral("\"agent_secret_wif\":\"")));
+    QVERIFY(agent_bundle.contains(QStringLiteral("\"agent_secret_seed\":\"")));
+    QVERIFY(!agent_bundle.contains(QStringLiteral("agent_secret_wif")));
     QVERIFY(!agent_bundle.contains(QStringLiteral("funding_secret_wif")));
     QVERIFY(agent_bundle.contains(QStringLiteral("\"funding_outputs\":[")));
     QVERIFY(agent_bundle.contains(QStringLiteral("\"amount_cinnabar\":\"")));
-    QVERIFY(agent_bundle.contains(QStringLiteral("\"type\":\"quicksilver.agent_allotment_cosign_bundle\"")));
+    QVERIFY(!agent_bundle.contains(QStringLiteral("cosign")));
     QVERIFY(agent_bundle.contains(QStringLiteral("\"funding_address\":\"%1\"").arg(QString::fromStdString(agent_records[0].funding_address))));
     QVERIFY(backend_state->text().contains(QStringLiteral("Agent bundle copied")));
     agent_recovery_scan_button->click();
@@ -1460,7 +1509,7 @@ void TestGUI(interfaces::Node& node, const std::shared_ptr<CVault>& vault)
     agent_policy_review_button->click();
     QVERIFY(agent_policy_review_state->text().contains(QStringLiteral("Valid request for test-agent")));
     QVERIFY(agent_policy_review_state->text().contains(QString::fromStdString(agent_records[0].funding_address)));
-    QVERIFY(agent_policy_review_state->text().contains(QStringLiteral("this vault also refuses to co-sign a spend over the daily limit")));
+    QVERIFY(agent_policy_review_state->text().contains(QStringLiteral("The agent enforces these limits itself; nothing on the chain does.")));
     QCOMPARE(agent_policy_review_state->property("class").toString(), QStringLiteral("policyReviewValid"));
     agent_policy_review_edit->setPlainText(QStringLiteral("[]"));
     QVERIFY(agent_policy_review_button->isEnabled());
@@ -1544,7 +1593,7 @@ void TestGUI(interfaces::Node& node, const std::shared_ptr<CVault>& vault)
     QCOMPARE(mineMintPage->findChild<QPushButton*>(QStringLiteral("startMiningButton"))->property("class").toString(), QStringLiteral("primaryActionButton"));
 
     // Check request button
-    ReceiveCoinsDialog receiveCoinsDialog(platformStyle.get());
+    ReceiveCoinsDialog receiveCoinsDialog;
     receiveCoinsDialog.setModel(&vaultModel);
     QFrame* requests_panel = receiveCoinsDialog.findChild<QFrame*>(QStringLiteral("receiveHistoryBenchPanel"));
     QVERIFY(requests_panel);
@@ -1634,7 +1683,10 @@ void TestGUI(interfaces::Node& node)
     // This is a GUI send-flow test, not a Cuckatoo solver test. Keep the live
     // transaction target check, but use the sandbox-only no-cycle path so proof
     // luck cannot put the asynchronous confirmation on the 30-second boundary.
-    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
+    // F-724 (D7): allotments are witness v2 (slh()) outputs, which the vault refuses to create before the post-quantum fork.
+    // The fork is the first block after this chain: from it a coinbase may not pay P2PK (D8), and the
+    // vault, whose next block is the fork, can create allotments.
+    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1", "-testactivationheight=pqfork@106"}}};
     for (int i = 0; i < 5; ++i) {
         test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
     }
@@ -1660,7 +1712,6 @@ struct AgentPageFixture {
     std::unique_ptr<VaultModel> model;
     ClientModel client;
     AgentAllotmentPage page;
-    QString request;
 
     explicit AgentPageFixture(interfaces::Node& node) : context(node, chain.m_node), options(node), client(node, &options)
     {
@@ -1673,33 +1724,21 @@ struct AgentPageFixture {
         record.label = "UI agent";
         record.funding_limit = COIN;
         record.funding_address = EncodeDestination(WitnessV1Taproot{XOnlyPubKey{chain.coinbaseKey.GetPubKey()}});
+        // Only the descriptor's form matters to the page: slh(...) is a current allotment.
+        record.funding_descriptor = "slh(" + std::string(64, '0') + ")";
         vault->agent_records.push_back(record);
         model = std::make_unique<VaultModel>(std::move(owned), node, &options, style.get());
         page.setModel(model.get());
-        CMutableTransaction tx;
-        tx.vin.emplace_back(Txid::FromUint256(ArithToUint256(2)), 0);
-        tx.vout.emplace_back(COIN / 4, GetScriptForDestination(PKHash{chain.coinbaseKey.GetPubKey()}));
-        tx.vout.emplace_back(COIN * 3 / 4, GetScriptForDestination(DecodeDestination(record.funding_address)));
-        tx.nAnchorHeight = 100;
-        tx.nCycle[0] = 1;
-        PartiallySignedQuicksilverTransaction psqt{tx};
-        psqt.inputs[0].witness_utxo = CTxOut(COIN, GetScriptForDestination(DecodeDestination(record.funding_address)));
-        DataStream stream;
-        stream << psqt;
-        request = QStringLiteral("psqt=") + QString::fromStdString(EncodeBase64(stream.str()));
     }
     template <typename T> T* get(const char* name) { return page.findChild<T*>(QString::fromLatin1(name)); }
-    void pasteAndReview()
-    {
-        get<QPlainTextEdit>("agentAllotmentCosignEdit")->setPlainText(request);
-        get<QPushButton>("agentAllotmentReviewCosignButton")->click();
-    }
+
 };
 }
 
 void VaultTests::agentAllotmentSetupAsksToUnlock()
 {
-    TestChain100Setup test;
+    // F-724 (D7): allotments are witness v2 (slh()) outputs, which the vault refuses to create before the post-quantum fork.
+    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-testactivationheight=pqfork@101"}}};
     auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
     test.m_node.vault_loader = vault_loader.get();
     ScopedNodeContext context(m_node, test.m_node);
@@ -1739,250 +1778,46 @@ void VaultTests::agentAllotmentStatusNeverPromisesEnforcementLater()
     }
 }
 
-void VaultTests::agentAllotmentRiskTextNamesTheCosigner()
+void VaultTests::agentAllotmentRiskTextSaysTheAgentSpendsAlone()
 {
+    // F-724 (D7): the agent holds the allotment's key and spends alone; this vault keeps a copy.
     AgentAllotmentPage page;
-    QCOMPARE(page.findChild<QLabel*>("agentAllotmentDishonestAgentRisk")->text(), QStringLiteral("The agent holds one key and this vault holds the other. The agent cannot spend without this vault's signature."));
-    QCOMPARE(page.findChild<QLabel*>("agentAllotmentCompromisedHostRisk")->text(), QStringLiteral("Stop an allotment and this vault refuses every later request. A request the vault has already signed and broadcast still confirms."));
-    QCOMPARE(page.findChild<QLabel*>("agentAllotmentGuaranteeRisk")->text(), QStringLiteral("The agent checks its spending limits, and this vault also refuses a spend over the daily limit. Limits are not guaranteed."));
+    QCOMPARE(page.findChild<QLabel*>("agentAllotmentDishonestAgentRisk")->text(), QStringLiteral("The agent holds the allotment's key and spends without this vault. This vault keeps a copy of the key and can take unspent funds back at any time."));
+    QCOMPARE(page.findChild<QLabel*>("agentAllotmentCompromisedHostRisk")->text(), QStringLiteral("Anyone who takes the agent's key can spend everything at the allotment's address. What you fund is what is at risk."));
+    QCOMPARE(page.findChild<QLabel*>("agentAllotmentGuaranteeRisk")->text(), QStringLiteral("The agent enforces its own spending limits. Nothing on the chain enforces them, so they are not guaranteed."));
     for (QLabel* label : page.findChildren<QLabel*>()) {
         QVERIFY(!label->text().contains("dishonest agent"));
         QVERIFY(!label->text().contains("compromised host"));
+        QVERIFY(!label->text().contains("co-sign", Qt::CaseInsensitive));
     }
+    QVERIFY(!page.findChild<QPushButton*>("agentAllotmentStopButton"));
+    QVERIFY(!page.findChild<QPlainTextEdit*>("agentAllotmentCosignEdit"));
 }
 
-void VaultTests::agentAllotmentStopAsksThenRefusesCosign()
+void VaultTests::agentAllotmentRetiredAllotmentOffersNoFunding()
 {
-    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
-    for (int i = 0; i < 5; ++i) test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
-    auto loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
-    test.m_node.vault_loader = loader.get();
-    ScopedNodeContext context(m_node, test.m_node);
-    auto vault = SetupDescriptorsVault(m_node, test);
-    QVERIFY(vault);
-    std::unique_ptr<const PlatformStyle> style(PlatformStyle::instantiate("other"));
-    MiniGUI gui(m_node, style.get());
-    gui.initModelForVault(m_node, vault, style.get());
-    VaultModel& model = *gui.vaultModel;
-    auto record = model.recordAgentAllotmentSetup("stopped agent", COIN, 0);
-    QVERIFY(record);
-    const CScript funding_script = GetScriptForDestination(DecodeDestination(record->funding_address));
-    auto funding = vault::CreateTransaction(*vault, {vault::CRecipient{DecodeDestination(record->funding_address), COIN}},
-        std::nullopt, vault::CCoinControl{});
-    QVERIFY2(funding, util::ErrorString(funding).original.c_str());
-    QVERIFY(vault->CommitTransaction(funding->tx, {}, {}));
-    auto bundle = model.agentAllotmentPolicyBundle(model.agentAllotmentPolicyRequest(*record, COIN));
-    QVERIFY2(bundle, util::ErrorString(bundle).original.c_str());
-    QVERIFY(!bundle->funding_outputs.empty());
-    FlatSigningProvider provider;
-    std::string error;
-    auto descriptors = Parse(bundle->funding_descriptor, provider, error, true);
-    QCOMPARE(descriptors.size(), size_t{1});
-    std::vector<CScript> scripts;
-    QVERIFY(descriptors[0]->Expand(0, provider, scripts, provider));
-    const CKey agent = DecodeSecret(bundle->agent_secret);
-    provider.keys.emplace(agent.GetPubKey().GetID(), agent);
-    CMutableTransaction tx;
-    for (const auto& coin : bundle->funding_outputs) tx.vin.emplace_back(Txid::FromHex(coin.txid).value(), coin.vout);
-    tx.vout.emplace_back(COIN / 4, GetScriptForDestination(PKHash{test.coinbaseKey.GetPubKey()}));
-    tx.vout.emplace_back(COIN * 3 / 4, funding_script);
-    PartiallySignedQuicksilverTransaction request{tx};
-    for (size_t i = 0; i < request.inputs.size(); ++i) request.inputs[i].witness_utxo = CTxOut(bundle->funding_outputs[i].amount, funding_script);
-    auto data = PrecomputePSQTData(request);
-    for (size_t i = 0; i < request.inputs.size(); ++i) {
-        SignPSQTInput(provider, request, i, &data, SIGHASH_DEFAULT, nullptr, false);
-        QCOMPARE(request.inputs[i].m_tap_script_sigs.size(), size_t{1});
-    }
-    CMutableTransaction maximum{*request.tx};
-    for (size_t i = 0; i < maximum.vin.size(); ++i) {
-        const auto& leaf = *request.inputs[i].m_tap_scripts.begin();
-        maximum.vin[i].scriptWitness.stack = {std::vector<unsigned char>(65), std::vector<unsigned char>(65), leaf.first.first, *leaf.second.begin()};
-    }
-    {
-        LOCK(::cs_main);
-        ProveTxPowForTest(maximum, *Assert(test.m_node.chainman->ActiveChain().Tip()), Params().GetConsensus());
-    }
-    request.tx->nAnchorHeight = maximum.nAnchorHeight;
-    request.tx->nPowNonce = maximum.nPowNonce;
-    request.tx->nCycle = maximum.nCycle;
-    DataStream stream;
-    stream << request;
-    const QString pasted = QStringLiteral("psqt=") + QString::fromStdString(EncodeBase64(stream.str()));
-    const SecureString passphrase{"stop locked vault"};
-    QVERIFY(vault->EncryptVault(passphrase));
-    QVERIFY(vault->IsLocked());
-    AgentAllotmentPage page;
-    page.setModel(&model);
-    auto* stop = page.findChild<QPushButton*>("agentAllotmentStopButton");
-    QVERIFY(stop);
-    QSignalSpy unlock(&model, &VaultModel::requireUnlock);
-    stop->click();
-    auto* confirm = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
-    QVERIFY(confirm);
-    QCOMPARE(confirm->text(), QStringLiteral("Stop this allotment? This vault will refuse every later spend request from this agent. This cannot be undone; create a new allotment to fund the agent again."));
-    QCOMPARE(model.listAgentAllotmentRecords()[0].stopped_time, int64_t{0});
-    confirm->button(QMessageBox::Cancel)->click();
-    QCOMPARE(model.listAgentAllotmentRecords()[0].stopped_time, int64_t{0});
-    stop->click();
-    confirm = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
-    QVERIFY(confirm);
-    confirm->button(QMessageBox::Yes)->click();
-    QTRY_VERIFY(model.listAgentAllotmentRecords()[0].stopped_time != 0);
-    QVERIFY(vault->IsLocked());
-    QCOMPARE(unlock.count(), 0);
-    QCOMPARE(page.findChild<QLabel*>("agentAllotmentPolicyState")->text(), QStringLiteral("Stopped"));
-    page.refresh();
-    QCOMPARE(page.findChild<QLabel*>("agentAllotmentPolicyState")->text(), QStringLiteral("Stopped"));
-    vault::VaultBatch batch(vault->GetDatabase());
-    std::vector<vault::AgentAllotmentRecord> stored;
-    QVERIFY(batch.ReadAgentAllotmentRecords(stored));
-    QCOMPARE(stored.size(), size_t{1});
-    QVERIFY(stored[0].stopped_time != 0);
-    auto* paste = page.findChild<QPlainTextEdit*>("agentAllotmentCosignEdit");
-    QVERIFY(paste);
-    paste->setPlainText(pasted);
-    const auto transactions_before = WITH_LOCK(vault->cs_vault, return vault->mapVault.size());
-    page.findChild<QPushButton*>("agentAllotmentReviewCosignButton")->click();
-    QCOMPARE(unlock.count(), 0);
-    QCOMPARE(WITH_LOCK(vault->cs_vault, return vault->mapVault.size()), transactions_before);
-    auto* cosign = page.findChild<QPushButton*>("agentAllotmentSubmitSignedSpendButton");
-    QVERIFY(cosign->isEnabled());
-    connect(&model, &VaultModel::requireUnlock, &page, [&] { model.notifyUnlockDialogShown(); });
-    cosign->click();
-    QCOMPARE(unlock.count(), 1);
-    QVERIFY(vault->Unlock(passphrase));
-    model.completePendingUnlock();
-    QCOMPARE(page.findChild<QLabel*>("agentAllotmentCosignState")->text(), QStringLiteral("This agent allotment is stopped. The vault no longer co-signs for it."));
-    QCOMPARE(WITH_LOCK(vault->cs_vault, return vault->mapVault.size()), transactions_before);
-    QVERIFY(vault->IsLocked());
-}
-
-void VaultTests::agentAllotmentCosignDisabledWithoutNode()
-{
+    // F-724 (D7): an allotment made for the removed co-sign flow, tr(V,multi_a(2,A,C)), still loads.
+    // Its row offers no funding and no bundle, and says how to take its coins back.
     AgentPageFixture f(m_node);
-    QVERIFY(f.get<QPlainTextEdit>("agentAllotmentCosignEdit"));
-    f.pasteAndReview();
-    QCOMPARE(f.vault->cosign_calls, 0);
-    auto* cosign = f.get<QPushButton>("agentAllotmentSubmitSignedSpendButton");
-    QVERIFY(!cosign->isEnabled());
-    QCOMPARE(cosign->toolTip(), QStringLiteral("Turn on Consensus to co-sign: this desktop broadcasts the spend through its own node."));
-    const QString review = f.get<QLabel>("agentAllotmentCosignState")->text();
-    QVERIFY2(review.contains("UI agent"), qPrintable(review));
-    QVERIFY(review.contains("Input total"));
-    QVERIFY(review.contains("Change back to the allotment"));
-    QVERIFY(review.contains("Anchor age: 0 blocks"));
-    const auto format = [](CAmount amount) { return QuicksilverUnits::formatWithUnit(QuicksilverUnit::HG, amount, false, QuicksilverUnits::SeparatorStyle::ALWAYS); };
-    QVERIFY(review.contains(format(COIN)));
-    QVERIFY(review.contains(format(COIN / 4)));
-    QVERIFY(review.contains(format(COIN * 3 / 4)));
-    QVERIFY(review.contains(QString::fromStdString(f.vault->agent_records[0].funding_address)));
-    QVERIFY(review.contains(QString::fromStdString(EncodeDestination(PKHash{f.chain.coinbaseKey.GetPubKey()}))));
-    const auto refused = f.model->cosignAgentAllotmentSpend(f.request.mid(5));
-    QVERIFY(!refused);
-    QCOMPARE(f.vault->cosign_calls, 0);
-    f.model->setClientModel(&f.client);
-    QVERIFY(cosign->isEnabled());
-    f.model->setClientModel(nullptr);
-    QVERIFY(!cosign->isEnabled());
-    QVERIFY(!f.model->cosignAgentAllotmentSpend(f.request.mid(5)));
-    QCOMPARE(f.vault->cosign_calls, 0);
-}
-
-void VaultTests::agentAllotmentCosignReviewTracksPastedText()
-{
-    AgentPageFixture f(m_node);
-    f.model->setClientModel(&f.client);
-    QVERIFY(f.get<QPlainTextEdit>("agentAllotmentCosignEdit"));
-    f.pasteAndReview();
-    auto* cosign = f.get<QPushButton>("agentAllotmentSubmitSignedSpendButton");
-    QVERIFY(cosign->isEnabled());
-    QCOMPARE(f.vault->cosign_calls, 0);
-    f.get<QPlainTextEdit>("agentAllotmentCosignEdit")->setPlainText("invalid");
-    QVERIFY(!cosign->isEnabled());
-    f.pasteAndReview();
-    QVERIFY(cosign->isEnabled());
-    f.get<QPushButton>("agentAllotmentRefuseButton")->click();
-    QVERIFY(!cosign->isEnabled());
-    QVERIFY(f.get<QPlainTextEdit>("agentAllotmentCosignEdit")->toPlainText().isEmpty());
-    QCOMPARE(f.get<QLabel>("agentAllotmentCosignState")->text(), QStringLiteral("Refused. Nothing was signed."));
-    QCOMPARE(f.vault->cosign_calls, 0);
-    f.pasteAndReview();
-    cosign->click();
-    QCOMPARE(f.get<QLabel>("agentAllotmentCosignState")->text(), QStringLiteral("backend refusal verbatim"));
-    f.pasteAndReview();
-    f.vault->cosign_result = MakeTransactionRef(CMutableTransaction{});
-    cosign->click();
-    QCOMPARE(f.get<QLabel>("agentAllotmentCosignState")->text(), QString::fromStdString(f.vault->cosign_result->GetHash().ToString()));
-    QVERIFY(!cosign->isEnabled());
-    f.pasteAndReview();
-    f.vault->crypted = true;
-    f.vault->locked = true;
-    connect(f.model.get(), &VaultModel::requireUnlock, &f.page, [&] { f.model->notifyUnlockDialogShown(); });
-    const int calls_before_unlock = f.vault->cosign_calls;
-    cosign->click();
-    QCOMPARE(f.vault->cosign_calls, calls_before_unlock);
-    f.get<QPushButton>("agentAllotmentRefuseButton")->click();
-    f.vault->locked = false;
-    f.model->completePendingUnlock();
-    QCOMPARE(f.vault->cosign_calls, calls_before_unlock);
-    QVERIFY(!cosign->isEnabled());
-}
-
-void VaultTests::agentAllotmentCosignUnlockDiesWithItsReview()
-{
-    AgentPageFixture f(m_node);
-    f.model->setClientModel(&f.client);
-    f.vault->cosign_result = MakeTransactionRef(CMutableTransaction{});
-    f.vault->crypted = true;
-    f.vault->locked = true;
-    connect(f.model.get(), &VaultModel::requireUnlock, &f.page, [&] { f.model->notifyUnlockDialogShown(); });
-    auto* cosign = f.get<QPushButton>("agentAllotmentSubmitSignedSpendButton");
-
-    // Refuse, then review the same request again: the first approval stays cancelled.
-    f.pasteAndReview();
-    cosign->click();
-    f.get<QPushButton>("agentAllotmentRefuseButton")->click();
-    f.pasteAndReview();
-    QVERIFY(cosign->isEnabled());
-    f.vault->locked = false;
-    f.model->completePendingUnlock();
-    QCOMPARE(f.vault->cosign_calls, 0);
-
-    // Replacing the model and restoring it also cancels a pending approval.
-    f.vault->locked = true;
-    cosign->click();
-    f.page.setModel(nullptr);
-    f.page.setModel(f.model.get());
-    f.pasteAndReview();
-    f.vault->locked = false;
-    f.model->completePendingUnlock();
-    QCOMPARE(f.vault->cosign_calls, 0);
-
-    // A fresh click after the new review is still honoured.
-    f.vault->locked = true;
-    cosign->click();
-    f.vault->locked = false;
-    f.model->completePendingUnlock();
-    QCOMPARE(f.vault->cosign_calls, 1);
-}
-
-void VaultTests::agentAllotmentStoppedAllotmentOffersNoFunding()
-{
-    AgentPageFixture f(m_node);
+    f.vault->agent_records[0].funding_descriptor = strprintf("tr(%s,multi_a(2,%s,%s))", std::string(64, '0'), std::string(64, '1'), std::string(64, '2'));
     const CTxDestination dest = DecodeDestination(f.vault->agent_records[0].funding_address);
-    const QString stopped_tip = QStringLiteral("This allotment is stopped. Create a new allotment to fund the agent again.");
+    const QString retired_text = QStringLiteral("This allotment was made for the co-sign flow, which is gone. Take its coins back with a coin-control send.");
     const auto check_row = [&](const QString& fund_text) {
         f.page.refresh();
         auto* fund = f.get<QPushButton>("agentAllotmentFundSetupButton");
         QVERIFY(fund);
         QCOMPARE(fund->text(), fund_text);
         QVERIFY(!fund->isEnabled());
-        QCOMPARE(fund->toolTip(), stopped_tip);
+        QCOMPARE(fund->toolTip(), retired_text);
+        QCOMPARE(f.get<QLabel>("agentAllotmentPolicyHandoffLabel")->text(), retired_text);
+        QVERIFY(!f.get<QPushButton>("agentAllotmentCopyPolicyButton")->isEnabled());
+        QCOMPARE(f.get<QPushButton>("agentAllotmentCopyPolicyButton")->toolTip(), retired_text);
+        // Saving receipts exports the bundle, which the vault refuses for an old allotment.
+        QVERIFY(!f.get<QPushButton>("agentAllotmentSaveFundingReceiptsButton")->isEnabled());
+        QCOMPARE(f.get<QPushButton>("agentAllotmentSaveFundingReceiptsButton")->toolTip(), retired_text);
         QVERIFY(f.get<QPushButton>("agentAllotmentCopyRecoveryScanButton")->isEnabled());
-        QCOMPARE(f.get<QLabel>("agentAllotmentPolicyState")->text(), QStringLiteral("Stopped"));
     };
 
-    f.vault->agent_records[0].stopped_time = 1;
     check_row(QStringLiteral("Fund setup"));
 
     interfaces::VaultTxOut partial;
@@ -1991,10 +1826,22 @@ void VaultTests::agentAllotmentStoppedAllotmentOffersNoFunding()
     f.vault->coin_listing_available = true;
     check_row(QStringLiteral("Fund remaining"));
 
-    // The same partly funded row stays fundable while the allotment is active.
-    f.vault->agent_records[0].stopped_time = 0;
+    // A fully funded retired allotment still offers no bundle.
+    interfaces::VaultTxOut rest;
+    rest.txout = CTxOut(COIN / 2, GetScriptForDestination(dest));
+    f.vault->coin_list[dest].emplace_back(COutPoint{Txid::FromUint256(ArithToUint256(8)), 0}, rest);
+    check_row(QStringLiteral("Funding complete"));
+
+    // The same partly funded row stays fundable, and its bundle is offered once funded, for a current slh() allotment.
+    f.vault->coin_list[dest].pop_back();
+    f.vault->agent_records[0].funding_descriptor = "slh(" + std::string(64, '0') + ")";
     f.page.refresh();
     QVERIFY(f.get<QPushButton>("agentAllotmentFundSetupButton")->isEnabled());
+    QCOMPARE(f.get<QLabel>("agentAllotmentPolicyHandoffLabel")->text(), QStringLiteral("Policy request export becomes available after the reserved address has the requested funding."));
+    f.vault->coin_list[dest].emplace_back(COutPoint{Txid::FromUint256(ArithToUint256(8)), 0}, rest);
+    f.page.refresh();
+    QVERIFY(f.get<QPushButton>("agentAllotmentCopyPolicyButton")->isEnabled());
+    QVERIFY(f.get<QPushButton>("agentAllotmentSaveFundingReceiptsButton")->isEnabled());
 }
 
 void VaultTests::agentAllotmentPageScrollsWithinLaptopViewport()
@@ -2014,7 +1861,8 @@ void VaultTests::agentAllotmentPageScrollsWithinLaptopViewport()
     QVERIFY(scroll_area->widget());
     QVERIFY(scroll_area->widget()->minimumSizeHint().height() > 650);
 
-    QPushButton* final_action = agent_page->findChild<QPushButton*>(QStringLiteral("agentAllotmentSubmitSignedSpendButton"));
+    // The payment receipt panel is the page's last; the co-sign panel that followed it is gone (F-724, D7).
+    QPushButton* final_action = agent_page->findChild<QPushButton*>(QStringLiteral("agentAllotmentSavePaymentReceiptButton"));
     QVERIFY(final_action);
     QVERIFY(scroll_area->widget()->isAncestorOf(final_action));
 }
@@ -2132,6 +1980,334 @@ void VaultTests::pagesKeepTheirTextInsidePanels()
     }
 }
 
+namespace {
+//! Where widget sits in the main window's scrolling content: inside the viewport
+//! now, or at least inside what the scroll bars can reach.
+QString OutsideContent(QWidget* widget, QScrollArea* content, bool need_visible_now)
+{
+    QWidget* viewport = content->viewport();
+    const QRect box(widget->mapTo(viewport, QPoint(0, 0)), widget->size());
+    const QRect visible = viewport->rect();
+    if (need_visible_now) {
+        if (visible.contains(box)) return {};
+        return QStringLiteral("%1 (%2) at %3,%4 %5x%6 outside the %7x%8 viewport").arg(widget->objectName(), QString::fromLatin1(widget->metaObject()->className())).arg(box.x()).arg(box.y()).arg(box.width()).arg(box.height()).arg(visible.width()).arg(visible.height());
+    }
+    const int reach_x = content->horizontalScrollBar()->maximum() + visible.width();
+    const int reach_y = content->verticalScrollBar()->maximum() + visible.height();
+    const QRect origin_box(widget->mapTo(content->widget(), QPoint(0, 0)), widget->size());
+    if (origin_box.right() < reach_x && origin_box.bottom() < reach_y) return {};
+    return QStringLiteral("%1 (%2) ends at %3,%4; the scroll bars reach %5,%6").arg(widget->objectName(), QString::fromLatin1(widget->metaObject()->className())).arg(origin_box.right()).arg(origin_box.bottom()).arg(reach_x).arg(reach_y);
+}
+} // namespace
+
+//! F-722 walk finding 2: a narrow window cut the header's figures off at the right
+//! (TOTAL) rather than fitting them or scrolling.
+void VaultTests::narrowWindowKeepsHeaderTotalVisible()
+{
+    const RestoreApplicationStyle restore;
+    QuicksilverStyle::Apply(*qApp);
+    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
+    auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
+    test.m_node.vault_loader = vault_loader.get();
+    ScopedNodeContext scoped_context(m_node, test.m_node);
+    std::shared_ptr<CVault> vault = SetupDescriptorsVault(m_node, test);
+    QVERIFY(vault);
+
+    QSettings().setValue(QStringLiteral("Desktop/ConsensusEnabled"), false);
+    std::unique_ptr<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
+    QScopedPointer<const NetworkStyle> network_style(NetworkStyle::instantiate(Params().GetChainType()));
+    MiniGUI mini_gui(m_node, platform_style.get());
+    mini_gui.initModelForVault(m_node, vault, platform_style.get());
+
+    QuicksilverGUI window(m_node, platform_style.get(), network_style.data());
+    VaultFrame* frame = window.findChild<VaultFrame*>(QStringLiteral("vaultFrame"));
+    QVERIFY(frame);
+    auto* view = new VaultView(mini_gui.vaultModel.get(), platform_style.get(), frame);
+    QVERIFY(frame->addView(view));
+    frame->setCurrentVault(mini_gui.vaultModel.get());
+    frame->setClientModel(mini_gui.clientModel.get());
+    window.resize(500, 800);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    QCoreApplication::processEvents();
+
+    QFrame* top = window.findChild<QFrame*>(QStringLiteral("benchTopBar"));
+    QLabel* total = window.findChild<QLabel*>(QStringLiteral("benchTickerTotal"));
+    QVERIFY(top);
+    QVERIFY(total);
+    QVERIFY(total->isVisible());
+    // The whole top bar is inside the window, and every figure in it is inside the bar.
+    QVERIFY2(top->mapTo(&window, QPoint(top->width(), 0)).x() <= window.width(),
+             qPrintable(QStringLiteral("top bar ends at %1 in a %2 px window").arg(top->mapTo(&window, QPoint(top->width(), 0)).x()).arg(window.width())));
+    for (QWidget* widget : top->findChildren<QWidget*>()) {
+        if (!widget->isVisible()) continue;
+        const int right = widget->mapTo(top, QPoint(widget->width(), 0)).x();
+        QVERIFY2(right <= top->width(),
+                 qPrintable(QStringLiteral("%1 (%2 \"%3\") ends at %4 in a %5 px top bar").arg(widget->objectName(), QString::fromLatin1(widget->metaObject()->className()), qobject_cast<QLabel*>(widget) ? qobject_cast<QLabel*>(widget)->text() : QString()).arg(right).arg(top->width())));
+    }
+}
+
+//! F-722 walk finding 2: at 500 px the Network page's text ran past the right edge
+//! with no scroll bar. Wrapped text wraps to the page it is on.
+void VaultTests::networkPageTextWrapsWhenNarrow()
+{
+    {
+        NetworkPage page;
+        page.resize(420, 1600);
+        page.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&page));
+        QCoreApplication::processEvents();
+        for (QLabel* label : page.findChildren<QLabel*>()) {
+            if (!label->isVisibleTo(&page) || !label->wordWrap()) continue;
+            const int right = label->mapTo(&page, QPoint(label->width(), 0)).x();
+            QVERIFY2(right <= page.width(),
+                     qPrintable(QStringLiteral("%1 ends at %2 on a %3 px page").arg(label->objectName()).arg(right).arg(page.width())));
+        }
+    }
+
+    // In the window: a 500 px window's Network page either fits its viewport or
+    // scrolls to every line.
+    const RestoreApplicationStyle restore;
+    QuicksilverStyle::Apply(*qApp);
+    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
+    auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
+    test.m_node.vault_loader = vault_loader.get();
+    ScopedNodeContext scoped_context(m_node, test.m_node);
+    std::shared_ptr<CVault> vault = SetupDescriptorsVault(m_node, test);
+    QVERIFY(vault);
+
+    QSettings().setValue(QStringLiteral("Desktop/ConsensusEnabled"), false);
+    std::unique_ptr<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
+    QScopedPointer<const NetworkStyle> network_style(NetworkStyle::instantiate(Params().GetChainType()));
+    MiniGUI mini_gui(m_node, platform_style.get());
+    mini_gui.initModelForVault(m_node, vault, platform_style.get());
+
+    QuicksilverGUI window(m_node, platform_style.get(), network_style.data());
+    VaultFrame* frame = window.findChild<VaultFrame*>(QStringLiteral("vaultFrame"));
+    QVERIFY(frame);
+    auto* view = new VaultView(mini_gui.vaultModel.get(), platform_style.get(), frame);
+    QVERIFY(frame->addView(view));
+    frame->setCurrentVault(mini_gui.vaultModel.get());
+    frame->setClientModel(mini_gui.clientModel.get());
+    window.resize(500, 800);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    QAction* network = window.findChild<QAction*>(QStringLiteral("networkAction"));
+    QVERIFY(network);
+    network->trigger();
+    QCoreApplication::processEvents();
+    auto* content = window.findChild<QScrollArea*>(QStringLiteral("mainContentScrollArea"));
+    auto* page = window.findChild<NetworkPage*>();
+    QVERIFY(content);
+    QVERIFY(page);
+    QVERIFY(page->isVisible());
+    for (QLabel* label : page->findChildren<QLabel*>()) {
+        if (!label->isVisibleTo(page) || label->text().isEmpty()) continue;
+        const QString problem = OutsideContent(label, content, /*need_visible_now=*/false);
+        QVERIFY2(problem.isEmpty(), qPrintable(problem));
+        // A wrapped label is as tall as its text needs at the width it was given.
+        if (label->wordWrap()) {
+            QVERIFY2(label->height() >= label->heightForWidth(label->width()),
+                     qPrintable(QStringLiteral("%1 height %2 < needed %3").arg(label->objectName()).arg(label->height()).arg(label->heightForWidth(label->width()))));
+        }
+    }
+}
+
+//! F-722 walk finding 5: at the default 1200x800 the Request page's Show and Remove
+//! sat below the fold.
+void VaultTests::requestButtonsVisibleAt1200x800()
+{
+    const RestoreApplicationStyle restore;
+    QuicksilverStyle::Apply(*qApp);
+    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
+    auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
+    test.m_node.vault_loader = vault_loader.get();
+    ScopedNodeContext scoped_context(m_node, test.m_node);
+    std::shared_ptr<CVault> vault = SetupDescriptorsVault(m_node, test);
+    QVERIFY(vault);
+
+    QSettings().setValue(QStringLiteral("Desktop/ConsensusEnabled"), false);
+    std::unique_ptr<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
+    QScopedPointer<const NetworkStyle> network_style(NetworkStyle::instantiate(Params().GetChainType()));
+    MiniGUI mini_gui(m_node, platform_style.get());
+    mini_gui.initModelForVault(m_node, vault, platform_style.get());
+
+    QuicksilverGUI window(m_node, platform_style.get(), network_style.data());
+    VaultFrame* frame = window.findChild<VaultFrame*>(QStringLiteral("vaultFrame"));
+    QVERIFY(frame);
+    auto* view = new VaultView(mini_gui.vaultModel.get(), platform_style.get(), frame);
+    QVERIFY(frame->addView(view));
+    frame->setCurrentVault(mini_gui.vaultModel.get());
+    frame->setClientModel(mini_gui.clientModel.get());
+    window.resize(1200, 800);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    QAction* request = window.findChild<QAction*>(QStringLiteral("receiveCoinsAction"));
+    QVERIFY(request);
+    request->trigger();
+    QCoreApplication::processEvents();
+    auto* content = window.findChild<QScrollArea*>(QStringLiteral("mainContentScrollArea"));
+    QVERIFY(content);
+    QPushButton* show = nullptr;
+    QPushButton* remove = nullptr;
+    for (QPushButton* button : window.findChildren<QPushButton*>(QStringLiteral("showRequestButton"))) if (button->isVisible()) show = button;
+    for (QPushButton* button : window.findChildren<QPushButton*>(QStringLiteral("removeRequestButton"))) if (button->isVisible()) remove = button;
+    QVERIFY(show);
+    QVERIFY(remove);
+    // The page fits the viewport: the requests list takes the room that is left
+    // rather than asking for its own default height and pushing the buttons down.
+    // (Offscreen the overflow was 36 px with the buttons 1 px inside; on the
+    // Windows walk box they were cut.)
+    QVERIFY2(content->verticalScrollBar()->maximum() == 0,
+             qPrintable(QStringLiteral("the Request page is %1 px taller than its %2 px viewport").arg(content->verticalScrollBar()->maximum()).arg(content->viewport()->height())));
+    for (QWidget* button : {static_cast<QWidget*>(show), static_cast<QWidget*>(remove)}) {
+        const QString problem = OutsideContent(button, content, /*need_visible_now=*/true);
+        QVERIFY2(problem.isEmpty(), qPrintable(problem));
+    }
+    // The list still shows rows: it is not squeezed to nothing to make room.
+    auto* table = window.findChild<QTableView*>(QStringLiteral("recentRequestsView"));
+    QVERIFY(table);
+    QVERIFY2(table->height() >= table->horizontalHeader()->height() + 3 * table->verticalHeader()->defaultSectionSize(),
+             qPrintable(QStringLiteral("the requests list is %1 px tall").arg(table->height())));
+}
+
+//! F-722 design target: on the main network the Network page fits on one screen at
+//! 1200x800 in its longest state: zero peers with the onion-only diagnosis showing, no
+//! Tor proxy (the pointer to the Tor setup and its button showing), Review consensus
+//! showing. Developer networks, which list every network, are exempt (coordinator,
+//! 2026-12-13).
+//!
+//! The window here runs the sandbox, so it only supplies the room a 1200x800 window
+//! gives its pages; the main-network page is built beside it. The sandbox's own
+//! diagnosis says it ships no seeds; the main network's onion-only sentence is longer,
+//! and it is the one a main-network user without Tor sees, so it is put in its place.
+void VaultTests::networkPageFitsAt1200x800OnMain()
+{
+    const RestoreApplicationStyle restore;
+    QuicksilverStyle::Apply(*qApp);
+    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
+    auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
+    test.m_node.vault_loader = vault_loader.get();
+    ScopedNodeContext scoped_context(m_node, test.m_node);
+    std::shared_ptr<CVault> vault = SetupDescriptorsVault(m_node, test);
+    QVERIFY(vault);
+
+    QSettings().setValue(QStringLiteral("Desktop/ConsensusEnabled"), false);
+    std::unique_ptr<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
+    QScopedPointer<const NetworkStyle> network_style(NetworkStyle::instantiate(Params().GetChainType()));
+    MiniGUI mini_gui(m_node, platform_style.get());
+    mini_gui.initModelForVault(m_node, vault, platform_style.get());
+
+    QuicksilverGUI window(m_node, platform_style.get(), network_style.data());
+    VaultFrame* frame = window.findChild<VaultFrame*>(QStringLiteral("vaultFrame"));
+    QVERIFY(frame);
+    auto* view = new VaultView(mini_gui.vaultModel.get(), platform_style.get(), frame);
+    QVERIFY(frame->addView(view));
+    frame->setCurrentVault(mini_gui.vaultModel.get());
+    frame->setClientModel(mini_gui.clientModel.get());
+    window.resize(1200, 800);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    QAction* network = window.findChild<QAction*>(QStringLiteral("networkAction"));
+    QVERIFY(network);
+    network->trigger();
+    QCoreApplication::processEvents();
+    auto* content = window.findChild<QScrollArea*>(QStringLiteral("mainContentScrollArea"));
+    auto* in_window = window.findChild<NetworkPage*>();
+    QVERIFY(content);
+    QVERIFY(in_window);
+    // A screen smaller than the design size (CI's Windows runners are 1024x768) cannot
+    // hold a 1200x800 window, so there is no design-size room to check.
+    if (window.width() < 1200 || window.height() < 800) {
+        const QRect screen = window.screen()->availableGeometry();
+        QSKIP(qPrintable(QStringLiteral("below the 1200x800 design size, window %1x%2 on a %3x%4 screen")
+                             .arg(window.width()).arg(window.height()).arg(screen.width()).arg(screen.height())));
+    }
+    QSize room = content->viewport()->size();
+    QCOMPARE(in_window->width(), room.width());
+    // The room a 1200x800 window gives its pages depends on the Qt build and fonts: 645 px
+    // on Linux offscreen with the depends Qt and 662 px with the distribution's Qt 5, and
+    // 662 px on Windows (measured for F-722). The page must fit in the room this window
+    // gives, and never in more than the measured room for its platform, so a build with
+    // roomier chrome does not make the check easier.
+#ifdef Q_OS_WIN
+    room.setHeight(std::min(room.height(), 662));
+#else
+    room.setHeight(std::min(room.height(), 645));
+#endif
+
+    NetworkPage page(ChainType::MAIN);
+    page.setNetworkActive(true);
+    page.updateStatus(/*peers=*/0, ClientModel::SyncState::Synchronized, /*progress=*/1.0);
+    page.applyTorSetupAdvice(/*onion_proxy_configured=*/false);
+    page.resize(room);
+    page.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&page));
+    auto* diagnosis = page.findChild<QLabel*>(QStringLiteral("bootstrapDiagnosis"));
+    QVERIFY(diagnosis);
+    diagnosis->setText(QStringLiteral("Every seed address this network ships is reachable only through Tor, and no Tor proxy is configured. Unless this node already knows other peers, it has nothing it can dial: set up Tor above, or name a peer below. Until one of those happens it will stay at zero peers, and anything it mines will be on a chain of its own."));
+    QCoreApplication::processEvents();
+    for (const char* name : {"bootstrapDiagnosis", "torSetupPointer"}) {
+        QVERIFY2(page.findChild<QLabel*>(QString::fromLatin1(name))->isVisible(), name);
+    }
+    for (const char* name : {"openTorSetupButton", "reviewConsensusButton"}) {
+        QVERIFY2(page.findChild<QPushButton*>(QString::fromLatin1(name))->isVisible(), name);
+    }
+    const int needed = page.heightForWidth(room.width());
+    const QString sizes = QStringLiteral("height for %1 px %2, sizeHint %3, minimumSizeHint %4; a 1200x800 window gives a page %5")
+                              .arg(room.width()).arg(needed).arg(page.sizeHint().height()).arg(page.minimumSizeHint().height()).arg(room.height());
+    qInfo() << qPrintable(sizes);
+    QVERIFY2(needed <= room.height(), qPrintable(sizes));
+    QVERIFY2(page.minimumSizeHint().height() <= room.height(), qPrintable(sizes));
+}
+
+//! F-722 walk finding 5: at the default 1200x800 Home's Vault card buttons sat below
+//! the fold. The walk box also showed the Windows memory warning, which F-730 removed.
+void VaultTests::homeVaultButtonsVisibleAt1200x800()
+{
+    const RestoreApplicationStyle restore;
+    QuicksilverStyle::Apply(*qApp);
+    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
+    auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
+    test.m_node.vault_loader = vault_loader.get();
+    ScopedNodeContext scoped_context(m_node, test.m_node);
+    std::shared_ptr<CVault> vault = SetupDescriptorsVault(m_node, test);
+    QVERIFY(vault);
+
+    QSettings().setValue(QStringLiteral("Desktop/ConsensusEnabled"), false);
+    std::unique_ptr<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
+    QScopedPointer<const NetworkStyle> network_style(NetworkStyle::instantiate(Params().GetChainType()));
+    MiniGUI mini_gui(m_node, platform_style.get());
+    mini_gui.initModelForVault(m_node, vault, platform_style.get());
+
+    QuicksilverGUI window(m_node, platform_style.get(), network_style.data());
+    VaultFrame* frame = window.findChild<VaultFrame*>(QStringLiteral("vaultFrame"));
+    QVERIFY(frame);
+    auto* view = new VaultView(mini_gui.vaultModel.get(), platform_style.get(), frame);
+    QVERIFY(frame->addView(view));
+    frame->setCurrentVault(mini_gui.vaultModel.get());
+    frame->setClientModel(mini_gui.clientModel.get());
+    window.resize(1200, 800);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    QAction* home = window.findChild<QAction*>(QStringLiteral("homeBootstrapAction"));
+    QVERIFY(home);
+    home->trigger();
+    QCoreApplication::processEvents();
+    auto* content = window.findChild<QScrollArea*>(QStringLiteral("mainContentScrollArea"));
+    QVERIFY(content);
+    for (const char* name : {"launchVaultCardButton", "launchVaultBalancePrivacyButton", "desktopLaunchBackupButton"}) {
+        QPushButton* button = nullptr;
+        for (QPushButton* candidate : window.findChildren<QPushButton*>(QString::fromLatin1(name))) if (candidate->isVisible()) button = candidate;
+        // The Vault card's own button only shows in some states; the other two
+        // show for this new, unencrypted vault with no backup.
+        if (!button && QLatin1String(name) == QLatin1String("launchVaultCardButton")) continue;
+        QVERIFY2(button, name);
+        const QString problem = OutsideContent(button, content, /*need_visible_now=*/true);
+        QVERIFY2(problem.isEmpty(), qPrintable(problem));
+    }
+}
+
 void VaultTests::receivePageSaysTheLedgerIsPublic()
 {
     // F-568: nothing told a user their transfers are public. The receive page
@@ -2142,7 +2318,7 @@ void VaultTests::receivePageSaysTheLedgerIsPublic()
     QuicksilverStyle::Apply(*qApp);
     QScopedPointer<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
 
-    ReceiveCoinsDialog page(platform_style.data());
+    ReceiveCoinsDialog page;
     QLabel* ledger = page.findChild<QLabel*>(QStringLiteral("labelPublicLedger"));
     QVERIFY(ledger);
     QCOMPARE(ledger->text(), QStringLiteral("Transfers are recorded on a public ledger. Anyone who knows an address can read what it sent and received."));
@@ -2158,13 +2334,32 @@ QList<int> OfferedReceiveTypes(interfaces::Node& node, OptionsModel& options_mod
     AddVault(vault_context, vault);
     VaultModel model(interfaces::MakeVault(vault_context, vault), node, &options_model, platform_style);
     RemoveVault(vault_context, vault, /*load_on_start=*/std::nullopt);
-    ReceiveCoinsDialog page(platform_style);
+    ReceiveCoinsDialog page;
     page.setModel(&model);
     QList<int> types;
     auto* combo = page.findChild<QComboBox*>(QStringLiteral("addressType"));
     if (!combo) return {-1};
     for (int i = 0; i < combo->count(); ++i) types.append(combo->itemData(i).toInt());
     return types;
+}
+
+//! Import and activate a Taproot receiving descriptor. A new vault no longer gets
+//! one (D5), so a test that needs a Bech32m address adds it the way a user would.
+bool AddTaprootReceiveDescriptor(CVault& vault)
+{
+    LOCK(vault.cs_vault);
+    CExtKey master;
+    const std::vector<unsigned char> seed(32, 0x86);
+    master.SetSeed(MakeByteSpan(seed));
+    FlatSigningProvider provider;
+    std::string parse_error;
+    auto descs = Parse(strprintf("tr(%s/0/*)", EncodeExtKey(master)), provider, parse_error, /*require_checksum=*/false);
+    if (descs.size() != 1) return false;
+    VaultDescriptor w_desc(std::move(descs.at(0)), /*creation_time=*/1, /*range_start=*/0, /*range_end=*/1, /*next_index=*/0);
+    vault::ScriptPubKeyMan* spk_man = vault.AddVaultDescriptor(w_desc, provider, "", /*internal=*/false);
+    if (!spk_man) return false;
+    vault.AddActiveScriptPubKeyMan(spk_man->GetID(), OutputType::BECH32M, /*internal=*/false);
+    return true;
 }
 } // namespace
 
@@ -2185,7 +2380,8 @@ void VaultTests::receiveOffersOnlyTypesWithAnActiveDescriptor()
     bilingual_str error;
     QVERIFY(options_model.Init(error));
 
-    // A vault set up with every receiving type offers each of them.
+    // A new vault has Bech32 and Base58 receiving descriptors and no Taproot one (D5),
+    // so Bech32m is not offered; Bech32 is the default.
     auto normal = std::make_shared<CVault>(m_node.context()->chain.get(), "", CreateMockableVaultDatabase());
     QVERIFY(normal->LoadVault() == vault::DBErrors::LOAD_OK);
     {
@@ -2193,11 +2389,14 @@ void VaultTests::receiveOffersOnlyTypesWithAnActiveDescriptor()
         normal->SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
         normal->SetupDescriptorScriptPubKeyMans();
     }
+    const QList<int> fresh{OfferedReceiveTypes(m_node, options_model, platform_style.get(), normal)};
+    QCOMPARE(fresh, (QList<int>{int(OutputType::BECH32), int(OutputType::BASE58)}));
+
+    // F-677: the vault makes no Taproot address, so Bech32m is not offered even when the vault
+    // holds an active Taproot receiving descriptor (one made by an earlier release still loads).
+    QVERIFY(AddTaprootReceiveDescriptor(*normal));
     const QList<int> all{OfferedReceiveTypes(m_node, options_model, platform_style.get(), normal)};
-    QVERIFY(all.contains(int(OutputType::BECH32)));
-    QVERIFY(all.contains(int(OutputType::BECH32M)));
-    QVERIFY(all.contains(int(OutputType::BASE58)));
-    QCOMPARE(all.size(), 3);
+    QCOMPARE(all, (QList<int>{int(OutputType::BECH32), int(OutputType::BASE58)}));
 
     // A blank vault with only a Bech32 receiving descriptor imported offers only Bech32.
     auto blank = std::make_shared<CVault>(m_node.context()->chain.get(), "", CreateMockableVaultDatabase());
@@ -2262,7 +2461,7 @@ void VaultTests::receiveRebuildsTypesWhenDescriptorsChange()
     AddVault(vault_context, blank);
     VaultModel model(interfaces::MakeVault(vault_context, blank), m_node, &options_model, platform_style.get());
     RemoveVault(vault_context, blank, /*load_on_start=*/std::nullopt);
-    ReceiveCoinsDialog page(platform_style.get());
+    ReceiveCoinsDialog page;
     page.setModel(&model);
     auto* combo = page.findChild<QComboBox*>(QStringLiteral("addressType"));
     auto* button = page.findChild<QPushButton*>(QStringLiteral("receiveButton"));
@@ -2303,6 +2502,272 @@ void VaultTests::vaultTests()
 
 // F-567: the GUI backup reopens the saved file, offers the passphrase test on an encrypted vault, and Home
 // tells the truth about the result.
+namespace {
+//! Echo the request URI, which names the vault a console command was sent to.
+RPCHelpMan consoleVaultUriEcho()
+{
+    return RPCHelpMan{
+        "consolevaulturiecho",
+        "Return the request URI (test only).",
+        {},
+        RPCResult{RPCResult::Type::STR, "", ""},
+        RPCExamples{""},
+        [](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            return "uri=" + request.URI;
+        },
+    };
+}
+const CRPCCommand g_console_vault_uri_echo{"test", &consoleVaultUriEcho};
+
+std::shared_ptr<CVault> MakeNamedConsoleVault(interfaces::Node& node, const std::string& name)
+{
+    auto vault = std::make_shared<CVault>(node.context()->chain.get(), name, CreateMockableVaultDatabase());
+    vault->LoadVault();
+    LOCK(vault->cs_vault);
+    vault->SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
+    vault->SetupDescriptorScriptPubKeyMans();
+    return vault;
+}
+
+// The RPC consoles that exist now. The console is a top-level window, and earlier suites in the same process
+// (AppTests) leave their own window and console alive, so the window under test is told apart by being new.
+QSet<RPCConsole*> RPCConsoles()
+{
+    QSet<RPCConsole*> consoles;
+    for (QWidget* widget : QApplication::topLevelWidgets()) {
+        if (auto* console = qobject_cast<RPCConsole*>(widget)) consoles.insert(console);
+    }
+    return consoles;
+}
+} // namespace
+
+// F-728: with two vaults loaded, the console sent a command to the vault that was not current in the
+// main window. The console must follow the main window's vault, offer every loaded vault in its own
+// selector, and name the vault each command is sent to.
+void VaultTests::consoleFollowsTheMainWindowVault()
+{
+    QSettings().setValue(QStringLiteral("Desktop/ConsensusEnabled"), false);
+    TestChain100Setup test;
+    auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
+    test.m_node.vault_loader = vault_loader.get();
+    ScopedNodeContext context(m_node, test.m_node);
+
+    tableRPC.appendCommand(g_console_vault_uri_echo.name, &g_console_vault_uri_echo);
+    if (RPCIsInWarmup(nullptr)) SetRPCWarmupFinished();
+    struct RemoveCommand {
+        ~RemoveCommand() { tableRPC.removeCommand(g_console_vault_uri_echo.name, &g_console_vault_uri_echo); }
+    } remove_command;
+
+    // The first vault loaded is a named one; the second is the unnamed default vault.
+    VaultContext& vault_context = *m_node.vaultLoader().context();
+    auto testing = MakeNamedConsoleVault(m_node, "Transaction testing");
+    auto founding = MakeNamedConsoleVault(m_node, "");
+    AddVault(vault_context, testing);
+    AddVault(vault_context, founding);
+    struct UnloadVaults {
+        VaultContext& context;
+        std::vector<std::shared_ptr<CVault>> vaults;
+        ~UnloadVaults() { for (auto& vault : vaults) RemoveVault(context, vault, /*load_on_start=*/std::nullopt); }
+    } unload{vault_context, {testing, founding}};
+
+    std::unique_ptr<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
+    QScopedPointer<const NetworkStyle> network_style(NetworkStyle::instantiate(Params().GetChainType()));
+    OptionsModel options_model(m_node);
+    bilingual_str error;
+    QVERIFY(options_model.Init(error));
+    ClientModel client_model(m_node, &options_model);
+
+    const QSet<RPCConsole*> earlier_consoles = RPCConsoles();
+    QuicksilverGUI window(m_node, platform_style.get(), network_style.data());
+    auto controller = std::make_unique<VaultController>(m_node, &options_model, platform_style.get(), nullptr);
+    window.setVaultController(controller.get(), /*show_loading_minimized=*/false);
+
+    // The main window's selector sits in the header (F-729).
+    QFrame* top = window.findChild<QFrame*>(QStringLiteral("benchTopBar"));
+    QVERIFY(top);
+    QComboBox* main_selector = top->findChild<QComboBox*>(QStringLiteral("benchVaultSelector"));
+    QVERIFY(main_selector);
+    QTRY_COMPARE(main_selector->count(), 2);
+
+    const QSet<RPCConsole*> new_consoles = RPCConsoles() - earlier_consoles;
+    QCOMPARE(new_consoles.size(), 1);
+    RPCConsole* console = *new_consoles.begin();
+    console->setClientModel(&client_model);
+    struct DetachConsole {
+        RPCConsole* console;
+        ~DetachConsole() { console->setClientModel(nullptr); }
+    } detach{console};
+    auto* console_selector = console->findChild<QComboBox*>(QStringLiteral("VaultSelector"));
+    auto* messages = console->findChild<QTextEdit*>(QStringLiteral("messagesWidget"));
+    auto* line_edit = console->findChild<QLineEdit*>(QStringLiteral("lineEdit"));
+    QVERIFY(console_selector && messages && line_edit);
+
+    VaultModel* testing_model{nullptr};
+    VaultModel* founding_model{nullptr};
+    for (int i = 0; i < main_selector->count(); ++i) {
+        auto* model = main_selector->itemData(i).value<VaultModel*>();
+        QVERIFY(model);
+        (model->getVaultName().isEmpty() ? founding_model : testing_model) = model;
+    }
+    QVERIFY(testing_model && founding_model);
+
+    // The console's selector is shown and offers every loaded vault, by the name the main window uses.
+    QVERIFY(!console_selector->isHidden());
+    for (int i = 0; i < main_selector->count(); ++i) {
+        const int at = console_selector->findData(main_selector->itemData(i));
+        QVERIFY2(at >= 0, qPrintable(main_selector->itemText(i)));
+        QCOMPARE(console_selector->itemText(at), main_selector->itemText(i));
+    }
+
+    const auto console_vault = [&] { return console_selector->currentData().value<VaultModel*>(); };
+    const auto main_vault = [&] { return main_selector->currentData().value<VaultModel*>(); };
+    QString out;
+    const auto run = [&](const QString& command) {
+        const int before = messages->toPlainText().size();
+        line_edit->setText(command);
+        QTest::keyClick(line_edit, Qt::Key_Return);
+        QTRY_VERIFY2(messages->toPlainText().mid(before).contains(QStringLiteral("uri=")), qPrintable(messages->toPlainText().mid(before)));
+        out = messages->toPlainText().mid(before);
+    };
+
+    // Both start on the first vault loaded.
+    QCOMPARE(main_vault(), console_vault());
+
+    // Switching vaults in the main window switches the console's target too.
+    const int founding_index = main_selector->findData(QVariant::fromValue(founding_model));
+    const int testing_index = main_selector->findData(QVariant::fromValue(testing_model));
+    main_selector->setCurrentIndex(founding_index == main_selector->currentIndex() ? testing_index : founding_index);
+    QCOMPARE(console_vault(), main_vault());
+    main_selector->setCurrentIndex(founding_index);
+    QCOMPARE(main_vault(), founding_model);
+    QCOMPARE(console_vault(), founding_model);
+
+    // A command goes to that vault, and the output names it, for every command while two vaults are loaded.
+    run(QStringLiteral("consolevaulturiecho"));
+    if (QTest::currentTestFailed()) return;
+    const QRegularExpression uri_re(QStringLiteral("uri=(\\S*)"));
+    QCOMPARE(uri_re.match(out).captured(1), QStringLiteral("/vault/"));
+    QVERIFY2(out.contains(QStringLiteral("Executing command using \"[default vault]\" vault")), qPrintable(out));
+    run(QStringLiteral("consolevaulturiecho"));
+    if (QTest::currentTestFailed()) return;
+    QVERIFY2(out.contains(QStringLiteral("Executing command using \"[default vault]\" vault")), qPrintable(out));
+
+    // Picking the other vault in the console's own selector sends the next command there.
+    console_selector->setCurrentIndex(console_selector->findData(QVariant::fromValue(testing_model)));
+    run(QStringLiteral("consolevaulturiecho"));
+    if (QTest::currentTestFailed()) return;
+    QCOMPARE(uri_re.match(out).captured(1), QStringLiteral("/vault/Transaction%20testing"));
+    QVERIFY2(out.contains(QStringLiteral("Executing command using \"Transaction testing\" vault")), qPrintable(out));
+
+    // Closing the current vault leaves the console on the vault the main window shows.
+    main_selector->setCurrentIndex(testing_index);
+    QCOMPARE(console_vault(), testing_model);
+    testing_model->vault().remove();
+    QTRY_COMPARE(main_selector->count(), 1);
+    QCOMPARE(main_vault(), founding_model);
+    QCOMPARE(console_vault(), founding_model);
+
+    controller.reset();
+}
+
+// F-729: the main window's vault selector sat at the foot of the command rail, far from the vault name
+// and balances it controls. It belongs in the header, in the vault name's place before " / PAGE".
+void VaultTests::vaultSelectorSitsInTheHeader()
+{
+    QSettings().setValue(QStringLiteral("Desktop/ConsensusEnabled"), false);
+    TestChain100Setup test;
+    auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
+    test.m_node.vault_loader = vault_loader.get();
+    ScopedNodeContext context(m_node, test.m_node);
+
+    QuicksilverStyle::Apply(*qApp);
+    VaultContext& vault_context = *m_node.vaultLoader().context();
+    auto testing = MakeNamedConsoleVault(m_node, "Transaction testing");
+    auto founding = MakeNamedConsoleVault(m_node, "");
+    AddVault(vault_context, testing);
+    AddVault(vault_context, founding);
+    struct UnloadVaults {
+        VaultContext& context;
+        std::vector<std::shared_ptr<CVault>> vaults;
+        ~UnloadVaults() { for (auto& vault : vaults) RemoveVault(context, vault, /*load_on_start=*/std::nullopt); }
+    } unload{vault_context, {testing, founding}};
+
+    std::unique_ptr<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
+    QScopedPointer<const NetworkStyle> network_style(NetworkStyle::instantiate(Params().GetChainType()));
+    OptionsModel options_model(m_node);
+    bilingual_str error;
+    QVERIFY(options_model.Init(error));
+
+    QuicksilverGUI window(m_node, platform_style.get(), network_style.data());
+    auto controller = std::make_unique<VaultController>(m_node, &options_model, platform_style.get(), nullptr);
+    window.setVaultController(controller.get(), /*show_loading_minimized=*/false);
+    window.resize(1280, 800);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+    QToolBar* rail = window.findChild<QToolBar*>(QStringLiteral("primaryCommandRail"));
+    QFrame* top = window.findChild<QFrame*>(QStringLiteral("benchTopBar"));
+    QVERIFY(rail && top);
+    // Nothing in the rail is a vault selector any more.
+    QVERIFY(!rail->findChild<QComboBox*>());
+    QComboBox* selector = top->findChild<QComboBox*>(QStringLiteral("benchVaultSelector"));
+    QLabel* label = top->findChild<QLabel*>(QStringLiteral("benchVaultSelectorLabel"));
+    QLabel* crumb = top->findChild<QLabel*>(QStringLiteral("benchBreadcrumb"));
+    QVERIFY(selector && label && crumb);
+    QCOMPARE(label->buddy(), selector);
+    QCOMPARE(label->text().trimmed(), QuicksilverGUI::tr("VAULT:"));
+    QTRY_COMPARE(selector->count(), 2);
+
+    // Two vaults: the selector shows, on the breadcrumb's line and before it, and takes the vault name's place.
+    QTRY_VERIFY(!selector->isHidden());
+    QVERIFY(!label->isHidden());
+    QApplication::processEvents();
+    const QRect selector_box(selector->mapTo(top, QPoint(0, 0)), selector->size());
+    const QRect label_box(label->mapTo(top, QPoint(0, 0)), label->size());
+    const QRect crumb_box(crumb->mapTo(top, QPoint(0, 0)), crumb->size());
+    QVERIFY(label_box.right() < selector_box.left());
+    QVERIFY(selector_box.right() < crumb_box.left());
+    QVERIFY(selector_box.top() <= crumb_box.center().y() && crumb_box.center().y() <= selector_box.bottom());
+    QCOMPARE(crumb->text(), QStringLiteral("/ HOME"));
+    // The header's selector still draws its drop-down arrow (F-728).
+    {
+        const QImage image = selector->grab().toImage();
+        const int left = image.width() - 22;
+        const int right = image.width() - 4;
+        const QColor fill = image.pixelColor(left, 4);
+        int painted = 0;
+        for (int x = left; x < right; ++x) {
+            for (int y = 4; y < image.height() - 4; ++y) {
+                if (image.pixelColor(x, y) != fill) ++painted;
+            }
+        }
+        QVERIFY2(painted >= 4, "header vault selector has no arrow");
+    }
+
+    // Picking a vault in the header makes it the window's vault.
+    for (int i = 0; i < selector->count(); ++i) {
+        selector->setCurrentIndex(i);
+        auto* model = selector->itemData(i).value<VaultModel*>();
+        QVERIFY(model);
+        QCOMPARE(window.findChild<VaultFrame*>(QStringLiteral("vaultFrame"))->currentVaultModel(), model);
+    }
+
+    // Back to one vault: the selector hides and the breadcrumb names the vault again.
+    VaultModel* testing_model{nullptr};
+    for (int i = 0; i < selector->count(); ++i) {
+        auto* model = selector->itemData(i).value<VaultModel*>();
+        if (!model->getVaultName().isEmpty()) testing_model = model;
+    }
+    QVERIFY(testing_model);
+    testing_model->vault().remove();
+    QTRY_COMPARE(selector->count(), 1);
+    QVERIFY(selector->isHidden());
+    QVERIFY(label->isHidden());
+    QCOMPARE(crumb->text(), selector->itemText(0).toUpper() + QStringLiteral(" / HOME"));
+
+    controller.reset();
+}
+
 void VaultTests::backupChecksTheSavedFile()
 {
     QSettings().setValue(QStringLiteral("Desktop/ConsensusEnabled"), false);
@@ -2446,7 +2911,8 @@ void VaultTests::backupChecksTheSavedFile()
 void VaultTests::agentAllotmentMakesHomeBackupNeeded()
 {
     QSettings().setValue(QStringLiteral("Desktop/ConsensusEnabled"), false);
-    TestChain100Setup test;
+    // F-724 (D7): allotments are witness v2 (slh()) outputs, which the vault refuses to create before the post-quantum fork.
+    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-testactivationheight=pqfork@101"}}};
     auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
     test.m_node.vault_loader = vault_loader.get();
     ScopedNodeContext context(m_node, test.m_node);
@@ -2465,6 +2931,9 @@ void VaultTests::agentAllotmentMakesHomeBackupNeeded()
         LOCK(vault->cs_vault);
         vault->SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
         vault->SetupDescriptorScriptPubKeyMans();
+        // The vault judges the fork by the chain tip it has seen.
+        vault->SetLastBlockProcessed(WITH_LOCK(::cs_main, return test.m_node.chainman->ActiveChain().Height()),
+                                     WITH_LOCK(::cs_main, return test.m_node.chainman->ActiveChain().Tip()->GetBlockHash()));
     }
 
     std::unique_ptr<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
@@ -2827,7 +3296,11 @@ void VaultTests::benchTickerMatchesVaultBalances()
     QVERIFY(!spendable_html.contains(QStringLiteral("font-size")));
     QVERIFY(model.getOptionsModel()->setOption(OptionsModel::DisplayUnit, QVariant::fromValue(QuicksilverUnit::HG)));
     QCOMPARE(plain_text(window.findChild<QLabel*>(QStringLiteral("benchTickerSpendable"))), QStringLiteral("50.00000000Hg"));
-    QVERIFY(!window.findChild<QLabel*>(QStringLiteral("benchTickerSpendable"))->text().contains(QStringLiteral("color:")));
+    // "Hg" takes the secondary text colour, apart from the digits (F-681 S0239-A-07).
+    const QString hg_html = window.findChild<QLabel*>(QStringLiteral("benchTickerSpendable"))->text();
+    QCOMPARE(hg_html.count(QStringLiteral("color:")), 1);
+    QVERIFY2(hg_html.contains(QStringLiteral("50.00000000<span style='color:%1;'>Hg</span>")
+                                  .arg(QuicksilverStyle::Color(QuicksilverStyle::Token::SilverMuted).name())), qPrintable(hg_html));
     QVERIFY(model.getOptionsModel()->setOption(OptionsModel::DisplayUnit, QVariant::fromValue(QuicksilverUnit::HGS)));
     QVERIFY(window.findChild<QLabel*>(QStringLiteral("benchTickerEmpty"))->isHidden());
     QLabel* crumb = window.findChild<QLabel*>(QStringLiteral("benchBreadcrumb"));
@@ -2869,12 +3342,14 @@ void VaultTests::benchTickerMatchesVaultBalances()
     for (QAction* action : window.findChildren<QAction*>()) {
         QString text = action->text();
         text.remove(QLatin1Char('&'));
-        if (text == QStringLiteral("Mask values")) {
+        if (text == QStringLiteral("Hide balance")) {
             mask = action;
             break;
         }
     }
+    // The Settings action reads like Home's own button (S0226-A-05).
     QVERIFY(mask);
+    QCOMPARE(mask->statusTip(), QStringLiteral("Mask this vault's balances."));
     mask->setChecked(true);
     expect_ticker(QStringLiteral("#🜓"), QStringLiteral("#🜓"), QStringLiteral("#🜓"),
                   QStringLiteral("#🜓"), QStringLiteral("#🜓"));
@@ -3057,7 +3532,7 @@ void VaultTests::homeLedgerListsVaultTransactions()
     MiniGUI mini_gui(m_node, platform_style.get());
     mini_gui.initModelForVault(m_node, vault, platform_style.get());
     // One transfer still waiting for a block, beside mature and maturing rewards.
-    const uint256 pending_txid = SendCoins(*vault, mini_gui.sendCoinsDialog, PKHash(), COIN);
+    const Txid pending_txid = SendCoins(*vault, mini_gui.sendCoinsDialog, PKHash(), COIN);
     if (QTest::currentTestFailed()) return;
     QVERIFY(!pending_txid.IsNull());
     qApp->processEvents();
@@ -3213,7 +3688,7 @@ void VaultTests::homeLedgerListsVaultTransactions()
         // A new transaction joins the snapshot and the oldest shown row leaves
         // it; the count in the head follows. Both transfers are pending at the
         // same mock time, so either may sort first.
-        const uint256 second_txid = SendCoins(*vault, mini_gui.sendCoinsDialog, PKHash(), COIN);
+        const Txid second_txid = SendCoins(*vault, mini_gui.sendCoinsDialog, PKHash(), COIN);
         if (QTest::currentTestFailed()) return;
         QVERIFY(!second_txid.IsNull());
         QTRY_COMPARE(source->rowCount({}), all_rows + 1);
@@ -3797,7 +4272,7 @@ void VaultTests::sendConfirmationNamesUnconfirmedChange()
         "To avoid this, wait for the earlier transfer to confirm.");
 
     QString confirmed_text;
-    const uint256 confirmed_txid = SendCoins(*vault, sendCoinsDialog, PKHash(), COIN, QMessageBox::Cancel, &confirmed_text);
+    const Txid confirmed_txid = SendCoins(*vault, sendCoinsDialog, PKHash(), COIN, QMessageBox::Cancel, &confirmed_text);
     if (QTest::currentTestFailed()) return;
     QVERIFY(confirmed_txid.IsNull());
     QVERIFY(confirmed_text.contains(QStringLiteral("Sending uses proof-of-work")));
@@ -3820,7 +4295,7 @@ void VaultTests::sendConfirmationNamesUnconfirmedChange()
     }
 
     QString parent_text;
-    const uint256 parent_txid = SendCoins(*vault, sendCoinsDialog, PKHash(), COIN, QMessageBox::Yes, &parent_text);
+    const Txid parent_txid = SendCoins(*vault, sendCoinsDialog, PKHash(), COIN, QMessageBox::Yes, &parent_text);
     if (QTest::currentTestFailed()) return;
     QVERIFY(!parent_txid.IsNull());
     QVERIFY(!parent_text.contains(warning));
@@ -3835,7 +4310,7 @@ void VaultTests::sendConfirmationNamesUnconfirmedChange()
     }
 
     QString unconfirmed_text;
-    const uint256 unconfirmed_txid = SendCoins(*vault, sendCoinsDialog, PKHash(), COIN, QMessageBox::Cancel, &unconfirmed_text);
+    const Txid unconfirmed_txid = SendCoins(*vault, sendCoinsDialog, PKHash(), COIN, QMessageBox::Cancel, &unconfirmed_text);
     if (QTest::currentTestFailed()) return;
     QVERIFY(unconfirmed_txid.IsNull());
     QVERIFY(unconfirmed_text.contains(QStringLiteral("Sending uses proof-of-work")));
@@ -3860,7 +4335,7 @@ void VaultTests::coinControlMarksUnconfirmedChange()
     MiniGUI mini_gui(m_node, platformStyle.get());
     mini_gui.initModelForVault(m_node, vault, platformStyle.get());
 
-    const uint256 parent_txid = SendCoins(*vault, mini_gui.sendCoinsDialog, PKHash(), COIN);
+    const Txid parent_txid = SendCoins(*vault, mini_gui.sendCoinsDialog, PKHash(), COIN);
     if (QTest::currentTestFailed()) return;
     QVERIFY(!parent_txid.IsNull());
 
@@ -3967,7 +4442,7 @@ void VaultTests::transferFollowsTheAvoidReuseFlag()
     SendCoinsDialog& dialog = mini_gui.sendCoinsDialog;
 
     // The output of `txid` paying `to_reused` (or the other one, its change).
-    const auto output_of = [&](const uint256& txid, bool to_reused) {
+    const auto output_of = [&](const Txid& txid, bool to_reused) {
         LOCK(vault->cs_vault);
         const vault::CVaultTx* wtx = vault->GetVaultTx(txid);
         if (!wtx) return COutPoint{};
@@ -3979,7 +4454,7 @@ void VaultTests::transferFollowsTheAvoidReuseFlag()
     const auto send_picked = [&](const COutPoint& coin, const CTxDestination& to, CAmount amount) {
         dialog.getCoinControl()->UnSelectAll();
         dialog.getCoinControl()->Select(coin);
-        const uint256 txid = SendCoins(*vault, dialog, to, amount);
+        const Txid txid = SendCoins(*vault, dialog, to, amount);
         dialog.getCoinControl()->UnSelectAll();
         return txid;
     };
@@ -3987,9 +4462,9 @@ void VaultTests::transferFollowsTheAvoidReuseFlag()
     // Two coins on one address, then spend one of them: the address is used and
     // the other coin on it is dirty. Each step picks its input, so this setup
     // does not depend on the selection under test.
-    const uint256 tx1 = send_picked(first_coin, reused_dest, 2 * COIN);
+    const Txid tx1 = send_picked(first_coin, reused_dest, 2 * COIN);
     if (QTest::currentTestFailed()) return;
-    const uint256 tx2 = send_picked(output_of(tx1, false), reused_dest, 2 * COIN);
+    const Txid tx2 = send_picked(output_of(tx1, false), reused_dest, 2 * COIN);
     if (QTest::currentTestFailed()) return;
     const COutPoint dirty_coin{output_of(tx2, true)};
     QVERIFY(!dirty_coin.IsNull());
@@ -4041,7 +4516,7 @@ void VaultTests::transferFollowsTheAvoidReuseFlag()
     }
 
     // A transfer the clean coins can cover spends no dirty coin.
-    const uint256 auto_txid = SendCoins(*vault, dialog, PKHash(), COIN);
+    const Txid auto_txid = SendCoins(*vault, dialog, PKHash(), COIN);
     if (QTest::currentTestFailed()) return;
     QVERIFY(!auto_txid.IsNull());
     {
@@ -4057,7 +4532,7 @@ void VaultTests::transferFollowsTheAvoidReuseFlag()
 
     // A dirty coin picked by hand is spent as picked.
     dialog.getCoinControl()->Select(dirty_coin);
-    const uint256 picked_txid = SendCoins(*vault, dialog, PKHash(), COIN);
+    const Txid picked_txid = SendCoins(*vault, dialog, PKHash(), COIN);
     if (QTest::currentTestFailed()) return;
     QVERIFY(!picked_txid.IsNull());
     {
@@ -4907,9 +5382,12 @@ void VaultTests::networkPageDiagnosesBootstrapAndAddsPeers()
 //! The fact is passed in rather than read from netbase: SetProxy() refuses an invalid
 //! Proxy, so a proxy installed here could never be removed and would change the answer
 //! for every case that ran after this one in the same binary.
+//!
+//! F-722: the recipe moved from the Network page to Settings > Options > Network, in a
+//! TorSetupAdvice; the checks follow it there unchanged.
 void VaultTests::networkPageHidesTheManualTorRecipeWhenAProxyIsCarryingOnions()
 {
-    NetworkPage page;
+    TorSetupAdvice page;
     QFrame* panel = page.findChild<QFrame*>(QStringLiteral("torSetupPanel"));
     QLabel* warning = page.findChild<QLabel*>(QStringLiteral("torSetupWarning"));
     QLabel* steps = page.findChild<QLabel*>(QStringLiteral("torSetupSteps"));
@@ -4939,6 +5417,140 @@ void VaultTests::networkPageHidesTheManualTorRecipeWhenAProxyIsCarryingOnions()
     page.applyTorSetupAdvice(/*onion_proxy_configured=*/false);
     QVERIFY(steps->isVisibleTo(&page));
     QVERIFY(!working->isVisibleTo(&page));
+}
+
+//! F-722: the Tor recipe moved to Options > Network. The page keeps one line that
+//! points there, shown only while no Tor proxy is configured, so a node at zero peers
+//! with onion-only seeds still says where the setup is.
+void VaultTests::networkPagePointsToTorSetupOnlyWithoutAProxy()
+{
+    NetworkPage page;
+    // The recipe itself no longer lives on the page.
+    QVERIFY(page.findChild<QFrame*>(QStringLiteral("torSetupPanel")) == nullptr);
+    QLabel* pointer = page.findChild<QLabel*>(QStringLiteral("torSetupPointer"));
+    QPushButton* open = page.findChild<QPushButton*>(QStringLiteral("openTorSetupButton"));
+    QVERIFY(pointer);
+    QVERIFY(open);
+    QCOMPARE(pointer->text(), QStringLiteral("No Tor proxy is configured. The setup steps are in Settings > Options > Network."));
+    QCOMPARE(pointer->property("class").toString(), QStringLiteral("benchNote"));
+    QCOMPARE(open->text(), QStringLiteral("Open Tor setup"));
+
+    page.applyTorSetupAdvice(/*onion_proxy_configured=*/false);
+    QVERIFY(pointer->isVisibleTo(&page));
+    QVERIFY(open->isVisibleTo(&page));
+    page.applyTorSetupAdvice(/*onion_proxy_configured=*/true);
+    QVERIFY(!pointer->isVisibleTo(&page));
+    QVERIFY(!open->isVisibleTo(&page));
+    // A Tor that dies after start must bring the pointer back.
+    page.applyTorSetupAdvice(/*onion_proxy_configured=*/false);
+    QVERIFY(pointer->isVisibleTo(&page));
+    QVERIFY(open->isVisibleTo(&page));
+
+    QSignalSpy requested(&page, SIGNAL(torSetupRequested()));
+    QVERIFY(requested.isValid());
+    open->click();
+    QCOMPARE(requested.count(), 1);
+}
+
+//! F-722: the Tor recipe sits in Options > Network, beside the Tor proxy fields its
+//! last step names, and is visible there without scrolling at the dialog's opening size.
+void VaultTests::optionsNetworkTabHoldsTorSetup()
+{
+    OptionsDialog dialog(nullptr, /*enableVault=*/true);
+    QWidget* network_tab = dialog.findChild<QWidget*>(QStringLiteral("tabNetwork"));
+    QVERIFY(network_tab);
+    QFrame* panel = network_tab->findChild<QFrame*>(QStringLiteral("torSetupPanel"));
+    QLabel* steps = network_tab->findChild<QLabel*>(QStringLiteral("torSetupSteps"));
+    QLabel* warning = network_tab->findChild<QLabel*>(QStringLiteral("torSetupWarning"));
+    QLabel* working = network_tab->findChild<QLabel*>(QStringLiteral("torSetupWorking"));
+    QVERIFY(panel);
+    QVERIFY(steps);
+    QVERIFY(warning);
+    QVERIFY(working);
+    // The recipe keeps its own note style rather than the dialog's key labels.
+    QCOMPARE(steps->property("class").toString(), QStringLiteral("benchNote"));
+
+    // It sits under the Tor proxy row it points to.
+    QWidget* tor_port = network_tab->findChild<QWidget*>(QStringLiteral("proxyPortTor"));
+    QVERIFY(tor_port);
+
+    dialog.setCurrentTab(OptionsDialog::TAB_NETWORK);
+    dialog.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&dialog));
+    QCoreApplication::processEvents();
+    QVERIFY(panel->isVisibleTo(network_tab));
+    // Exactly one of the recipe and the "working" line, whichever the live proxy state says.
+    QVERIFY(steps->isVisibleTo(network_tab) != working->isVisibleTo(network_tab));
+    QVERIFY(warning->isVisibleTo(network_tab) == steps->isVisibleTo(network_tab));
+    QVERIFY(panel->mapTo(network_tab, QPoint(0, 0)).y() > tor_port->mapTo(network_tab, QPoint(0, tor_port->height())).y());
+
+    // The tab scrolls rather than crushing its rows on a short screen (the offscreen
+    // screen is 800x600, shorter than a 1366x768 laptop's work area).
+    auto* scroll = network_tab->findChild<QScrollArea*>(QStringLiteral("tabNetworkScrollArea"));
+    QVERIFY(scroll);
+    QVERIFY(scroll->widget());
+    QVERIFY(scroll->widget()->isAncestorOf(panel));
+    // Both states, at the opening size: no label is cut short, and each is inside the
+    // scroll range.
+    const auto labels_fit = [&](QString& problem) {
+        for (QLabel* label : panel->findChildren<QLabel*>()) {
+            if (!label->isVisibleTo(network_tab)) continue;
+            if (label->wordWrap() && label->height() < label->heightForWidth(label->width())) {
+                problem = QStringLiteral("%1 height %2 < needed %3").arg(label->objectName()).arg(label->height()).arg(label->heightForWidth(label->width()));
+                return false;
+            }
+            const int bottom = label->mapTo(scroll->widget(), QPoint(0, label->height())).y();
+            const int reach = scroll->verticalScrollBar()->maximum() + scroll->viewport()->height();
+            if (bottom > reach) {
+                problem = QStringLiteral("%1 bottom %2 past the scroll range %3").arg(label->objectName()).arg(bottom).arg(reach);
+                return false;
+            }
+            const int right = label->mapTo(scroll->viewport(), QPoint(label->width(), 0)).x();
+            if (right > scroll->viewport()->width()) {
+                problem = QStringLiteral("%1 right edge %2 past the viewport width %3").arg(label->objectName()).arg(right).arg(scroll->viewport()->width());
+                return false;
+            }
+        }
+        return true;
+    };
+    QString problem;
+    for (const bool configured : {true, false}) {
+        QVERIFY(QMetaObject::invokeMethod(panel->parentWidget(), "applyTorSetupAdvice", Q_ARG(bool, configured)));
+        QCoreApplication::processEvents();
+        QVERIFY2(labels_fit(problem), qPrintable(problem));
+    }
+
+    // Where the screen has room (the opening size on a 1920x1080 desktop is the
+    // contents' own height), the recipe shows without scrolling.
+    const int needed = dialog.height() + qMax(0, scroll->widget()->height() - scroll->viewport()->height());
+    QVERIFY2(needed <= 1080 - 40 - 48, qPrintable(QStringLiteral("the Network tab needs a %1 px tall dialog").arg(needed)));
+    dialog.resize(dialog.width(), needed);
+    QCoreApplication::processEvents();
+    dialog.layout()->activate();
+    QCOMPARE(scroll->verticalScrollBar()->maximum(), 0);
+    QVERIFY(panel->mapTo(scroll->viewport(), QPoint(0, panel->height())).y() <= scroll->viewport()->height());
+    QVERIFY2(labels_fit(problem), qPrintable(problem));
+}
+
+//! F-722: the page opens on what Home's Node button leads to (connectivity), then the
+//! networks, then connecting to a peer.
+void VaultTests::networkPageOrdersStatusFirst()
+{
+    NetworkPage page;
+    auto* root = qobject_cast<QBoxLayout*>(page.layout());
+    QVERIFY(root);
+    const auto index_of = [&](const char* name) {
+        QWidget* widget = page.findChild<QWidget*>(QString::fromLatin1(name));
+        return widget ? root->indexOf(widget) : -1;
+    };
+    const int connectivity = index_of("networkConnectivityPanel");
+    const int networks = index_of("developerNetworkContext");
+    const int add_peer = index_of("addPeerPanel");
+    QVERIFY(connectivity >= 0);
+    QVERIFY(networks >= 0);
+    QVERIFY(add_peer >= 0);
+    QVERIFY2(connectivity < networks, qPrintable(QStringLiteral("connectivity %1, networks %2").arg(connectivity).arg(networks)));
+    QVERIFY2(networks < add_peer, qPrintable(QStringLiteral("networks %1, add peer %2").arg(networks).arg(add_peer)));
 }
 
 //! F-442 send-back 2, item 9: "This build is not a released version" is a
@@ -5043,23 +5655,13 @@ void VaultTests::homeLastBlockAgesBetweenTips()
 //! label/value rows with key and value roles, section heads as captions,
 //! and quiet commands. The Node window, all four tabs, and both used-address
 //! lists.
-void VaultTests::agentSpendRequestRefuseWaitsForARequest()
+void VaultTests::agentAllotmentWaitingHintsArePlainText()
 {
     AgentAllotmentPage page;
     // A hint that is waiting for input is plain text: drawn as a bordered box it
     // reads as a field to type into.
     QCOMPARE(page.findChild<QLabel*>(QStringLiteral("agentAllotmentPolicyReviewState"))->property("class").toString(), QStringLiteral("muted"));
     QCOMPARE(page.findChild<QLabel*>(QStringLiteral("agentAllotmentPaymentReceiptState"))->property("class").toString(), QStringLiteral("muted"));
-
-    QPlainTextEdit* request = page.findChild<QPlainTextEdit*>(QStringLiteral("agentAllotmentCosignEdit"));
-    QPushButton* refuse = page.findChild<QPushButton*>(QStringLiteral("agentAllotmentRefuseButton"));
-    QVERIFY(request && refuse);
-    QVERIFY(!refuse->isEnabled());
-    request->setPlainText(QStringLiteral("psqt=cHNidP8B"));
-    QVERIFY(refuse->isEnabled());
-    refuse->click();
-    QVERIFY(request->toPlainText().isEmpty());
-    QVERIFY(!refuse->isEnabled());
 }
 
 void VaultTests::noVaultPageIsOneBenchPanel()
@@ -5205,7 +5807,7 @@ void VaultTests::menuDialogsUseTheBenchGrammar()
         words_only(page, "Transfer");
     }
     {
-        ReceiveCoinsDialog page(platform_style.data());
+        ReceiveCoinsDialog page;
         words_only(page, "Request");
     }
     for (AddressBookPage::Tabs tab : {AddressBookPage::SendingTab, AddressBookPage::ReceivingTab}) {
@@ -5476,7 +6078,9 @@ void VaultTests::networkPageFormatsStatus()
     QVERIFY(!page.findChild<QWidget*>("developerNetworkList")->isHidden());
     QVERIFY(page.findChild<QLabel*>("developerNetworkPublicTestCardDatadir")->text().contains(QString("publictest")));
     QVERIFY(page.findChild<QLabel*>("developerNetworkSandboxCardDatadir")->text().contains(QString("sandbox")));
-    QLabel* tor_steps = page.findChild<QLabel*>(QStringLiteral("torSetupSteps"));
+    // F-722: the Tor recipe moved to Settings > Options > Network, in a TorSetupAdvice.
+    TorSetupAdvice tor_advice;
+    QLabel* tor_steps = tor_advice.findChild<QLabel*>(QStringLiteral("torSetupSteps"));
     QVERIFY(tor_steps);
     QVERIFY(tor_steps->text().contains(QStringLiteral("ControlPort 9051")));
     QVERIFY(tor_steps->text().contains(QStringLiteral("-onion")));
@@ -5484,7 +6088,7 @@ void VaultTests::networkPageFormatsStatus()
     // the fixed seed, so it has to describe the host it is running on. The negative
     // half is the assertion that matters -- the defect was Linux paths shown on
     // Windows, and that reads as perfectly good advice unless you check for absence.
-    QLabel* tor_warning = page.findChild<QLabel*>(QStringLiteral("torSetupWarning"));
+    QLabel* tor_warning = tor_advice.findChild<QLabel*>(QStringLiteral("torSetupWarning"));
     QVERIFY(tor_warning);
 #ifdef Q_OS_WIN
     QVERIFY(tor_steps->text().contains(QStringLiteral("tor.exe")));
@@ -5496,9 +6100,10 @@ void VaultTests::networkPageFormatsStatus()
     QVERIFY(tor_steps->text().contains(QStringLiteral("/etc/tor/torrc")));
     QVERIFY(!tor_steps->text().contains(QStringLiteral("tor.exe")));
 #endif
-    // The menu is Controls, not Settings; the old text sent the reader to a menu
-    // this window does not have.
-    QVERIFY(tor_steps->text().contains(QStringLiteral("Settings > Options > Network")));
+    // F-722: the steps now sit in Options > Network under the Tor proxy fields, so the
+    // proxy step points up at those fields rather than naming a menu path (owner, 12-13).
+    QVERIFY(tor_steps->text().contains(QStringLiteral("Above, enable the separate Tor SOCKS5 proxy")));
+    QVERIFY(!tor_steps->text().contains(QStringLiteral("Settings > Options > Network")));
     main_restart = page.findChild<QPushButton*>("developerNetworkMainCardButton");
     QPushButton* publictest_restart = page.findChild<QPushButton*>("developerNetworkPublicTestCardButton");
     QPushButton* sandbox_restart = page.findChild<QPushButton*>("developerNetworkSandboxCardButton");
@@ -5621,7 +6226,7 @@ void VaultTests::vaultInterfaceSkipsUninitializedTipWithoutConsensus()
     CMutableTransaction tx;
     tx.vout.emplace_back(COIN, CScript() << OP_TRUE);
     raw_vault->AddToVault(MakeTransactionRef(tx), vault::TxStateInactive{});
-    const uint256 txid = tx.GetHash();
+    const Txid txid = tx.GetHash();
 
     uint256 block_hash;
     interfaces::VaultBalances balances;
@@ -5631,12 +6236,12 @@ void VaultTests::vaultInterfaceSkipsUninitializedTipWithoutConsensus()
     interfaces::Vault::CoinsList coins_by_address;
     QVERIFY(!vault->tryListCoins(coins_by_address));
     std::vector<interfaces::VaultTxOut> selected_coins;
-    QVERIFY(!vault->tryGetCoins({COutPoint{Txid::FromUint256(txid), 0}}, selected_coins));
+    QVERIFY(!vault->tryGetCoins({COutPoint{txid, 0}}, selected_coins));
 
     interfaces::VaultTxStatus tx_status;
     int num_blocks = 0;
     int64_t block_time = 0;
-    QVERIFY(!vault->tryGetTxStatus(uint256::ONE, tx_status, num_blocks, block_time));
+    QVERIFY(!vault->tryGetTxStatus(Txid::FromUint256(uint256::ONE), tx_status, num_blocks, block_time));
 
     interfaces::VaultTx tx_details;
     interfaces::VaultOrderForm order_form;
@@ -6333,20 +6938,20 @@ void VaultTests::gpuSituationWordingIsExact()
     const QString rx580{QStringLiteral("device backend=opencl id=pci:0000:05:00.0 type=gpu integrated=0 mem=0 status=ok name=AMD Radeon RX 580")};
     const QString p106{QStringLiteral("device backend=opencl id=pci:0000:01:00.0 type=gpu integrated=0 mem=0 status=compile-failed reason=x name=NVIDIA P106-100")};
     const QString hd{QStringLiteral("device backend=opencl id=pci:0000:00:02.0 type=gpu integrated=1 mem=0 status=ok name=Intel(R) HD Graphics 4600")};
-    const QString timing{QStringLiteral("Preparing a transfer usually takes one to two minutes, but the search is random: some transfers finish in seconds and some run past five minutes. You can stop the work at any time.")};
+    const QString stop{QStringLiteral("You can stop the work at any time.")};
     const QString display{QStringLiteral("Your screen may respond slowly while transfers are being prepared.")};
     const QString fallback{QStringLiteral("Graphics acceleration isn't available, so this computer's processor will prepare transfers. This may take many minutes.")};
 
     auto discovery = Discover({rx480});
-    QCOMPARE(SendNoteFor(discovery, false).text, /*W-B1*/ QStringLiteral("Graphics acceleration is ready (1 card).") + QLatin1Char(' ') + timing + QLatin1Char(' ') + display);
+    QCOMPARE(SendNoteFor(discovery, false).text, /*W-B1*/ QStringLiteral("Graphics acceleration is ready (1 card).") + QLatin1Char(' ') + stop + QLatin1Char(' ') + display);
     QVERIFY(!SendNoteFor(discovery, false).processor_fallback);
     QVERIFY(!StartupNoticeFor(discovery, false, {}));
     discovery = Discover({rx480, rx580});
-    QCOMPARE(SendNoteFor(discovery, false).text, /*W-B1*/ QStringLiteral("Graphics acceleration is ready (2 cards).") + QLatin1Char(' ') + timing + QLatin1Char(' ') + display);
+    QCOMPARE(SendNoteFor(discovery, false).text, /*W-B1*/ QStringLiteral("Graphics acceleration is ready (2 cards).") + QLatin1Char(' ') + stop + QLatin1Char(' ') + display);
 
     discovery = Discover({rx480, p106});
     QCOMPARE(SendNoteFor(discovery, false).text,
-             /*W-B2*/ QStringLiteral("Using 1 of 2 graphics cards. NVIDIA P106-100 can't be used: its driver couldn't run Quicksilver's graphics code. See Settings.") + QLatin1Char(' ') + timing + QLatin1Char(' ') + display);
+             /*W-B2*/ QStringLiteral("Using 1 of 2 graphics cards. NVIDIA P106-100 can't be used: its driver couldn't run Quicksilver's graphics code. See Settings.") + QLatin1Char(' ') + stop + QLatin1Char(' ') + display);
 
     discovery = Discover({});
     auto notice = StartupNoticeFor(discovery, false, {});
@@ -7094,9 +7699,10 @@ void VaultTests::coinControlIndicatorsMatchDialogCheckboxes()
     }
 }
 
-//! Each copy action reads the stored amount, not the label. The label is a
-//! different number on purpose, so a cut-at-the-space or a comma strip still fails.
-void VaultTests::copyAmountActionsCopyTheBareNumber()
+//! Each copy action reads the stored amount, not the label, and names the unit
+//! (F-681 S0248-A-08). The label is a different number on purpose, so a
+//! cut-at-the-space or a comma strip still fails.
+void VaultTests::copyAmountActionsCopyTheAmountWithUnit()
 {
     CoinControlFormSetup setup(m_node);
     if (!setup.ok) return;
@@ -7128,15 +7734,15 @@ void VaultTests::copyAmountActionsCopyTheBareNumber()
     change->setText(misleading);
     change->setProperty(CoinControlDialog::kRawAmountProperty, static_cast<qlonglong>(one_thousand_one));
     QVERIFY(QMetaObject::invokeMethod(&dialog, "clipboardAmount"));
-    check("coin control amount", QStringLiteral("1234.00000000"));
+    check("coin control amount", QStringLiteral("1234.00000000 Hg"));
     QVERIFY(QMetaObject::invokeMethod(&dialog, "clipboardChange"));
-    check("coin control change", QStringLiteral("1235.00000000"));
+    check("coin control change", QStringLiteral("1235.00000000 Hg"));
 
     auto* row = new QTreeWidgetItem();
     row->setText(1, QStringLiteral("9,999.99999999"));
     row->setData(1, Qt::UserRole, QVariant(static_cast<qlonglong>(row_amount)));
     dialog.copyContextAmountForTesting(row);
-    check("coin control row", QStringLiteral("12345.25000000"));
+    check("coin control row", QStringLiteral("12345.25000000 Hg"));
     delete row;
 
     SendCoinsDialog transfer(setup.style.get());
@@ -7150,9 +7756,50 @@ void VaultTests::copyAmountActionsCopyTheBareNumber()
     transfer_change->setText(misleading);
     transfer_change->setProperty(CoinControlDialog::kRawAmountProperty, static_cast<qlonglong>(change_amount));
     QVERIFY(QMetaObject::invokeMethod(&transfer, "coinControlClipboardAmount"));
-    check("transfer amount", QStringLiteral("1234.00000000"));
+    check("transfer amount", QStringLiteral("1234.00000000 Hg"));
     QVERIFY(QMetaObject::invokeMethod(&transfer, "coinControlClipboardChange"));
-    check("transfer change", QStringLiteral("50.50000000"));
+    check("transfer change", QStringLiteral("50.50000000 Hg"));
+
+    // F-681 S0226-A-05: with Hide balance on, none of these puts an amount on
+    // the clipboard, and the actions are off until it is turned off again.
+    const auto amount_actions = [](QWidget* label) {
+        QList<QAction*> found;
+        for (QAction* action : label->actions()) {
+            if (action->text() != QStringLiteral("Copy quantity")) found << action;
+        }
+        return found;
+    };
+    const QString untouched = QStringLiteral("clipboard before the copy");
+    setup.options.setOption(OptionsModel::MaskValues, true);
+    for (QLabel* label : {amount, change, transfer_amount, transfer_change}) {
+        for (QAction* action : amount_actions(label)) {
+            if (action->isEnabled()) failures << QStringLiteral("%1 stays enabled while hidden").arg(action->text());
+        }
+    }
+    for (const char* slot : {"clipboardAmount", "clipboardChange"}) {
+        QApplication::clipboard()->setText(untouched);
+        QVERIFY(QMetaObject::invokeMethod(&dialog, slot));
+        check(slot, untouched);
+    }
+    row = new QTreeWidgetItem();
+    row->setData(1, Qt::UserRole, QVariant(static_cast<qlonglong>(row_amount)));
+    QApplication::clipboard()->setText(untouched);
+    dialog.copyContextAmountForTesting(row);
+    check("hidden coin control row", untouched);
+    delete row;
+    for (const char* slot : {"coinControlClipboardAmount", "coinControlClipboardChange"}) {
+        QApplication::clipboard()->setText(untouched);
+        QVERIFY(QMetaObject::invokeMethod(&transfer, slot));
+        check(slot, untouched);
+    }
+    setup.options.setOption(OptionsModel::MaskValues, false);
+    for (QLabel* label : {amount, change, transfer_amount, transfer_change}) {
+        for (QAction* action : amount_actions(label)) {
+            if (!action->isEnabled()) failures << QStringLiteral("%1 stays disabled once shown").arg(action->text());
+        }
+    }
+    QVERIFY(QMetaObject::invokeMethod(&transfer, "coinControlClipboardAmount"));
+    check("transfer amount once shown", QStringLiteral("1234.00000000 Hg"));
 
     QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QLatin1Char('\n'))));
 }
@@ -7617,7 +8264,7 @@ void VaultTests::transferLabelFieldHoldsAReferenceLabel()
 void VaultTests::remainingPagesUseTheBenchGrammar()
 {
     std::unique_ptr<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
-    ReceiveCoinsDialog request(platform_style.get());
+    ReceiveCoinsDialog request;
     TransactionView ledger;
     AgentAllotmentPage agents;
     MineMintPage mine;
@@ -8253,6 +8900,67 @@ void VaultTests::transferPreparationFailureWithoutGraphsHidesProgress()
     QVERIFY(fixture.dialog->findChild<QWidget*>(QStringLiteral("sendWorkProgressPanel"))->isHidden());
 }
 
+void VaultTests::transferRefusesNonPostQuantumAddressFromFork()
+{
+    TransferPrecheckFixture fixture(m_node);
+    fixture.vault->balance = 2 * COIN;
+    fixture.vault->locked = false;
+    fixture.vault->pq_active = true;
+    fixture.recipient(COIN); // a P2PKH address
+    QSignalSpy messages(fixture.dialog.get(), &SendCoinsDialog::message);
+    fixture.transmit();
+    QCOMPARE(messages.size(), 1);
+    QCOMPARE(messages.at(0).at(1).toString(), QStringLiteral("Only slhdsa addresses are accepted."));
+    auto* pay_to = fixture.dialog->findChild<QValidatedLineEdit*>(QStringLiteral("payTo"));
+    QVERIFY(pay_to);
+    QVERIFY(!pay_to->isValid());
+    QCOMPARE(fixture.vault->create_calls, 0);
+
+    // The worker refuses it too, before any transaction is built.
+    QList<SendCoinsRecipient> recipients;
+    recipients.append(SendCoinsRecipient(fixture.address, QString{}, COIN, QString{}));
+    VaultModelTransaction transaction(recipients);
+    QCOMPARE(fixture.model->prepareTransaction(transaction, *fixture.dialog->getCoinControl()).status, VaultModel::AddressNotPostQuantum);
+    // An slhdsa address passes the check.
+    QVERIFY(!fixture.model->addressRefusedFromFork(QString::fromStdString(EncodeDestination(WitnessV2SLHDSA{uint256::ONE}))));
+    // Before the fork nothing changes.
+    fixture.vault->pq_active = false;
+    QVERIFY(!fixture.model->addressRefusedFromFork(fixture.address));
+}
+
+void VaultTests::receivePageOffersOnlySlhdsaFromFork()
+{
+    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-testactivationheight=pqfork@101"}}};
+    auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
+    test.m_node.vault_loader = vault_loader.get();
+    ScopedNodeContext scoped_context(m_node, test.m_node);
+
+    std::unique_ptr<const PlatformStyle> platformStyle(PlatformStyle::instantiate("other"));
+    MiniGUI mini_gui(m_node, platformStyle.get());
+    const std::shared_ptr<CVault> setup_vault = SetupDescriptorsVault(m_node, test);
+    QVERIFY(setup_vault);
+    QVERIFY(setup_vault->IsPQActive());
+    mini_gui.initModelForVault(m_node, setup_vault, platformStyle.get());
+
+    ReceiveCoinsDialog receive;
+    receive.setModel(mini_gui.vaultModel.get());
+    receive.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&receive));
+    auto* types = receive.findChild<QComboBox*>(QStringLiteral("addressType"));
+    auto* format_label = receive.findChild<QLabel*>(QStringLiteral("addressFormatLabel"));
+    auto* advice = receive.findChild<QLabel*>(QStringLiteral("addressFormatAdvice"));
+    QVERIFY(types && format_label && advice);
+    // slhdsa is the only type, so there is no choice to show.
+    QCOMPARE(types->count(), 1);
+    QCOMPARE(types->itemData(0).toInt(), static_cast<int>(OutputType::SLHDSA));
+    QVERIFY(!types->isVisible());
+    QVERIFY(!format_label->isVisible());
+    QVERIFY(!advice->isVisible());
+    auto* button = receive.findChild<QPushButton*>(QStringLiteral("receiveButton"));
+    QVERIFY(button);
+    QVERIFY(button->isEnabled());
+}
+
 void VaultTests::requestPageNamesFormatsAndShowsGeneratedFormat()
 {
     TestChain100Setup test;
@@ -8264,9 +8972,11 @@ void VaultTests::requestPageNamesFormatsAndShowsGeneratedFormat()
     MiniGUI mini_gui(m_node, platformStyle.get());
     const std::shared_ptr<CVault> setup_vault = SetupDescriptorsVault(m_node, test);
     QVERIFY(setup_vault);
+    // Every offered format's name is checked below. A Taproot descriptor is not offered (F-677).
+    QVERIFY(AddTaprootReceiveDescriptor(*setup_vault));
     mini_gui.initModelForVault(m_node, setup_vault, platformStyle.get());
 
-    ReceiveCoinsDialog receive(platformStyle.get());
+    ReceiveCoinsDialog receive;
     receive.setModel(mini_gui.vaultModel.get());
 
     auto* types = receive.findChild<QComboBox*>(QStringLiteral("addressType"));
@@ -8275,7 +8985,8 @@ void VaultTests::requestPageNamesFormatsAndShowsGeneratedFormat()
     QVERIFY(types && format_label && advice);
     QCOMPARE(format_label->text(), QStringLiteral("Address &format"));
     QCOMPARE(format_label->buddy(), types);
-    QCOMPARE(types->count(), 3);
+    QCOMPARE(types->count(), 2);
+    QCOMPARE(types->findData(static_cast<int>(OutputType::BECH32M)), -1);
     QCOMPARE(types->itemText(types->findData(static_cast<int>(OutputType::BECH32))), QStringLiteral("Bech32 (recommended)"));
     receive.resize(980, 600);
     receive.show();
@@ -8299,7 +9010,7 @@ void VaultTests::requestPageNamesFormatsAndShowsGeneratedFormat()
     }
     auto* generate = receive.findChild<QPushButton*>(QStringLiteral("receiveButton"));
     QVERIFY(generate);
-    for (const auto type : {OutputType::BECH32, OutputType::BECH32M, OutputType::BASE58}) {
+    for (const auto type : {OutputType::BECH32, OutputType::BASE58}) {
         types->setCurrentIndex(types->findData(static_cast<int>(type)));
         QVERIFY(advice->isVisible());
         QVERIFY(!advice->text().isEmpty());
@@ -8316,8 +9027,7 @@ void VaultTests::requestPageNamesFormatsAndShowsGeneratedFormat()
         auto* format = generated->findChild<QLabel*>(QStringLiteral("address_format_content"));
         QVERIFY(address && format);
         QCOMPARE(OutputTypeFromDestination(DecodeDestination(address->text().toStdString())).value(), type);
-        const QString expected = type == OutputType::BASE58 ? QStringLiteral("Base58") :
-            type == OutputType::BECH32 ? QStringLiteral("Bech32") : QStringLiteral("Bech32m");
+        const QString expected = type == OutputType::BASE58 ? QStringLiteral("Base58") : QStringLiteral("Bech32");
         QCOMPARE(format->text(), expected);
         generated->close();
     }
@@ -9409,6 +10119,70 @@ void VaultTests::incomingTransferIsNotNamedByReceivingLabel()
     QVERIFY2(!details.contains(QStringLiteral("label: ") + label), "details still name the receiving label as a counterparty");
 }
 
+//! F-681 S0226-A-05: with Hide balance on, a ledger row keeps its label but
+//! masks the amount's sign as well as its digits, the amount colour, and the
+//! type word, with the same '#' mask the digits use.
+void VaultTests::hiddenLedgerMasksSignAndType()
+{
+    using Style = QuicksilverUnits::SeparatorStyle;
+    const QString out = TransactionTableModel::signedAmount(QuicksilverUnit::HG, -5 * COIN, true);
+    QCOMPARE(out, QStringLiteral("# #.########Hg"));
+    QCOMPARE(TransactionTableModel::signedAmount(QuicksilverUnit::HG, 5 * COIN, true), out);
+    QCOMPARE(TransactionTableModel::signedAmount(QuicksilverUnit::HGS, -5, true),
+             QStringLiteral("# ") + QuicksilverUnits::formatInlineValueWithPrivacy(QuicksilverUnit::HGS, 5, Style::ALWAYS, true) +
+                 QuicksilverUnits::displaySuffix(QuicksilverUnit::HGS));
+    QCOMPARE(TransactionTableModel::signedAmount(QuicksilverUnit::HG, -5 * COIN, false), QStringLiteral("− 5.00000000Hg"));
+    QCOMPARE(TransactionTableModel::maskedTypeWord(), QStringLiteral("####"));
+
+    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
+    auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
+    test.m_node.vault_loader = vault_loader.get();
+    ScopedNodeContext scoped_context(m_node, test.m_node);
+    std::shared_ptr<CVault> vault = SetupDescriptorsVault(m_node, test);
+    QVERIFY(vault);
+
+    const CTxDestination labelled{WitnessV0KeyHash(test.coinbaseKey.GetPubKey())};
+    const QString label = QStringLiteral("from-funder");
+    {
+        LOCK(vault->cs_vault);
+        vault->SetAddressBook(labelled, label.toStdString(), vault::AddressPurpose::RECEIVE);
+    }
+    const CKey stranger = GenerateRandomKey();
+    const COutPoint prevout = MineRewardTo(test, GetScriptForDestination(WitnessV0KeyHash(stranger.GetPubKey())));
+    const CTransactionRef tx = AddPendingTransfer(*vault, prevout, GetScriptForDestination(labelled));
+
+    std::unique_ptr<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
+    MiniGUI mini_gui(m_node, platform_style.get());
+    mini_gui.initModelForVault(m_node, vault, platform_style.get());
+    TransactionTableModel* table = mini_gui.vaultModel->getTransactionTableModel();
+    int received = -1;
+    for (int r = 0; r < table->rowCount(QModelIndex{}); ++r) {
+        if (table->index(r, 0).data(TransactionTableModel::TxHashRole).toString() == QString::fromStdString(tx->GetHash().ToString())) received = r;
+    }
+    QVERIFY(received >= 0);
+    QVERIFY(table->rowCount(QModelIndex{}) > 1);
+
+    LedgerRows rows(LedgerRows::Tooltips::LabelOnly, nullptr);
+    rows.setSourceModel(table);
+    rows.setDisplay(QuicksilverUnit::HG, true);
+    QSet<QString> foregrounds;
+    for (int r = 0; r < rows.rowCount(); ++r) {
+        QCOMPARE(rows.index(r, TransactionTableModel::Type).data(Qt::DisplayRole).toString(), QStringLiteral("####"));
+        const QString amount = rows.index(r, TransactionTableModel::Amount).data(Qt::DisplayRole).toString();
+        QCOMPARE(amount, out);
+        foregrounds.insert(rows.index(r, TransactionTableModel::Amount).data(Qt::ForegroundRole).value<QColor>().name());
+    }
+    QCOMPARE(foregrounds.size(), 1);
+    // The label stays; "Received at" would name the masked type.
+    QCOMPARE(rows.index(received, TransactionTableModel::ToAddress).data(Qt::DisplayRole).toString(), label);
+    QCOMPARE(rows.index(received, TransactionTableModel::ToAddress).data(Qt::ToolTipRole).toString(), label);
+
+    rows.setDisplay(QuicksilverUnit::HG, false);
+    QCOMPARE(rows.index(received, TransactionTableModel::Type).data(Qt::DisplayRole).toString(), QStringLiteral("Received"));
+    QVERIFY(rows.index(received, TransactionTableModel::Amount).data(Qt::DisplayRole).toString().startsWith(QStringLiteral("+ ")));
+    QCOMPARE(rows.index(received, TransactionTableModel::ToAddress).data(Qt::DisplayRole).toString(), QStringLiteral("Received at ") + label);
+}
+
 //! F-459 established Home's ledger fit at 1024x768. On 2026-10-17, F-511
 //! moved the supported floor to 1366x768. Type is shown there, the label column
 //! stays at least as wide as the reference label, Date, Amount and Status keep
@@ -9801,6 +10575,48 @@ void VaultTests::transactionBurstPostsOneImmediateNotification()
     QCOMPARE(notifications.count(), 2);
     QCOMPARE(notifications.at(1).at(1).toString(), QStringLiteral("Quicksilver - New transactions"));
     QCOMPARE(notifications.at(1).at(2).toString(), QuicksilverGUI::transactionSummaryTextForTesting(BLOCKS - 1));
+
+    // F-681 S0226-A-05: with Hide balance on, a transaction's own notification
+    // masks the amount's digits and sign and the type as the ledger does, and
+    // its title does not say which way the amount went. Off again, it is whole.
+    QAction* hide_balance = nullptr;
+    for (QAction* action : window.findChildren<QAction*>()) {
+        QString text = action->text();
+        text.remove(QLatin1Char('&'));
+        if (text == QStringLiteral("Hide balance")) hide_balance = action;
+    }
+    QVERIFY(hide_balance);
+    const QuicksilverUnit unit = mini_gui.vaultModel->getOptionsModel()->getDisplayUnit();
+    const auto own_notification = [&](int height, int rows) -> QList<QVariant> {
+        // A quiet interval first, so the block gets a notification of its own.
+        now_millis += 3 * NotificationBurst::INTERVAL_MILLIS;
+        const int before = notifications.count();
+        connect_block(height);
+        if (!QTest::qWaitFor([&] { return transactions->rowCount({}) == rows && notifications.count() > before; })) return {};
+        return notifications.constLast();
+    };
+    hide_balance->setChecked(true);
+    QVERIFY(window.isPrivacyModeActivated());
+    const QList<QVariant> hidden = own_notification(107 + BLOCKS, rows_before + BLOCKS + 2);
+    QCOMPARE(hidden.size(), 3);
+    QCOMPARE(hidden.at(1).toString(), QStringLiteral("Quicksilver - New transaction"));
+    const QString hidden_text = hidden.at(2).toString();
+    QVERIFY2(hidden_text.contains(QStringLiteral("Amount: ") + TransactionTableModel::signedAmount(unit, 1, true) + QLatin1Char('\n')), qPrintable(hidden_text));
+    QVERIFY2(hidden_text.contains(QStringLiteral("Type: ####\n")), qPrintable(hidden_text));
+    QString hidden_amount_line;
+    for (const QString& line : hidden_text.split(QLatin1Char('\n'))) {
+        if (line.startsWith(QStringLiteral("Amount: "))) hidden_amount_line = line;
+    }
+    QVERIFY2(!hidden_amount_line.contains(QRegularExpression(QStringLiteral("[0-9+\\-−]"))), qPrintable(hidden_text));
+    QVERIFY2(!hidden_text.contains(QStringLiteral("Mining reward")), qPrintable(hidden_text));
+
+    hide_balance->setChecked(false);
+    const QList<QVariant> shown = own_notification(108 + BLOCKS, rows_before + BLOCKS + 3);
+    QCOMPARE(shown.size(), 3);
+    QCOMPARE(shown.at(1).toString(), QStringLiteral("Quicksilver - Incoming transaction"));
+    const QString shown_text = shown.at(2).toString();
+    QVERIFY2(shown_text.contains(QStringLiteral("Amount: +")), qPrintable(shown_text));
+    QVERIFY2(shown_text.contains(QStringLiteral("Type: Mining reward\n")), qPrintable(shown_text));
 }
 
 void VaultTests::homeLedgerBurstCoalescesColumnFits()
@@ -10001,7 +10817,7 @@ static void SendTransferTheNodeRefused(interfaces::Node& node, const std::string
 
     QSignalSpy messages(&send_dialog, &SendCoinsDialog::message);
     QObject scope;
-    QObject::connect(&send_dialog, &SendCoinsDialog::coinsSent, &scope, [&](const uint256&) { ++shown.coins_sent; });
+    QObject::connect(&send_dialog, &SendCoinsDialog::coinsSent, &scope, [&](const Txid&) { ++shown.coins_sent; });
     QObject::connect(&send_dialog, &SendCoinsDialog::prepareSendConfirmationReadyForTesting, &scope, [&] {
         QTimer::singleShot(0, &scope, [] { QVERIFY(ConfirmOpenSendDialog()); });
     });
@@ -10066,7 +10882,7 @@ static void SendTransferWhoseCommitFails(interfaces::Node& node, const QString& 
 
     QSignalSpy messages(&send_dialog, &SendCoinsDialog::message);
     QObject scope;
-    QObject::connect(&send_dialog, &SendCoinsDialog::coinsSent, &scope, [&](const uint256&) { ++shown.coins_sent; });
+    QObject::connect(&send_dialog, &SendCoinsDialog::coinsSent, &scope, [&](const Txid&) { ++shown.coins_sent; });
     QObject::connect(&send_dialog, &SendCoinsDialog::prepareSendConfirmationReadyForTesting, &scope, [&] {
         shown.panel_shown_at_question = !panel->isHidden();
         shown.status_at_question = status->text();
@@ -10175,22 +10991,22 @@ void VaultTests::transferThroughARefusingNodeSaysSavedNotSent()
     QSignalSpy messages(&sendCoinsDialog, &SendCoinsDialog::message);
     int coins_sent{0};
     QObject scope;
-    QObject::connect(&sendCoinsDialog, &SendCoinsDialog::coinsSent, &scope, [&](const uint256&) { ++coins_sent; });
+    QObject::connect(&sendCoinsDialog, &SendCoinsDialog::coinsSent, &scope, [&](const Txid&) { ++coins_sent; });
 
-    const uint256 parent_txid = SendCoins(*vault, sendCoinsDialog, PKHash(), COIN);
+    const Txid parent_txid = SendCoins(*vault, sendCoinsDialog, PKHash(), COIN);
     if (QTest::currentTestFailed()) return;
     QVERIFY(!parent_txid.IsNull());
     QVERIFY(m_node.context()->chain->isInRelayPool(parent_txid));
     QCOMPARE(coins_sent, 1);
     QCOMPARE(messages.count(), 0);
 
-    const uint256 child_txid = SendCoins(*vault, sendCoinsDialog, PKHash(), COIN);
+    const Txid child_txid = SendCoins(*vault, sendCoinsDialog, PKHash(), COIN);
     if (QTest::currentTestFailed()) return;
     QVERIFY(m_node.context()->chain->isInRelayPool(child_txid));
     QCOMPARE(coins_sent, 2);
     QCOMPARE(messages.count(), 0);
 
-    const uint256 grandchild_txid = SendCoins(*vault, sendCoinsDialog, PKHash(), COIN);
+    const Txid grandchild_txid = SendCoins(*vault, sendCoinsDialog, PKHash(), COIN);
     if (QTest::currentTestFailed()) return;
     QVERIFY(!grandchild_txid.IsNull());
     QVERIFY(!m_node.context()->chain->isInRelayPool(grandchild_txid));
@@ -10306,44 +11122,6 @@ void VaultTests::expiredTransferNoticeWaitsForTheVaultToOpen()
     QSignalSpy reopened_messages(reopened.vaultModel.get(), &VaultModel::message);
     QTest::qWait(50);
     QCOMPARE(reopened_messages.count(), 0);
-}
-
-void VaultTests::agentsPageSaysAKeptSpendIsSavedNotSent()
-{
-    AgentPageFixture f(m_node);
-    f.model->setClientModel(&f.client);
-    auto* cosign = f.get<QPushButton>("agentAllotmentSubmitSignedSpendButton");
-    auto* state = f.get<QLabel>("agentAllotmentCosignState");
-    f.vault->cosign_result = MakeTransactionRef(CMutableTransaction{});
-
-    // Signed 1c, pool full. The label is plain text, so the lead sentence has no bold.
-    // The page has no warning colour: a kept spend shows in its neutral style,
-    // neither the valid one nor the error one.
-    f.vault->cosign_not_accepted_reason = "relaypool full";
-    f.pasteAndReview();
-    cosign->click();
-    QCOMPARE(state->text(),
-             QStringLiteral("Spend saved, not sent yet. This node's relay pool is full, so it did not accept the spend. "
-                            "Your vault will offer it again automatically. "
-                            "A spend carrying more proof of work is more likely to be accepted."));
-    QCOMPARE(state->property("class").toString(), QStringLiteral("policyReviewReady"));
-
-    // Signed 1c, any other reason, in place of %1.
-    f.vault->cosign_not_accepted_reason = "non-final";
-    f.pasteAndReview();
-    cosign->click();
-    QCOMPARE(state->text(),
-             QStringLiteral("Spend saved, not sent yet. This node did not accept it: non-final. "
-                            "Your vault will offer it again automatically."));
-    QCOMPARE(state->property("class").toString(), QStringLiteral("policyReviewReady"));
-
-    // A spend the node accepted still shows its txid as before.
-    f.vault->cosign_not_accepted_reason.reset();
-    f.pasteAndReview();
-    cosign->click();
-    QCOMPARE(state->text(), QString::fromStdString(f.vault->cosign_result->GetHash().ToString()));
-    QCOMPARE(state->property("class").toString(), QStringLiteral("policyReviewValid"));
-    QCOMPARE(f.vault->cosign_calls, 3);
 }
 
 // G1 (slice FN)
@@ -10784,7 +11562,7 @@ void VaultTests::paymentConfirmsAtTheRecommendedTwentyConfirmations()
     // keeps a payment Confirming until then and calls it Confirmed at 20.
     QCOMPARE(TransactionRecord::RecommendedNumConfirmations, 20);
     const auto status_at = [](int depth) {
-        TransactionRecord rec(uint256::ONE, /*_time=*/0, TransactionRecord::RecvWithAddress, /*_address=*/"", /*_debit=*/0, /*_credit=*/1);
+        TransactionRecord rec(Txid::FromUint256(uint256::ONE), /*_time=*/0, TransactionRecord::RecvWithAddress, /*_address=*/"", /*_debit=*/0, /*_credit=*/1);
         interfaces::VaultTxStatus wtx{};
         wtx.block_height = 100;
         wtx.depth_in_main_chain = depth;
@@ -10938,7 +11716,9 @@ void VaultTests::messageChoosersListOnlyKeyHashAddresses()
 
 void VaultTests::agentSaveReceiptsAsksToUnlock()
 {
-    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
+    // F-724 (D7): allotments are witness v2 (slh()) outputs, which the vault refuses to create before the post-quantum fork.
+    // The fork is the first block after these five: from it a coinbase may not pay P2PK (D8).
+    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1", "-testactivationheight=pqfork@106"}}};
     for (int i = 0; i < 5; ++i) test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
     auto loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
     test.m_node.vault_loader = loader.get();
@@ -10955,7 +11735,7 @@ void VaultTests::agentSaveReceiptsAsksToUnlock()
     auto funding = vault::CreateTransaction(*vault, {vault::CRecipient{funding_dest, COIN}}, std::nullopt, vault::CCoinControl{});
     QVERIFY2(funding, util::ErrorString(funding).original.c_str());
     QVERIFY(vault->CommitTransaction(funding->tx, {}, {}));
-    test.CreateAndProcessBlock({CMutableTransaction{*funding->tx}}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+    test.CreateAndProcessBlock({CMutableTransaction{*funding->tx}}, CScript() << OP_RETURN);
     const SecureString passphrase{"receipt unlock"};
     QVERIFY(vault->EncryptVault(passphrase));
     QVERIFY(vault->IsLocked());
@@ -10987,7 +11767,7 @@ void VaultTests::receiveRequestRefusesAnUnparseableAmount()
     std::unique_ptr<const PlatformStyle> style(PlatformStyle::instantiate("other"));
     MiniGUI gui(m_node, style.get());
     gui.initModelForVault(m_node, SetupDescriptorsVault(m_node, test), style.get());
-    ReceiveCoinsDialog receive(style.get());
+    ReceiveCoinsDialog receive;
     receive.setModel(gui.vaultModel.get());
     auto* amount = receive.findChild<QuicksilverAmountField*>("reqAmount");
     auto* edit = amount->findChild<QLineEdit*>();
@@ -11632,7 +12412,7 @@ void VaultTests::receiveRequestMenuActsOnTheRowUnderTheCursor()
     vault->receive_requests = {StoredRequest(1, QStringLiteral("one")), StoredRequest(2, QStringLiteral("two")),
                                StoredRequest(3, QStringLiteral("three"))};
     VaultModel model(std::move(vault), m_node, &options, style.get());
-    ReceiveCoinsDialog page(style.get());
+    ReceiveCoinsDialog page;
     page.setModel(&model);
     page.resize(900, 700);
     page.show();
@@ -11670,6 +12450,118 @@ void VaultTests::receiveRequestMenuActsOnTheRowUnderTheCursor()
     QVERIFY(QMetaObject::invokeMethod(&page, "showMenu", Qt::DirectConnection, Q_ARG(QPoint, below_rows)));
     QCoreApplication::processEvents();
     QVERIFY(!menu_seen);
+}
+
+void VaultTests::hiddenBalanceBlocksReceiveRequestCopyURI()
+{
+    // F-681 S0226-A-05: a request's URI carries its amount, so while Hide
+    // balance is on, Copy URI is off in the Recent requests menu and in the
+    // request dialog, its slots put nothing on the clipboard, and both follow
+    // the toggle while open.
+    std::unique_ptr<const PlatformStyle> style(PlatformStyle::instantiate("other"));
+    OptionsModel options(m_node);
+    bilingual_str error;
+    QVERIFY(options.Init(error));
+    RecentRequestEntry entry;
+    entry.id = 1;
+    entry.date = QDateTime::fromSecsSinceEpoch(1'700'000'001);
+    entry.recipient.address = QStringLiteral("hg1qexample");
+    entry.recipient.label = QStringLiteral("priced");
+    entry.recipient.amount = 5 * COIN;
+    DataStream stored{};
+    stored << entry;
+    auto vault = std::make_unique<PollMarkerVault>();
+    vault->receive_requests = {stored.str()};
+    VaultModel model(std::move(vault), m_node, &options, style.get());
+    ReceiveCoinsDialog page;
+    page.setModel(&model);
+    page.resize(900, 700);
+    page.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&page));
+    auto* view = page.findChild<QTableView*>(QStringLiteral("recentRequestsView"));
+    QVERIFY(view);
+    QCOMPARE(view->model()->rowCount(), 1);
+    const QString uri = GUIUtil::formatQuicksilverURI(entry.recipient);
+    QVERIFY2(uri.contains(QStringLiteral("amount=5")), qPrintable(uri));
+    const QString untouched{QStringLiteral("clipboard before the copy")};
+
+    // Opens the menu on the request and reports whether Copy URI and Copy
+    // amount were enabled; triggers Copy URI when it is.
+    struct MenuState { bool invoked{false}; bool seen{false}; bool uri{false}; bool amount{false}; };
+    const QPoint on_row = view->visualRect(view->model()->index(0, 0)).center();
+    const auto open_menu = [&] {
+        MenuState state;
+        QTimer::singleShot(0, &page, [&] {
+            auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+            if (!menu) return;
+            state.seen = true;
+            QAction* copy_uri{nullptr};
+            for (QAction* action : menu->actions()) {
+                if (action->text() == QStringLiteral("Copy &URI")) {
+                    state.uri = action->isEnabled();
+                    copy_uri = action;
+                }
+                if (action->text() == QStringLiteral("Copy &amount")) state.amount = action->isEnabled();
+            }
+            if (copy_uri && copy_uri->isEnabled()) copy_uri->trigger();
+            menu->close();
+        });
+        state.invoked = QMetaObject::invokeMethod(&page, "showMenu", Qt::DirectConnection, Q_ARG(QPoint, on_row));
+        return state;
+    };
+
+    QApplication::clipboard()->setText(untouched);
+    MenuState shown = open_menu();
+    QVERIFY(shown.invoked);
+    QVERIFY(shown.seen);
+    QVERIFY(shown.uri);
+    QVERIFY(shown.amount);
+    QCOMPARE(QApplication::clipboard()->text(), uri);
+
+    options.setOption(OptionsModel::MaskValues, true);
+    QApplication::clipboard()->setText(untouched);
+    const MenuState hidden = open_menu();
+    QVERIFY(hidden.invoked);
+    QVERIFY(hidden.seen);
+    QVERIFY(!hidden.uri);
+    QVERIFY(!hidden.amount);
+    QCOMPARE(QApplication::clipboard()->text(), untouched);
+    // The slots themselves are no-ops while hidden (the menu row is still set).
+    QVERIFY(QMetaObject::invokeMethod(&page, "copyURI", Qt::DirectConnection));
+    QCOMPARE(QApplication::clipboard()->text(), untouched);
+    QVERIFY(QMetaObject::invokeMethod(&page, "copyAmount", Qt::DirectConnection));
+    QCOMPARE(QApplication::clipboard()->text(), untouched);
+    // Copy address is not an amount and stays.
+    QVERIFY(QMetaObject::invokeMethod(&page, "copyAddress", Qt::DirectConnection));
+    QCOMPARE(QApplication::clipboard()->text(), entry.recipient.address);
+
+    // The request dialog, opened while hidden, follows the toggle both ways.
+    ReceiveRequestDialog dialog;
+    dialog.setModel(&model);
+    dialog.setInfo(entry.recipient);
+    auto* copy_uri_button = dialog.findChild<QPushButton*>(QStringLiteral("btnCopyURI"));
+    auto* copy_address_button = dialog.findChild<QPushButton*>(QStringLiteral("btnCopyAddress"));
+    QVERIFY(copy_uri_button);
+    QVERIFY(copy_address_button);
+    QVERIFY(!copy_uri_button->isEnabled());
+    QVERIFY(copy_address_button->isEnabled());
+    QApplication::clipboard()->setText(untouched);
+    QVERIFY(QMetaObject::invokeMethod(&dialog, "on_btnCopyURI_clicked", Qt::DirectConnection));
+    QCOMPARE(QApplication::clipboard()->text(), untouched);
+
+    options.setOption(OptionsModel::MaskValues, false);
+    QVERIFY(copy_uri_button->isEnabled());
+    copy_uri_button->click();
+    QCOMPARE(QApplication::clipboard()->text(), uri);
+    options.setOption(OptionsModel::MaskValues, true);
+    QVERIFY(!copy_uri_button->isEnabled());
+    options.setOption(OptionsModel::MaskValues, false);
+
+    QApplication::clipboard()->setText(untouched);
+    shown = open_menu();
+    QVERIFY(shown.seen);
+    QVERIFY(shown.uri);
+    QCOMPARE(QApplication::clipboard()->text(), uri);
 }
 
 void VaultTests::thinHeaderSourceIgnoresARemovedStoreOnceATipIsApplied()
@@ -11855,8 +12747,8 @@ void VaultTests::ledgerShowsAllChangeTransaction()
 
 void VaultTests::ledgerSortsFourDigitOutputIndexes()
 {
-    TransactionRecord left(uint256::ONE, 0);
-    TransactionRecord right(uint256::ONE, 0);
+    TransactionRecord left(Txid::FromUint256(uint256::ONE), 0);
+    TransactionRecord right(Txid::FromUint256(uint256::ONE), 0);
     left.idx = 999;
     right.idx = 1000;
     const interfaces::VaultTxStatus status{};
@@ -11892,8 +12784,14 @@ void VaultTests::ledgerProcessesQueuedChangesInOrder()
     auto& ledger = *model.getTransactionTableModel();
     QVERIFY(!mock.transaction_changed_handlers.empty());
     QVERIFY(!mock.progress_handlers.empty());
-    const auto& notify = mock.transaction_changed_handlers.front();
-    const auto& progress = mock.progress_handlers.front();
+    // Every handler hears each change, as with the vault's own signals: the ledger is
+    // not the first to subscribe, since VaultModel subscribes before it builds its models.
+    const auto notify = [&mock](const Txid& txid, ChangeType status) {
+        for (const auto& fn : mock.transaction_changed_handlers) fn(txid, status);
+    };
+    const auto progress = [&mock](const std::string& title, int percent) {
+        for (const auto& fn : mock.progress_handlers) fn(title, percent);
+    };
 
     CMutableTransaction tx;
     tx.vin.emplace_back(Txid::FromUint256(uint256::ONE), 0);
@@ -11907,7 +12805,7 @@ void VaultTests::ledgerProcessesQueuedChangesInOrder()
     entry.txout_address_is_mine = {vault::ISMINE_NO};
     entry.credit = COIN;
     entry.time = 86400;
-    const uint256 hash = entry.tx->GetHash();
+    const Txid hash = entry.tx->GetHash();
     mock.ledger_transactions.emplace(hash, entry);
 
     QStringList events;
@@ -12079,16 +12977,16 @@ void VaultTests::sentTransferIsInHistoryWhenCoinsSentFires()
 
     // The page's own wiring, as VaultView makes it.
     QObject::connect(&mini_gui.sendCoinsDialog, &SendCoinsDialog::coinsSent, &mini_gui.transactionView,
-                     qOverload<const uint256&>(&TransactionView::focusTransaction));
+                     qOverload<const Txid&>(&TransactionView::focusTransaction));
     int coins_sent{0};
     bool row_present_at_signal{false};
     QObject scope;
-    QObject::connect(&mini_gui.sendCoinsDialog, &SendCoinsDialog::coinsSent, &scope, [&](const uint256& txid) {
+    QObject::connect(&mini_gui.sendCoinsDialog, &SendCoinsDialog::coinsSent, &scope, [&](const Txid& txid) {
         ++coins_sent;
         row_present_at_signal = FindTx(*history, txid).isValid();
     });
 
-    const uint256 txid = SendCoins(*vault, mini_gui.sendCoinsDialog, PKHash(), COIN);
+    const Txid txid = SendCoins(*vault, mini_gui.sendCoinsDialog, PKHash(), COIN);
     if (QTest::currentTestFailed()) return;
     QVERIFY(!txid.IsNull());
     QTRY_COMPARE(coins_sent, 1);
@@ -12408,4 +13306,196 @@ void VaultTests::licenceTextIsEscapedBeforeLinking()
         }
     }
     QCOMPARE(links, QStringList{QStringLiteral("https://example.org/a?x=1&y=2")});
+}
+
+namespace {
+//! A sending entry for PollMarkerVault's address book.
+interfaces::VaultAddress SendingEntry(const CTxDestination& dest, const std::string& label)
+{
+    return {dest, vault::ISMINE_NO, vault::AddressPurpose::SEND, label};
+}
+} // namespace
+
+//! S0215-A-03: the model took its address-book snapshot before it subscribed to the
+//! vault's changes, so a write that landed in between (an RPC on another thread) was
+//! in neither, and its row stayed missing until restart.
+void VaultTests::addressBookWriteDuringModelStartIsNotLost()
+{
+    TestChain100Setup test;
+    auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
+    test.m_node.vault_loader = vault_loader.get();
+    ScopedNodeContext scoped_context(m_node, test.m_node);
+    std::unique_ptr<const PlatformStyle> style(PlatformStyle::instantiate("other"));
+    OptionsModel options(m_node);
+    bilingual_str error;
+    QVERIFY(options.Init(error));
+
+    const CTxDestination early{WitnessV0KeyHash(GenerateRandomKey().GetPubKey())};
+    const CTxDestination late{WitnessV0KeyHash(GenerateRandomKey().GetPubKey())};
+    auto vault = std::make_unique<PollMarkerVault>();
+    PollMarkerVault* vault_ptr = vault.get();
+    vault_ptr->address_book.push_back(SendingEntry(early, "early"));
+    vault_ptr->after_address_snapshot = [vault_ptr, late] {
+        // Another thread writes, as an RPC would, after the copy was taken.
+        std::thread writer([vault_ptr, late] {
+            vault_ptr->address_book.push_back(SendingEntry(late, "late"));
+            for (const auto& fn : vault_ptr->address_book_handlers) {
+                fn(late, "late", /*is_mine=*/false, vault::AddressPurpose::SEND, CT_NEW);
+            }
+        });
+        writer.join();
+    };
+    VaultModel model(std::move(vault), m_node, &options, style.get());
+    QApplication::processEvents();
+
+    AddressTableModel* table = model.getAddressTableModel();
+    QVERIFY(table);
+    QStringList rows;
+    for (int row = 0; row < table->rowCount({}); ++row) {
+        rows << table->index(row, AddressTableModel::Label, {}).data(Qt::EditRole).toString();
+    }
+    rows.sort();
+    QCOMPARE(rows, (QStringList{QStringLiteral("early"), QStringLiteral("late")}));
+}
+
+//! S0215-A-04: the address book reported success whatever the vault's write returned.
+//! A failed write now sets VAULT_WRITE_FAILURE and returns failure, and moving a
+//! saved address writes the new entry before it deletes the old one, so a failed
+//! write cannot lose the entry.
+void VaultTests::addressBookWriteFailuresAreReported()
+{
+    TestChain100Setup test;
+    auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
+    test.m_node.vault_loader = vault_loader.get();
+    ScopedNodeContext scoped_context(m_node, test.m_node);
+    std::unique_ptr<const PlatformStyle> style(PlatformStyle::instantiate("other"));
+    OptionsModel options(m_node);
+    bilingual_str error;
+    QVERIFY(options.Init(error));
+
+    const CTxDestination saved{WitnessV0KeyHash(GenerateRandomKey().GetPubKey())};
+    const QString saved_text{QString::fromStdString(EncodeDestination(saved))};
+    const CTxDestination moved{WitnessV0KeyHash(GenerateRandomKey().GetPubKey())};
+    const QString moved_text{QString::fromStdString(EncodeDestination(moved))};
+    const CTxDestination added{WitnessV0KeyHash(GenerateRandomKey().GetPubKey())};
+    const QString added_text{QString::fromStdString(EncodeDestination(added))};
+
+    auto vault = std::make_unique<PollMarkerVault>();
+    PollMarkerVault* vault_ptr = vault.get();
+    vault_ptr->address_book.push_back(SendingEntry(saved, "saved"));
+    VaultModel model(std::move(vault), m_node, &options, style.get());
+    AddressTableModel* table = model.getAddressTableModel();
+    QVERIFY(table);
+    QCOMPARE(table->rowCount({}), 1);
+    const QModelIndex label_index{table->index(0, AddressTableModel::Label, {})};
+    const QModelIndex address_index{table->index(0, AddressTableModel::Address, {})};
+    using Writes = std::vector<std::string>;
+    const std::string set_moved{"set " + moved_text.toStdString()};
+    const std::string del_saved{"del " + saved_text.toStdString()};
+
+    // A new sending address the vault does not save.
+    vault_ptr->set_address_ok = false;
+    QCOMPARE(table->addRow(AddressTableModel::Send, QStringLiteral("added"), added_text, OutputType::BECH32), QString());
+    QCOMPARE(table->getEditStatus(), AddressTableModel::VAULT_WRITE_FAILURE);
+
+    // A label the vault does not save.
+    QVERIFY(!table->setData(label_index, QStringLiteral("renamed"), Qt::EditRole));
+    QCOMPARE(table->getEditStatus(), AddressTableModel::VAULT_WRITE_FAILURE);
+
+    // A moved address whose new entry the vault does not save: the old one is not deleted.
+    vault_ptr->address_book_writes.clear();
+    QVERIFY(!table->setData(address_index, moved_text, Qt::EditRole));
+    QCOMPARE(table->getEditStatus(), AddressTableModel::VAULT_WRITE_FAILURE);
+    QCOMPARE(vault_ptr->address_book_writes, Writes{set_moved});
+
+    // The new entry is saved but the old one is not deleted: reported, new before old.
+    vault_ptr->set_address_ok = true;
+    vault_ptr->del_address_ok = false;
+    vault_ptr->address_book_writes.clear();
+    QVERIFY(!table->setData(address_index, moved_text, Qt::EditRole));
+    QCOMPARE(table->getEditStatus(), AddressTableModel::VAULT_WRITE_FAILURE);
+    QCOMPARE(vault_ptr->address_book_writes, (Writes{set_moved, del_saved}));
+
+    // Both saved: success.
+    vault_ptr->del_address_ok = true;
+    vault_ptr->address_book_writes.clear();
+    QVERIFY(table->setData(address_index, moved_text, Qt::EditRole));
+    QCOMPARE(table->getEditStatus(), AddressTableModel::OK);
+    QCOMPARE(vault_ptr->address_book_writes, (Writes{set_moved, del_saved}));
+
+    // A delete the vault does not make.
+    vault_ptr->del_address_ok = false;
+    QVERIFY(!table->removeRows(0, 1, {}));
+    vault_ptr->del_address_ok = true;
+    QVERIFY(table->removeRows(0, 1, {}));
+
+    // And the successful paths still report OK.
+    QCOMPARE(table->addRow(AddressTableModel::Send, QStringLiteral("added"), added_text, OutputType::BECH32), added_text);
+    QCOMPARE(table->getEditStatus(), AddressTableModel::OK);
+    QVERIFY(table->setData(label_index, QStringLiteral("renamed"), Qt::EditRole));
+    QCOMPARE(table->getEditStatus(), AddressTableModel::OK);
+}
+
+//! S0215-A-04: the dialogs that write the address book say when the vault refused the
+//! write, instead of closing as if it had been saved.
+void VaultTests::addressBookDialogsReportAFailedWrite()
+{
+    TestChain100Setup test;
+    auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
+    test.m_node.vault_loader = vault_loader.get();
+    ScopedNodeContext scoped_context(m_node, test.m_node);
+    std::unique_ptr<const PlatformStyle> style(PlatformStyle::instantiate("other"));
+    OptionsModel options(m_node);
+    bilingual_str error;
+    QVERIFY(options.Init(error));
+
+    const CTxDestination saved{WitnessV0KeyHash(GenerateRandomKey().GetPubKey())};
+    const CTxDestination added{WitnessV0KeyHash(GenerateRandomKey().GetPubKey())};
+    auto vault = std::make_unique<PollMarkerVault>();
+    PollMarkerVault* vault_ptr = vault.get();
+    vault_ptr->address_book.push_back(SendingEntry(saved, "saved"));
+    vault_ptr->set_address_ok = false;
+    vault_ptr->del_address_ok = false;
+    VaultModel model(std::move(vault), m_node, &options, style.get());
+
+    const auto take_box = [](const QString& name) -> QString {
+        QWidget* modal = nullptr;
+        if (!QTest::qWaitFor([&] { return (modal = QApplication::activeModalWidget()) && modal->objectName() == name; }, 1000)) {
+            return QStringLiteral("no box ") + name;
+        }
+        auto* box = qobject_cast<QMessageBox*>(modal);
+        if (!box) return QStringLiteral("not a message box");
+        const QString text{box->text()};
+        box->button(QMessageBox::Ok) ? box->button(QMessageBox::Ok)->click() : box->reject();
+        return text;
+    };
+
+    {
+        EditAddressDialog dialog(EditAddressDialog::NewSendingAddress);
+        dialog.setModel(model.getAddressTableModel());
+        dialog.findChild<QLineEdit*>(QStringLiteral("labelEdit"))->setText(QStringLiteral("added"));
+        dialog.findChild<QValidatedLineEdit*>(QStringLiteral("addressEdit"))->setText(QString::fromStdString(EncodeDestination(added)));
+        dialog.accept();
+        QCOMPARE(take_box(QStringLiteral("editAddressWriteFailed")),
+                 QStringLiteral("The vault could not save this change to the address book."));
+        QVERIFY(dialog.result() != QDialog::Accepted);
+    }
+
+    {
+        AddressBookPage page(style.get(), AddressBookPage::ForEditing, AddressBookPage::SendingTab);
+        page.setModel(model.getAddressTableModel());
+        auto* table_view = page.findChild<QTableView*>(QStringLiteral("tableView"));
+        auto* delete_button = page.findChild<QPushButton*>(QStringLiteral("deleteAddress"));
+        QVERIFY(table_view);
+        QVERIFY(delete_button);
+        QCOMPARE(table_view->model()->rowCount(), 1);
+        table_view->selectRow(0);
+        delete_button->click();
+        QWidget* modal = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((modal = QApplication::activeModalWidget()) && modal->objectName() == QStringLiteral("addressBookDeleteConfirm"), 1000);
+        qobject_cast<QMessageBox*>(modal)->button(QMessageBox::Yes)->click();
+        QCOMPARE(take_box(QStringLiteral("addressBookDeleteFailed")),
+                 QStringLiteral("The vault could not delete the saved address %1.").arg(QString::fromStdString(EncodeDestination(saved))));
+        QCOMPARE(table_view->model()->rowCount(), 1);
+    }
 }

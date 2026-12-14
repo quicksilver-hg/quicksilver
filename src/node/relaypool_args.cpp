@@ -51,8 +51,6 @@ util::Result<void> ApplyArgsManOptions(const ArgsManager& argsman, const CChainP
 
     if (auto hours = argsman.GetIntArg("-relaypoolexpiry")) relaypool_opts.expiry = std::chrono::hours{*hours};
 
-    relaypool_opts.permit_bare_multisig = argsman.GetBoolArg("-permitbaremultisig", DEFAULT_PERMIT_BAREMULTISIG);
-
     if (argsman.GetBoolArg("-datacarrier", DEFAULT_ACCEPT_DATACARRIER)) {
         const int64_t size{argsman.GetIntArg("-datacarriersize", MAX_OP_RETURN_RELAY)};
         if (size < 0 || size > std::numeric_limits<unsigned>::max()) {

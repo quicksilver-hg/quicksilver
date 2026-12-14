@@ -17,6 +17,7 @@
 #include <QAbstractSpinBox>
 #include <QApplication>
 #include <QChar>
+#include <QClipboard>
 #include <QComboBox>
 #include <QDir>
 #include <QFile>
@@ -189,6 +190,64 @@ void UnitsTests::amountFieldKeepsAnIncompleteGroup()
     QCOMPARE(static_cast<int>(FieldState(spin, QStringLiteral("abc"))), static_cast<int>(QValidator::Invalid));
 }
 
+//! F-681 S0248-A-08: a copied amount names its unit, and the amount field
+//! takes it back. Only the field's own unit is taken off; plain parse() stays
+//! strict, so a URI amount with a unit is still refused.
+void UnitsTests::copiedAmountCarriesTheUnitAndPastesBack()
+{
+    const CAmount amount = COIN + COIN / 2;
+    QCOMPARE(QuicksilverUnits::formatForCopy(Unit::HG, amount), QStringLiteral("1.50000000 Hg"));
+    QCOMPARE(QuicksilverUnits::formatForCopy(Unit::HGS, amount), QStringLiteral("150000000 HgS"));
+    QCOMPARE(QuicksilverUnits::formatForCopy(Unit::HG, 1234 * COIN), QStringLiteral("1234.00000000 Hg"));
+
+    CAmount out{0};
+    QVERIFY(QuicksilverUnits::parseWithUnit(Unit::HG, QStringLiteral("1.50000000 Hg"), &out));
+    QCOMPARE(out, amount);
+    out = 0;
+    QVERIFY(QuicksilverUnits::parseWithUnit(Unit::HG, QStringLiteral("1.5Hg"), &out));
+    QCOMPARE(out, amount);
+    out = 0;
+    QVERIFY(QuicksilverUnits::parseWithUnit(Unit::HGS, QStringLiteral("150000000 HgS"), &out));
+    QCOMPARE(out, amount);
+    out = 0;
+    QVERIFY(QuicksilverUnits::parseWithUnit(Unit::HG, QStringLiteral("1.5"), &out));
+    QCOMPARE(out, amount);
+    QVERIFY(!QuicksilverUnits::parseWithUnit(Unit::HG, QStringLiteral("150000000 HgS"), &out));
+    QVERIFY(!QuicksilverUnits::parseWithUnit(Unit::HGS, QStringLiteral("1.50000000 Hg"), &out));
+    QVERIFY(!QuicksilverUnits::parseWithUnit(Unit::HG, QStringLiteral("Hg"), &out));
+    QVERIFY(!QuicksilverUnits::parseWithUnit(Unit::HG, QStringLiteral("1.5 Hg Hg"), &out));
+    QVERIFY(!Parsed(Unit::HG, QStringLiteral("1.5 Hg"), out));
+
+    QuicksilverAmountField field;
+    field.setDisplayUnit(Unit::HG);
+    QAbstractSpinBox* spin = field.findChild<QAbstractSpinBox*>();
+    QVERIFY(spin != nullptr);
+    QLineEdit* edit = spin->findChild<QLineEdit*>();
+    QVERIFY(edit != nullptr);
+    QApplication::clipboard()->setText(QuicksilverUnits::formatForCopy(Unit::HG, amount));
+    edit->paste();
+    QCOMPARE(edit->text(), QStringLiteral("1.50000000 Hg"));
+    bool valid = false;
+    QCOMPARE(field.value(&valid), amount);
+    QVERIFY(valid);
+    // Deleting the name a letter at a time is not blocked.
+    QCOMPARE(static_cast<int>(FieldState(spin, QStringLiteral("1.50000000 H"))), static_cast<int>(QValidator::Intermediate));
+    QCOMPARE(static_cast<int>(FieldState(spin, QStringLiteral("1.50000000 g"))), static_cast<int>(QValidator::Invalid));
+
+    // The other unit's name is not read as this one's.
+    QuicksilverAmountField cinnabar;
+    cinnabar.setDisplayUnit(Unit::HGS);
+    QLineEdit* cinnabar_edit = cinnabar.findChild<QAbstractSpinBox*>()->findChild<QLineEdit*>();
+    QVERIFY(cinnabar_edit != nullptr);
+    cinnabar_edit->setText(QStringLiteral("150000000 Hg"));
+    valid = true;
+    cinnabar.value(&valid);
+    QVERIFY(!valid);
+    cinnabar_edit->setText(QStringLiteral("150000000 HgS"));
+    QCOMPARE(cinnabar.value(&valid), amount);
+    QVERIFY(valid);
+}
+
 void UnitsTests::commaKeyTypesAComma()
 {
     // The field's focus proxy is the spin box, and that box receives the key.
@@ -281,7 +340,7 @@ void UnitsTests::displaySuffixFollowsTheValueWithNoSpace()
     QCOMPARE(masked.trimmed(), QStringLiteral("#") + CinnabarSign());
 }
 
-void UnitsTests::htmlColoursOnlyTheCinnabarSuffix()
+void UnitsTests::htmlColoursTheUnitApartFromTheDigits()
 {
     const CAmount amount = 401238 * COIN + 63847287;
     const QString html = QuicksilverUnits::formatHtmlWithUnit(Unit::HGS, amount);
@@ -299,9 +358,15 @@ void UnitsTests::htmlColoursOnlyTheCinnabarSuffix()
     // The number is uncoloured when that keyword itself follows the number.
     QVERIFY(!html.left(number_at).contains(QStringLiteral("color:")));
     QVERIFY(html.mid(html.indexOf(QStringLiteral("color:"))).contains(CinnabarSign()));
+    // "Hg" takes the secondary text colour, so it stands apart from the digits (S0239-A-07).
     const QString quicksilver = QuicksilverUnits::formatHtmlWithUnit(Unit::HG, amount);
-    QVERIFY(quicksilver.contains(QStringLiteral("401,238.63847287Hg")));
+    const QString muted = QuicksilverStyle::Color(QuicksilverStyle::Token::SilverMuted).name();
+    QVERIFY2(quicksilver.contains(QStringLiteral("401,238.63847287<span style='color:%1;'>Hg</span>").arg(muted)), qPrintable(quicksilver));
+    QVERIFY(!quicksilver.left(quicksilver.indexOf(QStringLiteral("401,238"))).contains(QStringLiteral("color:")));
     QVERIFY(!quicksilver.contains(CinnabarSign()));
+    QVERIFY(!quicksilver.contains(color));
+    // Plain text keeps the bare suffix.
+    QCOMPARE(QuicksilverUnits::formatWithUnit(Unit::HG, amount), QStringLiteral("401,238.63847287Hg"));
 }
 
 void UnitsTests::namesStayTheCodes()
@@ -550,7 +615,8 @@ void UnitsTests::privacyFormattersShowANegativeWithoutAborting()
     QCOMPARE(QuicksilverUnits::formatInlineValueWithPrivacy(Unit::HGS, negative, Style::ALWAYS, false),
              QStringLiteral("-500,000,025"));
     QVERIFY(QuicksilverUnits::formatInlineHtmlWithPrivacy(Unit::HG, negative, Style::ALWAYS, false)
-                .contains(QStringLiteral(">-5.00000025Hg<")));
+                .contains(QStringLiteral(">-5.00000025<span style='color:%1;'>Hg</span><")
+                              .arg(QuicksilverStyle::Color(QuicksilverStyle::Token::SilverMuted).name())));
     // The mask hides the sign along with the digits.
     QCOMPARE(QuicksilverUnits::formatWithPrivacy(Unit::HG, negative, Style::ALWAYS, true).trimmed(),
              QStringLiteral("#.########Hg"));

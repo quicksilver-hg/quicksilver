@@ -14,12 +14,11 @@ import unittest
 
 from .script import (
     CScript,
-    OP_TRUE,
     hash160,
     hash256,
     sha256,
-    taproot_construct,
 )
+from .key import ECKey
 from .util import assert_equal
 from test_framework.script_util import (
     keyhash_to_p2pkh_script,
@@ -32,10 +31,14 @@ from test_framework.segwit_addr import (
 )
 
 
-ADDRESS_SHG1_UNSPENDABLE = 'shg1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq55gtdc'
-ADDRESS_SHG1_UNSPENDABLE_DESCRIPTOR = 'addr(shg1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq55gtdc)#44rkkqf5'
+# A P2WPKH address of the all-zero key hash: no known key spends it. It was the all-zero P2WSH
+# address, which the vault no longer pays and the relay pool no longer takes (F-677).
+ADDRESS_SHG1_UNSPENDABLE = 'shg1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqtsgs9d'
+ADDRESS_SHG1_UNSPENDABLE_DESCRIPTOR = 'addr(shg1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqtsgs9d)#fdg35ja4'
 # Coins sent to this address can be spent with a witness stack of just OP_TRUE
 ADDRESS_SHG1_P2WSH_OP_TRUE = 'shg1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsq4tf2w7'
+# The MiniVault's default address (create_deterministic_address_shg1_p2wpkh)
+DETERMINISTIC_P2WPKH_ADDRESS = 'shg1q8g7nydwvxhjs7r3y6c2t5g46geud9yjk80zlxd'
 
 
 class AddressType(enum.Enum):
@@ -52,20 +55,21 @@ QCKS_BECH32_HRP = "shg"
 QCKS_MAIN_BECH32_HRP = "hg"
 
 
-def create_deterministic_address_shg1_p2tr_op_true(explicit_internal_key=None):
+def create_deterministic_address_shg1_p2wpkh(tag_name=None):
     """
-    Generates a deterministic bech32m address (segwit v1 output) that
-    can be spent with a witness stack of OP_TRUE and the control block
-    with internal public key (script-path spending).
+    Generates a deterministic bech32 P2WPKH address of a fixed test key, the
+    MiniVault's default address. Before the post-quantum fork the relay pool takes
+    only P2PKH, P2WPKH and OP_RETURN outputs (F-677), so the test framework's own
+    coins are P2WPKH; the key is public, so anyone can spend them.
 
-    Returns a tuple with the generated address and the TaprootInfo object.
+    Returns a tuple with the generated address and the ECKey.
     """
-    internal_key = explicit_internal_key or (1).to_bytes(32, 'big')
-    taproot_info = taproot_construct(internal_key, [("only-path", CScript([OP_TRUE]))])
-    address = output_key_to_p2tr(taproot_info.output_pubkey)
-    if explicit_internal_key is None:
-        assert_equal(address, 'shg1p9yfmy5h72durp7zrhlw9lf7jpwjgvwdg0jr0lqmmjtgg83266lqsuyfjlh')
-    return (address, taproot_info)
+    key = ECKey()
+    key.set(hash256(b"MiniVault" + (tag_name or "").encode()), True)
+    address = key_to_p2wpkh(key.get_pubkey().get_bytes())
+    if tag_name is None:
+        assert_equal(address, DETERMINISTIC_P2WPKH_ADDRESS)
+    return (address, key)
 
 
 def byte_to_base58(b, version):
@@ -148,8 +152,6 @@ def output_key_to_p2tr(key, main=False):
     assert len(key) == 32
     return program_to_witness(1, key, main)
 
-def p2a(main=False):
-    return program_to_witness(1, "4e73", main)
 
 def check_key(key):
     if (type(key) is str):

@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -120,6 +121,10 @@ public:
     struct SandboxOptions {
         std::unordered_map<Consensus::DeploymentPos, VersionBitsParameters> version_bits_parameters{};
         std::unordered_map<Consensus::BuriedDeployment, int> activation_heights{};
+        //! Curve I fork height (F-724); unset means the fork never activates.
+        std::optional<int> pq_fork_height{};
+        //! secp256k1 sunset height (F-724); unset means never. Must be above pq_fork_height.
+        std::optional<int> secp_sunset_height{};
         bool fastprune{false};
         bool tx_pow_no_cycle{false};
         //! Tests only: no command-line argument feeds this.

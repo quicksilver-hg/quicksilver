@@ -368,7 +368,8 @@ class BlockchainTest(QuicksilverTestFramework):
         assert_equal(res['transactions'], HEIGHT)
         assert_equal(res['height'], HEIGHT)
         assert_equal(res['txouts'], HEIGHT)
-        assert_equal(res['bogosize'], 16800),
+        # 200 coins of 50 + 22 bytes: the test chain's coinbases pay a P2WPKH script (was P2TR, 34 bytes; F-677).
+        assert_equal(res['bogosize'], 14400),
         assert_equal(res['bestblock'], node.getblockhash(HEIGHT))
         size = res['disk_size']
         assert size > 6400

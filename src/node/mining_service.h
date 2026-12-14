@@ -149,6 +149,9 @@ public:
     //! While set, Start() refuses any payout script ZeroClaimPayoutAllowed rejects.
     void SetZeroClaim(bool zero_claim) { m_zero_claim.store(zero_claim); }
     bool ZeroClaim() const { return m_zero_claim.load(); }
+    //! D8 (F-724): whether a block built on the current tip may no longer pay this script: from the
+    //! post-quantum fork height only witness v2 (slhdsa) and OP_RETURN payouts (see IsAllowedOutputFromPQFork).
+    bool PayoutRefusedForNextBlock(const CScript& payout_script) const;
     //! F-610: whether the worker may mine before any peer has sent headers.
     //! Starts at the chain's default (MineWithoutPeersDefault); init sets it
     //! from -minewithoutpeers before RPC becomes callable.

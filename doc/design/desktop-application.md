@@ -28,7 +28,7 @@
 > listing of this computer's cards. The Qt English translation source
 > catalogs have been regenerated for the launch,
 > consensus, network, mining, backup, send, and agent desktop strings. The Qt
-> vault now has an Agents section with co-signed allotment disclosure, limit inputs,
+> vault now has an Agents section with allotment risk disclosure, limit inputs,
 > vault-backed queued setup records, a funding handoff that prefills the
 > transfer screen with the setup address and remaining requested amount, and
 > derived funding confirmation from spendable outputs at the reserved address
@@ -65,21 +65,19 @@
 > confirmation depths refresh against that thin tip. Header state deliberately
 > does not enable transaction creation by itself: node-free spend-policy inputs
 > and desktop-vault UTXO discovery remain part of the unfinished node-free core.
-> Creating an agent allotment imports a co-signed taproot descriptor,
-> `tr(V,multi_a(2,A,C))`, into the vault: V reclaims alone, and a spend by the
-> agent needs both A and C. The vault database records the acceptance, the
-> requested guardrails and the allotment's funding address. The desktop can
-> confirm when that address is funded and copy a co-sign bundle holding the
+> Creating an agent allotment imports a single-key post-quantum descriptor,
+> `slh(A)`, into the vault: the agent spends with A alone, and the vault keeps a
+> copy of A to reclaim unspent funds. The vault database records the acceptance,
+> the requested guardrails and the allotment's funding address. The desktop can
+> confirm when that address is funded and copy a bundle holding the
 > policy request, the agent's key A, the public descriptor, and the current
 > spendable outputs. The command-line agent decodes that bundle, verifies that A
-> is the descriptor's agent key, checks a proposed spend against the daily
-> guardrail (the vault checks the daily limit again before it co-signs), and signs and proves its half of the spend from bundle funding
+> is the descriptor's key, checks a proposed spend against the funding and daily
+> limits, which only the agent enforces, and signs and proves the whole spend from bundle funding
 > outputs or persisted/in-band payment receipts unless explicit UTXO metadata is
-> supplied. It rotates stored receipts by replacing spent outputs with
+> supplied, then relays it itself. It rotates stored receipts by replacing spent outputs with
 > post-spend change receipts and keeps output-level receipt activity for
-> imports, spent outputs, and change outputs. The desktop reviews the pasted
-> request, co-signs it with C, and broadcasts it through its own consensus node;
-> Stop makes it refuse every later request. Rich payment request metadata is
+> imports, spent outputs, and change outputs. Rich payment request metadata is
 > preserved by the command-line receipt store, the command-line agent can scan a
 > local receipt inbox, and the desktop can locally review payment receipt
 > artifacts, save valid receipts into that local inbox, save current setup
@@ -348,16 +346,17 @@ before send preparation.
 Agents are a section of the vault rather than a separate mode, because they are
 funded from it.
 
-Creating one explains the model before anything is recorded: the agent holds one
-key and this vault holds the other, so the agent cannot spend without this
-vault's signature; Stop makes the vault refuse every later request, though a
-request it has already signed and broadcast still confirms; and spending limits
-are the agent's own check, and the vault also refuses a co-signature over the daily limit. The word *guarantee*
-appears once, negated. Limits are captured as inputs but described as a
-guardrail, so nothing on screen implies enforcement the vault or the protocol
-does not provide. The acceptance checkbox restates that every spend needs the
-vault's co-signature and that the vault must be backed up again, because the
-allotment's keys are new and no earlier backup holds them. See
+Creating one explains the model before anything is recorded: the agent holds the
+allotment's key and spends without this vault, which keeps a copy and can take
+unspent funds back at any time; anyone who takes the agent's key can spend
+everything at the allotment's address, so what the user funds is what is at risk;
+and the agent enforces its own spending limits, which nothing on the chain does.
+The word *guaranteed* appears once, negated. Limits are captured as inputs but
+described as a guardrail, so nothing on screen implies enforcement the vault or
+the protocol does not provide. The acceptance checkbox restates that the agent
+spends without this vault's approval, that everything funded is at risk if the
+agent's computer is compromised, and that the vault must be backed up again,
+because the allotment's key is new and no earlier backup holds it. See
 [agent-client.md](agent-client.md) for the model.
 
 Current Qt status: the Agents page has the explanation above, funding and daily
@@ -365,18 +364,21 @@ guardrail inputs, and the acceptance checkbox. Once the form is complete,
 "Create agent allotment" asks to unlock an encrypted vault, imports the
 allotment's descriptor, records the user's acceptance, requested guardrails and
 funding address in the vault database, and clears the vault's backup-recorded
-state. Each allotment's row shows its funding state and either "Co-signed by
-this vault" or "Stopped". An active allotment can hand off to the normal transfer
+state. Creating one is refused before the post-quantum fork. Each allotment's row
+shows its funding state. An allotment can hand off to the normal transfer
 screen with its funding address and remaining requested amount prefilled; a
-partially funded allotment offers only the shortfall, a fully funded one shows
-completion, and a stopped one offers no funding at all. Funding confirmation
+partially funded allotment offers only the shortfall, and a fully funded one shows
+completion. An allotment made for the removed co-sign flow
+(`tr(V,multi_a(2,A,C))`) still loads; its row says so, offers no funding, bundle or
+receipts, and points to a coin-control send to take its coins back. Funding confirmation
 fails closed to zero when pre-consensus header state is not available for output
 enumeration. Once the address has the requested funding, the row can copy the
-co-sign bundle, save the current funding outputs as receipts into the local
+agent's bundle, save the current funding outputs as receipts into the local
 agent inbox, and copy a `quicksilver-cli scantxoutset start ["addr(...)"] |
 quicksilver-agent ... importrecovery` command for recovering spendable outputs at
-the funding address through a full node. **Stop** asks for confirmation and then
-permanently stops the allotment.
+the funding address through a full node. There is no stop switch: taking the
+allotment back from the agent is a coin-control send of its outputs. Outputs paid
+to an allotment are locked when they arrive, so ordinary sends leave them alone.
 
 The page can paste the inner policy-request artifact back through the
 vault/model boundary to review validated metadata or show validation failures,
@@ -388,18 +390,11 @@ inbox, and copy the matching `quicksilver-agent ... scanreceipts` command for an
 external agent host. The page uses the same genesis-bound scanner as the
 command-line agent and refuses to re-add an output already recorded as spent.
 
-The **Agent spend request** panel takes the agent's `psqt=` request. **Review**
-decodes it and shows the allotment, the input total, each output's address and
-amount, the change back to the allotment, and the anchor's age out of the
-maximum. **Co-sign and broadcast** is enabled only after a successful Review of
-the text still in the box, and only while the consensus node is running. It asks
-to unlock an encrypted vault, has the vault check and co-sign the request, and
-shows the broadcast txid or the vault's refusal verbatim. **Refuse** clears the
-request without signing anything. The desktop does not sign or prove as the
-agent, and it does not relay through agent peers.
+The desktop does not sign, prove or relay for the agent: the agent spends on its
+own.
 
 Authenticated orchestration of a separate or remote agent remains outside v1;
-that workflow continues to use saved artifacts and pasted requests.
+that workflow continues to use saved artifacts and copied commands.
 
 ## Visual treatment
 

@@ -13,6 +13,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <new>
 #include <unordered_map>
 #include <vector>
 
@@ -151,6 +153,17 @@ BOOST_AUTO_TEST_CASE(random_allocations)
         resource.Deallocate(x.ptr, x.bytes, x.alignment);
     }
 
+    PoolResourceTester::CheckAllDataAccountedFor(resource);
+}
+
+// S0082-A-06: a count whose byte size does not fit in size_t is refused, as
+// std::allocator refuses it, instead of wrapping to a small block.
+BOOST_AUTO_TEST_CASE(allocator_refuses_overflowing_count)
+{
+    auto resource = PoolResource<8, 8>();
+    PoolAllocator<uint64_t, 8, 8> alloc{&resource};
+    const size_t wraps_to_eight{std::numeric_limits<size_t>::max() / sizeof(uint64_t) + 2};
+    BOOST_CHECK_THROW(alloc.allocate(wraps_to_eight), std::bad_array_new_length);
     PoolResourceTester::CheckAllDataAccountedFor(resource);
 }
 

@@ -65,7 +65,8 @@ BOOST_FIXTURE_TEST_CASE(tx_relaypool_block_doublespend, Dersig100Setup)
         spends[i].vin[0].prevout.n = 0;
         spends[i].vout.resize(1);
         spends[i].vout[0].nValue = m_coinbase_txns[0]->vout[0].nValue;
-        spends[i].vout[0].scriptPubKey = scriptPubKey;
+        // Distinct outputs make two distinct spends; P2PK is no longer relayed (F-677), so spend 0 pays P2WPKH.
+        spends[i].vout[0].scriptPubKey = GetScriptForDestination(WitnessV0KeyHash(coinbaseKey.GetPubKey()));
         if (i == 1) spends[i].vout[0].scriptPubKey = GetScriptForDestination(PKHash(coinbaseKey.GetPubKey()));
 
         // Sign:
@@ -144,6 +145,10 @@ static void ValidateCheckInputsForAllFlags(const CTransaction &tx, uint32_t fail
 
         // Randomly selects flag combinations
         uint32_t test_flags = (uint32_t) insecure_rand.randrange((SCRIPT_VERIFY_END_MARKER - 1) << 1);
+        // The secp256k1 sunset (F-724) fails every transaction here that verifies a signature, and
+        // only under the flags that make it verify one; failing_flags cannot express that, so it is
+        // left out of the draw and checked directly below (valid_with_witness_tx).
+        test_flags &= ~(uint32_t)SCRIPT_VERIFY_NO_SECP;
 
         // Filter out incompatible flag choices
         if ((test_flags & SCRIPT_VERIFY_CLEANSTACK)) {
@@ -352,6 +357,18 @@ BOOST_FIXTURE_TEST_CASE(checkinputs_test, Dersig100Setup)
 
         // This should be valid under all script flags.
         ValidateCheckInputsForAllFlags(CTransaction(valid_with_witness_tx), 0, true, m_node.chainman->ActiveChainstate().CoinsTip(), m_node.chainman->m_validation_cache);
+
+        // ... except the secp256k1 sunset (F-724), even though it is now cached as valid under the others.
+        {
+            const unsigned int flags{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS};
+            TxValidationState state;
+            PrecomputedTransactionData txdata;
+            BOOST_CHECK(CheckInputScripts(CTransaction(valid_with_witness_tx), state, &m_node.chainman->ActiveChainstate().CoinsTip(), flags, true, true, txdata, m_node.chainman->m_validation_cache, nullptr));
+            TxValidationState state_sunset;
+            PrecomputedTransactionData txdata_sunset;
+            BOOST_CHECK(!CheckInputScripts(CTransaction(valid_with_witness_tx), state_sunset, &m_node.chainman->ActiveChainstate().CoinsTip(), flags | SCRIPT_VERIFY_NO_SECP, true, true, txdata_sunset, m_node.chainman->m_validation_cache, nullptr));
+            BOOST_CHECK(state_sunset.GetRejectReason().find("secp256k1 signatures are not valid after the sunset height") != std::string::npos);
+        }
 
         // Remove the witness, and check that it is now invalid.
         valid_with_witness_tx.vin[0].scriptWitness.SetNull();

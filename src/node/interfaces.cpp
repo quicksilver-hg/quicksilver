@@ -679,7 +679,7 @@ public:
         }
         return false;
     }
-    bool isInRelayPool(const uint256& txid) override
+    bool isInRelayPool(const Txid& txid) override
     {
         if (!m_node.relaypool) return false;
         LOCK(m_node.relaypool->cs);
@@ -695,7 +695,7 @@ public:
         }
         return BroadcastTransaction(m_node, tx, err_string, relay, /*wait_callback=*/false);
     }
-    void getTransactionAncestry(const uint256& txid, size_t& ancestors, size_t& descendants, size_t* ancestorsize) override
+    void getTransactionAncestry(const Txid& txid, size_t& ancestors, size_t& descendants, size_t* ancestorsize) override
     {
         ancestors = descendants = 0;
         if (!m_node.relaypool) return;

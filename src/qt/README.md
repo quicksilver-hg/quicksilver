@@ -55,6 +55,10 @@ Configure with `-DBUILD_GUI=ON`. The desktop executable is `build/bin/quicksilve
 * `quicksilverunits.(h/cpp)`: Quicksilver / cinnabar display and amount handling
 * `guiconstants.h`: UI colors, app name, etc.
 * `guiutil.h`: several helper functions
+* `vaultframe`, `vaultview`, `vaultmodel` and `vaultcontroller`: the vault area. `VaultModel` is the Qt-side interface to one vault; `VaultController` sits between the node, the vault models and the window.
+* `miningmodel.(h/cpp)`: mining status and control, read through `interfaces::Node`
+* `initexecutor.(h/cpp)`: node startup and shutdown, run off the UI thread
+* `rpcconsole.(h/cpp)`: the local RPC console
 
 ## Contribute
 

@@ -399,7 +399,8 @@ class RPCPackagesTest(QuicksilverTestFramework):
         # Relax the restrictions for both and send it; parent gets through as own subpackage
         pkg_result = node.submitpackage(chained_burn_hex, maxburnamount=chained_txns_burn[1]["new_utxo"]["value"])
         assert "error" not in pkg_result["tx-results"][chained_txns_burn[0]["wtxid"]]
-        assert_equal(pkg_result["tx-results"][tx.getwtxid()]["error"], "scriptpubkey")
+        # Before the post-quantum fork every output other than P2PKH, P2WPKH, v2 and OP_RETURN has this reason (F-677).
+        assert_equal(pkg_result["tx-results"][tx.getwtxid()]["error"], "output-type-not-allowed")
         assert_equal(node.getrawrelaypool(), [chained_txns_burn[0]["txid"]])
 
 if __name__ == "__main__":

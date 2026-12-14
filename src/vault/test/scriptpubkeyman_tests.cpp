@@ -10,6 +10,7 @@
 #include <vault/scriptpubkeyman.h>
 #include <vault/vault.h>
 #include <vault/vaultdb.h>
+#include <vault/vaultutil.h>
 #include <vault/test/util.h>
 
 #include <boost/test/unit_test.hpp>
@@ -183,6 +184,23 @@ BOOST_AUTO_TEST_CASE(signing_provider_for_a_mapped_pubkey_that_cannot_be_built_i
         manager->DropCache();
         BOOST_CHECK(manager->GetSigningProvider(pubkey) == nullptr);
     }
+}
+
+// S0198-C-03: a key the descriptor parser refuses is reported with the parser's
+// reason, not as an unexplained std::out_of_range from an empty result.
+BOOST_AUTO_TEST_CASE(generate_descriptor_from_an_unusable_key_says_why)
+{
+    CExtKey master;
+    master.SetSeed(std::array<std::byte, 32>{});
+    // Encodes, but the parser refuses it: a depth-0 key must have child number 0.
+    CExtPubKey refused{master.Neuter()};
+    refused.nChild = 1;
+    BOOST_CHECK_EXCEPTION(GenerateVaultDescriptor(refused, OutputType::BECH32, /*internal=*/false), std::runtime_error,
+                          [](const std::runtime_error& e) { return std::string{e.what()}.starts_with("GenerateVaultDescriptor: "); });
+
+    // Control: the same key, as derived, still yields a descriptor.
+    const VaultDescriptor desc{GenerateVaultDescriptor(master.Neuter(), OutputType::BECH32, /*internal=*/false)};
+    BOOST_CHECK(desc.descriptor);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -6,14 +6,17 @@
 #define QUICKSILVER_AGENT_PEERTRANSPORT_H
 
 #include <net.h>
+#include <uint256.h>
 #include <util/result.h>
 
 #include <chrono>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
+class CBlock;
 class CChainParams;
 
 namespace agent {
@@ -57,6 +60,16 @@ PeerTransactionRelayResult RelayTransactionOnSocket(const Sock& sock,
                                                     const CSerializedNetMsg& tx_payload,
                                                     std::chrono::milliseconds timeout,
                                                     uint64_t nonce);
+
+/** Ask the peer for each block in `hashes`, with witness, a batch at a time, and pass
+ *  each block to `on_block` once its hash is one that was asked for and its merkle
+ *  root commits to exactly its transactions. Fails when a block does not match, the
+ *  peer sends notfound, or `timeout` passes without a message (a node answers a block
+ *  it does not have with silence). */
+util::Result<void> FetchBlocksOnSocket(const Sock& sock,
+                                       const std::vector<uint256>& hashes,
+                                       std::chrono::milliseconds timeout,
+                                       const std::function<void(const CBlock&)>& on_block);
 
 /** Decode the active network's BIP155 fixed-seed blob into usable endpoints.
  *  Throws std::ios_base::failure if the blob is malformed. */

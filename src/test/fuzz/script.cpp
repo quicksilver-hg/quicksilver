@@ -54,11 +54,18 @@ FUZZ_TARGET(script, .init = initialize_script)
     }
 
     TxoutType which_type;
-    bool is_standard_ret = IsStandard(script, std::nullopt, which_type);
+    bool is_standard_ret = IsStandard(script, std::nullopt, which_type, /*pq_active=*/true);
     if (!is_standard_ret) {
         assert(which_type == TxoutType::NONSTANDARD ||
                which_type == TxoutType::NULL_DATA ||
                which_type == TxoutType::MULTISIG);
+    }
+    // Before witness v2 activates (F-724), exactly its outputs lose standardness.
+    {
+        TxoutType which_type_pre_pq;
+        const bool is_standard_pre_pq{IsStandard(script, std::nullopt, which_type_pre_pq, /*pq_active=*/false)};
+        assert(which_type_pre_pq == which_type);
+        assert(is_standard_pre_pq == (is_standard_ret && which_type != TxoutType::WITNESS_V2_SLHDSA));
     }
     if (which_type == TxoutType::NONSTANDARD) {
         assert(!is_standard_ret);
@@ -95,7 +102,6 @@ FUZZ_TARGET(script, .init = initialize_script)
     (void)Solver(script, solutions);
 
     (void)script.HasValidOps();
-    (void)script.IsPayToAnchor();
     (void)script.IsPayToScriptHash();
     (void)script.IsPayToWitnessScriptHash();
     (void)script.IsPushOnly();

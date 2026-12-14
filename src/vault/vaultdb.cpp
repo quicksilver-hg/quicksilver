@@ -12,6 +12,7 @@
 #include <protocol.h>
 #include <script/script.h>
 #include <serialize.h>
+#include <slhdsakey.h>
 #include <support/cleanse.h>
 #include <sync.h>
 #include <util/bip32.h>
@@ -44,8 +45,11 @@ const std::string VERSION{"version"};
 const std::string VAULTDESCRIPTOR{"vaultdescriptor"};
 const std::string VAULTDESCRIPTORCACHE{"vaultdescriptorcache"};
 const std::string VAULTDESCRIPTORLHCACHE{"vaultdescriptorlhcache"};
+const std::string VAULTDESCRIPTORSLHCACHE{"vaultdescriptorslhcache"};
 const std::string VAULTDESCRIPTORCKEY{"vaultdescriptorckey"};
 const std::string VAULTDESCRIPTORKEY{"vaultdescriptorkey"};
+const std::string VAULTDESCRIPTORSLHCKEY{"vaultdescriptorslhckey"};
+const std::string VAULTDESCRIPTORSLHKEY{"vaultdescriptorslhkey"};
 } // namespace DBKeys
 
 //
@@ -79,7 +83,7 @@ bool VaultBatch::WriteTx(const CVaultTx& wtx)
     return WriteIC(std::make_pair(DBKeys::TX, wtx.GetHash()), wtx);
 }
 
-bool VaultBatch::EraseTx(uint256 hash)
+bool VaultBatch::EraseTx(Txid hash)
 {
     return EraseIC(std::make_pair(DBKeys::TX, hash));
 }
@@ -291,6 +295,23 @@ bool VaultBatch::WriteCryptedDescriptorKey(const uint256& desc_id, const CPubKey
     return EraseIC(std::make_pair(DBKeys::VAULTDESCRIPTORKEY, std::make_pair(desc_id, pubkey)));
 }
 
+bool VaultBatch::WriteSLHDSADescriptorKey(const uint256& desc_id, const uint256& pubkey, const CKeyingMaterial& seed)
+{
+    // The same check as WriteDescriptorKey's: a hash of the public key and the seed.
+    CKeyingMaterial to_hash{pubkey.begin(), pubkey.end()};
+    to_hash.insert(to_hash.end(), seed.begin(), seed.end());
+    const uint256 checksum{Hash(to_hash)};
+    return WriteIC(std::make_pair(DBKeys::VAULTDESCRIPTORSLHKEY, std::make_pair(desc_id, pubkey)), std::make_pair(seed, checksum), false);
+}
+
+bool VaultBatch::WriteCryptedSLHDSADescriptorKey(const uint256& desc_id, const uint256& pubkey, const std::vector<unsigned char>& crypted_seed)
+{
+    if (!WriteIC(std::make_pair(DBKeys::VAULTDESCRIPTORSLHCKEY, std::make_pair(desc_id, pubkey)), crypted_seed, false)) {
+        return false;
+    }
+    return EraseIC(std::make_pair(DBKeys::VAULTDESCRIPTORSLHKEY, std::make_pair(desc_id, pubkey)));
+}
+
 bool VaultBatch::WriteDescriptor(const uint256& desc_id, const VaultDescriptor& descriptor)
 {
     return WriteIC(make_pair(DBKeys::VAULTDESCRIPTOR, desc_id), descriptor);
@@ -317,6 +338,11 @@ bool VaultBatch::WriteDescriptorLastHardenedCache(const CExtPubKey& xpub, const 
     return WriteIC(std::make_pair(std::make_pair(DBKeys::VAULTDESCRIPTORLHCACHE, desc_id), key_exp_index), ser_xpub);
 }
 
+bool VaultBatch::WriteDescriptorSLHDSACache(const uint256& pubkey, const uint256& desc_id, uint32_t key_exp_index, uint32_t der_index)
+{
+    return WriteIC(std::make_pair(std::make_pair(DBKeys::VAULTDESCRIPTORSLHCACHE, desc_id), std::make_pair(key_exp_index, der_index)), pubkey);
+}
+
 bool VaultBatch::WriteDescriptorCacheItems(const uint256& desc_id, const DescriptorCache& cache)
 {
     for (const auto& parent_xpub_pair : cache.GetCachedParentExtPubKeys()) {
@@ -334,6 +360,13 @@ bool VaultBatch::WriteDescriptorCacheItems(const uint256& desc_id, const Descrip
     for (const auto& lh_xpub_pair : cache.GetCachedLastHardenedExtPubKeys()) {
         if (!WriteDescriptorLastHardenedCache(lh_xpub_pair.second, desc_id, lh_xpub_pair.first)) {
             return false;
+        }
+    }
+    for (const auto& [key_exp_index, by_index] : cache.GetCachedDerivedSLHDSAPubKeys()) {
+        for (const auto& [der_index, pubkey] : by_index) {
+            if (!WriteDescriptorSLHDSACache(pubkey, desc_id, key_exp_index, der_index)) {
+                return false;
+            }
         }
     }
     return true;
@@ -540,6 +573,23 @@ static DBErrors LoadDescriptorVaultRecords(CVault* pvault, DatabaseBatch& batch,
         });
         result = std::max(result, lh_cache_res.m_result);
 
+        // Get the SLH-DSA public keys derived for this descriptor (F-724)
+        prefix = PrefixStream(DBKeys::VAULTDESCRIPTORSLHCACHE, id);
+        LoadResult slh_cache_res = LoadRecords(pvault, batch, DBKeys::VAULTDESCRIPTORSLHCACHE, prefix,
+            [&id, &cache] (CVault* pvault, DataStream& key, DataStream& value, std::string& err) {
+            uint256 desc_id;
+            uint32_t key_exp_index;
+            uint32_t der_index;
+            key >> desc_id;
+            if (desc_id != id) return DBErrors::CORRUPT;
+            key >> key_exp_index >> der_index;
+            uint256 pubkey;
+            value >> pubkey;
+            cache.CacheDerivedSLHDSAPubKey(key_exp_index, der_index, pubkey);
+            return DBErrors::LOAD_OK;
+        });
+        result = std::max(result, slh_cache_res.m_result);
+
         // Set the cache for this descriptor
         auto spk_man = (DescriptorScriptPubKeyMan*)pvault->GetScriptPubKeyMan(id);
         if (!spk_man) return DBErrors::CORRUPT;
@@ -619,6 +669,55 @@ static DBErrors LoadDescriptorVaultRecords(CVault* pvault, DatabaseBatch& batch,
         });
         result = std::max(result, ckey_res.m_result);
         num_ckeys = ckey_res.m_records;
+
+        // F-724: single SLH-DSA keys, unencrypted (the 48-byte seed) and encrypted
+        prefix = PrefixStream(DBKeys::VAULTDESCRIPTORSLHKEY, id);
+        LoadResult slh_key_res = LoadRecords(pvault, batch, DBKeys::VAULTDESCRIPTORSLHKEY, prefix,
+            [&id, &spk_man] (CVault* pvault, DataStream& key, DataStream& value, std::string& err) {
+            uint256 desc_id;
+            uint256 pubkey;
+            key >> desc_id;
+            assert(desc_id == id);
+            key >> pubkey;
+            CKeyingMaterial seed;
+            uint256 hash;
+            value >> seed;
+            value >> hash;
+            CKeyingMaterial to_hash{pubkey.begin(), pubkey.end()};
+            to_hash.insert(to_hash.end(), seed.begin(), seed.end());
+            if (seed.size() != slhdsa::SEED_SIZE || Hash(to_hash) != hash) {
+                err = "Error reading vault database: SLH-DSA key corrupt";
+                return DBErrors::CORRUPT;
+            }
+            SLHDSAKey slh_key{SLHDSAKey::FromSeed(std::span<const unsigned char, slhdsa::SEED_SIZE>{seed.data(), slhdsa::SEED_SIZE})};
+            if (slh_key.GetPubKey() != pubkey) {
+                err = "Error reading vault database: SLH-DSA key does not match its public key";
+                return DBErrors::CORRUPT;
+            }
+            spk_man->AddSLHDSAKey(slh_key);
+            return DBErrors::LOAD_OK;
+        });
+        result = std::max(result, slh_key_res.m_result);
+        num_keys += slh_key_res.m_records;
+
+        prefix = PrefixStream(DBKeys::VAULTDESCRIPTORSLHCKEY, id);
+        LoadResult slh_ckey_res = LoadRecords(pvault, batch, DBKeys::VAULTDESCRIPTORSLHCKEY, prefix,
+            [&id, &spk_man] (CVault* pvault, DataStream& key, DataStream& value, std::string& err) {
+            uint256 desc_id;
+            uint256 pubkey;
+            key >> desc_id;
+            assert(desc_id == id);
+            key >> pubkey;
+            std::vector<unsigned char> crypted_seed;
+            value >> crypted_seed;
+            if (!spk_man->AddCryptedSLHDSAKey(pubkey, crypted_seed)) {
+                err = "Error reading vault database: SLH-DSA key both encrypted and unencrypted";
+                return DBErrors::CORRUPT;
+            }
+            return DBErrors::LOAD_OK;
+        });
+        result = std::max(result, slh_ckey_res.m_result);
+        num_ckeys += slh_ckey_res.m_records;
 
         return result;
     });
@@ -712,7 +811,7 @@ static DBErrors LoadTxRecords(CVault* pvault, DatabaseBatch& batch) EXCLUSIVE_LO
     LoadResult tx_res = LoadRecords(pvault, batch, DBKeys::TX,
         [] (CVault* pvault, DataStream& key, DataStream& value, std::string& err) EXCLUSIVE_LOCKS_REQUIRED(pvault->cs_vault) {
         DBErrors result = DBErrors::LOAD_OK;
-        uint256 hash;
+        Txid hash;
         key >> hash;
         // LoadToVault call below creates a new CVaultTx that fill_wtx
         // callback fills with transaction metadata.

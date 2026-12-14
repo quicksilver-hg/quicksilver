@@ -168,7 +168,7 @@ void TestAddAddressesToSendBook(interfaces::Node& node)
     AddressBookPage receiving_book{platformStyle.get(), AddressBookPage::ForEditing, AddressBookPage::ReceivingTab};
     receiving_book.setModel(vaultModel.getAddressTableModel());
     QCOMPARE(receiving_book.findChild<QLabel*>(QStringLiteral("labelExplanation"))->text(),
-             QStringLiteral("These are your Quicksilver receiving addresses. Use the 'Generate receiving address' button in the request tab to create new addresses.\nMessage signing is only possible with Base58 addresses."));
+             QStringLiteral("These are your Quicksilver receiving addresses. Use the 'Generate receiving address' button on the Request page to create new addresses.\nMessage signing is only possible with Base58 addresses."));
     // The receiving tab lists the one receiving row and offers no "New" (S0290-B-03).
     QCOMPARE(receiving_book.findChild<QTableView*>("tableView")->model()->rowCount(), 1);
     QVERIFY(receiving_book.findChild<QPushButton*>(QStringLiteral("newAddress"))->isHidden());

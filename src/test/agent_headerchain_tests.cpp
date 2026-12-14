@@ -36,9 +36,10 @@
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <protocol.h>
-#include <psqt.h>
 #include <script/descriptor.h>
 #include <script/sign.h>
+#include <slhdsakey.h>
+#include <random.h>
 #include <util/strencodings.h>
 #include <univalue.h>
 #include <script/interpreter.h>
@@ -114,7 +115,7 @@ struct AgentHeaderChainTestingSetup : public BasicTestingSetup, public GpuCardTa
     AgentHeaderChainTestingSetup()
         : BasicTestingSetup{ChainType::SANDBOX}
     {
-        SetMockTime(Params().GenesisBlock().nTime + 100000);
+        SetMockTime(std::chrono::seconds{Params().GenesisBlock().nTime + 100000});
     }
 
     CBlockHeader NextHeaderFrom(const CBlockIndex& prev, int64_t time = 0, uint256 merkle_root = uint256{},
@@ -203,24 +204,26 @@ std::string AllotmentDescriptorChecksum(const std::string& body)
     return body + "#" + GetDescriptorChecksum(body);
 }
 
-CKey AllotmentFixtureKey(unsigned char value)
+//! A fresh allotment key A, as the vault makes it: 48 random bytes fed to SLH-DSA key generation.
+SLHDSAKey GenerateAgentKey()
 {
-    std::array<unsigned char, 32> bytes{};
-    bytes.back() = value;
-    CKey key;
-    key.Set(bytes.begin(), bytes.end(), true);
-    return key;
+    std::array<unsigned char, slhdsa::SEED_SIZE> seed;
+    GetStrongRandBytes(seed);
+    return SLHDSAKey::FromSeed(seed);
 }
 
-std::string AgentAllotmentDescriptor(const CKey& agent_key)
+//! The bundle's agent_secret_seed: A's 48-byte seed in hex.
+std::string AgentSecret(const SLHDSAKey& agent_key)
 {
-    return AllotmentDescriptorChecksum(strprintf("tr(%s,multi_a(2,%s,%s))",
-        HexStr(XOnlyPubKey(AllotmentFixtureKey(1).GetPubKey())),
-        HexStr(XOnlyPubKey(agent_key.GetPubKey())),
-        HexStr(XOnlyPubKey(AllotmentFixtureKey(2).GetPubKey()))));
+    return HexStr(agent_key.GetSeed());
 }
 
-std::string AgentAllotmentAddress(const CKey& agent_key)
+std::string AgentAllotmentDescriptor(const SLHDSAKey& agent_key)
+{
+    return AllotmentDescriptorChecksum(strprintf("slh(%s)", HexStr(agent_key.GetPubKey())));
+}
+
+std::string AgentAllotmentAddress(const SLHDSAKey& agent_key)
 {
     FlatSigningProvider provider;
     std::string error;
@@ -230,44 +233,36 @@ std::string AgentAllotmentAddress(const CKey& agent_key)
     BOOST_REQUIRE(descs[0]->Expand(0, provider, scripts, provider));
     CTxDestination destination;
     BOOST_REQUIRE(ExtractDestination(scripts[0], destination));
+    BOOST_REQUIRE(std::holds_alternative<WitnessV2SLHDSA>(destination));
     return EncodeDestination(destination);
 }
 
-// Build the canonical maximum script-path witness independently of production's
-// dummy signer: C then A, followed by the only leaf and its control block.
-CTransaction MaximumAllotmentTransaction(const agent::AllotmentSignedSpend& spend)
+//! The agent signed alone: each input carries one SLH-DSA signature by A, and it verifies
+//! under the post-quantum rules against the allotment's script and the input's amount.
+void CheckAgentSigned(const agent::AllotmentSignedSpend& spend, const SLHDSAKey& agent_key)
 {
-    CMutableTransaction maximum{spend.transaction};
-    for (size_t i{0}; i < maximum.vin.size(); ++i) {
-        const auto& input{spend.psqt.inputs[i]};
-        BOOST_REQUIRE_EQUAL(input.m_tap_scripts.size(), 1U);
-        const auto& leaf{*input.m_tap_scripts.begin()};
-        maximum.vin[i].scriptWitness.stack = {
-            std::vector<unsigned char>(65), std::vector<unsigned char>(65),
-            leaf.first.first, *leaf.second.begin()};
-        BOOST_REQUIRE_EQUAL(maximum.vin[i].scriptWitness.stack.size(), 4U);
+    const CScript funding_script{GetScriptForDestination(WitnessV2SLHDSA{agent_key.GetPubKey()})};
+    const CTransaction& tx{spend.transaction};
+    BOOST_REQUIRE_EQUAL(spend.inputs.size(), tx.vin.size());
+    std::vector<CTxOut> spent;
+    for (const auto& input : spend.inputs) spent.emplace_back(input.amount, funding_script);
+    PrecomputedTransactionData txdata;
+    txdata.Init(tx, std::vector<CTxOut>{spent});
+    for (size_t i{0}; i < tx.vin.size(); ++i) {
+        BOOST_CHECK(tx.vin[i].prevout == spend.inputs[i].prevout);
+        BOOST_CHECK(tx.vin[i].scriptSig.empty());
+        BOOST_REQUIRE_EQUAL(tx.vin[i].scriptWitness.stack.size(), 1U);
+        BOOST_CHECK_EQUAL(tx.vin[i].scriptWitness.stack[0].size(), SLHDSA_SIGNATURE_SIZE);
+        ScriptError serror;
+        BOOST_CHECK(VerifyScript(tx.vin[i].scriptSig, funding_script, &tx.vin[i].scriptWitness,
+                                 STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_PQ,
+                                 TransactionSignatureChecker{&tx, static_cast<unsigned int>(i), spent[i].nValue, txdata, MissingDataBehavior::FAIL},
+                                 &serror));
+        BOOST_CHECK_EQUAL(serror, SCRIPT_ERR_OK);
     }
-    return CTransaction{maximum};
 }
 
-void CheckAgentHalf(const agent::AllotmentSignedSpend& spend, const CKey& agent_key)
-{
-    BOOST_REQUIRE(spend.psqt.tx);
-    BOOST_REQUIRE_EQUAL(spend.psqt.inputs.size(), spend.transaction.vin.size());
-    BOOST_CHECK(spend.psqt.tx->GetHash() == spend.transaction.GetHash());
-    for (const auto& input : spend.psqt.inputs) {
-        BOOST_REQUIRE_EQUAL(input.m_tap_script_sigs.size(), 1U);
-        BOOST_CHECK(input.m_tap_script_sigs.begin()->first.first == XOnlyPubKey(agent_key.GetPubKey()));
-        BOOST_CHECK_EQUAL(input.m_tap_script_sigs.begin()->second.size(), 64U);
-        BOOST_CHECK(input.m_tap_key_sig.empty());
-        BOOST_CHECK(input.final_script_sig.empty());
-        BOOST_CHECK(input.final_script_witness.IsNull());
-    }
-    auto partial{spend.psqt};
-    BOOST_CHECK(!FinalizePSQT(partial));
-}
-
-std::string AgentAllotmentBundleJson(const CKey& funding_key,
+std::string AgentAllotmentBundleJson(const SLHDSAKey& funding_key,
                                   CAmount funding_available = COIN,
                                   CAmount daily_limit = COIN / 2,
                                   const std::vector<agent::AllotmentFundingOutputArtifact>& funding_outputs = {})
@@ -298,10 +293,10 @@ std::string AgentAllotmentBundleJson(const CKey& funding_key,
     }
 
     return strprintf(
-        R"({"type":"quicksilver.agent_allotment_cosign_bundle","version":1,"policy_request":%s,"funding_address":"%s","agent_secret_wif":"%s","funding_descriptor":"%s"%s})",
+        R"({"type":"quicksilver.agent_allotment_bundle","version":1,"policy_request":%s,"funding_address":"%s","agent_secret_seed":"%s","funding_descriptor":"%s"%s})",
         policy_request,
         funding_address,
-        EncodeSecret(funding_key),
+        AgentSecret(funding_key),
         AgentAllotmentDescriptor(funding_key),
         funding_outputs_json);
 }
@@ -1818,7 +1813,7 @@ BOOST_AUTO_TEST_CASE(tx_peer_surfaces_received_tx_and_marks_inventory_known)
 {
     agent::TxPeer peer;
     const CTransactionRef transaction{TestTransaction()};
-    const std::vector<CInv> inventory{CInv{MSG_TX, transaction->GetHash()}};
+    const std::vector<CInv> inventory{CInv{MSG_TX, transaction->GetHash().ToUint256()}};
 
     BOOST_REQUIRE(peer.ProcessMessage(agent::MakeTxInvMessage(inventory)).queued_outbound_message);
     BOOST_REQUIRE(peer.PopOutboundMessage().has_value());
@@ -2050,7 +2045,7 @@ BOOST_AUTO_TEST_CASE(tx_peer_announces_local_transaction_and_answers_getdata)
 {
     agent::TxPeer peer;
     const CTransactionRef transaction{TestTransaction()};
-    const CInv announced_inv{MSG_WTX, transaction->GetWitnessHash()};
+    const CInv announced_inv{MSG_WTX, transaction->GetWitnessHash().ToUint256()};
 
     const auto announced{peer.AnnounceTransaction(*transaction)};
 
@@ -2060,7 +2055,7 @@ BOOST_AUTO_TEST_CASE(tx_peer_announces_local_transaction_and_answers_getdata)
     BOOST_CHECK(announced.queued_outbound_message);
     BOOST_REQUIRE_EQUAL(announced.result.announced_inventory.size(), 1U);
     BOOST_CHECK_EQUAL(announced.result.announced_inventory.front().type, MSG_WTX);
-    BOOST_CHECK(announced.result.announced_inventory.front().hash == transaction->GetWitnessHash());
+    BOOST_CHECK(announced.result.announced_inventory.front().hash == transaction->GetWitnessHash().ToUint256());
     BOOST_CHECK_EQUAL(peer.KnownInventoryCount(), 3U);
     BOOST_CHECK_EQUAL(peer.OutboundMessageCount(), 1U);
 
@@ -2071,7 +2066,7 @@ BOOST_AUTO_TEST_CASE(tx_peer_announces_local_transaction_and_answers_getdata)
     BOOST_REQUIRE(decoded_inv.ok());
     BOOST_REQUIRE_EQUAL(decoded_inv.inventory.size(), 1U);
     BOOST_CHECK_EQUAL(decoded_inv.inventory.front().type, MSG_WTX);
-    BOOST_CHECK(decoded_inv.inventory.front().hash == transaction->GetWitnessHash());
+    BOOST_CHECK(decoded_inv.inventory.front().hash == transaction->GetWitnessHash().ToUint256());
 
     const auto sent{peer.ProcessMessage(agent::MakeTxGetDataMessage(std::span{&announced_inv, 1}))};
 
@@ -2144,7 +2139,7 @@ BOOST_AUTO_TEST_CASE(tx_peer_can_send_local_transaction_directly)
     BOOST_CHECK(sent.queued_outbound_message);
     BOOST_REQUIRE_EQUAL(sent.result.served_inventory.size(), 1U);
     BOOST_CHECK_EQUAL(sent.result.served_inventory.front().type, MSG_WTX);
-    BOOST_CHECK(sent.result.served_inventory.front().hash == transaction->GetWitnessHash());
+    BOOST_CHECK(sent.result.served_inventory.front().hash == transaction->GetWitnessHash().ToUint256());
     BOOST_CHECK_EQUAL(peer.KnownInventoryCount(), 3U);
 
     const auto tx_message{peer.PopOutboundMessage()};
@@ -2221,7 +2216,7 @@ BOOST_AUTO_TEST_CASE(agent_peer_dispatches_transaction_messages_to_tx_peer)
     agent::HeaderChain chain{Params().GetConsensus(), Params().GenesisBlock()};
     agent::AgentPeer peer{chain};
     const CTransactionRef transaction{TestTransaction()};
-    const std::vector<CInv> inventory{CInv{MSG_WTX, transaction->GetWitnessHash()}};
+    const std::vector<CInv> inventory{CInv{MSG_WTX, transaction->GetWitnessHash().ToUint256()}};
 
     const auto inv_action{peer.ProcessMessage(agent::MakeTxInvMessage(inventory))};
 
@@ -2242,7 +2237,7 @@ BOOST_AUTO_TEST_CASE(agent_peer_dispatches_transaction_messages_to_tx_peer)
     BOOST_REQUIRE(decoded_getdata.ok());
     BOOST_REQUIRE_EQUAL(decoded_getdata.inventory.size(), 1U);
     BOOST_CHECK_EQUAL(decoded_getdata.inventory.front().type, MSG_WTX);
-    BOOST_CHECK(decoded_getdata.inventory.front().hash == transaction->GetWitnessHash());
+    BOOST_CHECK(decoded_getdata.inventory.front().hash == transaction->GetWitnessHash().ToUint256());
 
     const auto tx_action{peer.ProcessMessage(agent::MakeTxMessage(*transaction))};
 
@@ -2266,7 +2261,7 @@ BOOST_AUTO_TEST_CASE(agent_peer_announces_local_transaction_and_serves_getdata)
     agent::HeaderChain chain{Params().GetConsensus(), Params().GenesisBlock()};
     agent::AgentPeer peer{chain};
     const CTransactionRef transaction{TestTransaction()};
-    const CInv requested_inv{MSG_WTX, transaction->GetWitnessHash()};
+    const CInv requested_inv{MSG_WTX, transaction->GetWitnessHash().ToUint256()};
 
     const auto announced{peer.AnnounceTransaction(*transaction)};
 
@@ -2287,7 +2282,7 @@ BOOST_AUTO_TEST_CASE(agent_peer_announces_local_transaction_and_serves_getdata)
     BOOST_REQUIRE(decoded_inv.ok());
     BOOST_REQUIRE_EQUAL(decoded_inv.inventory.size(), 1U);
     BOOST_CHECK_EQUAL(decoded_inv.inventory.front().type, MSG_WTX);
-    BOOST_CHECK(decoded_inv.inventory.front().hash == transaction->GetWitnessHash());
+    BOOST_CHECK(decoded_inv.inventory.front().hash == transaction->GetWitnessHash().ToUint256());
 
     const auto served{peer.ProcessMessage(agent::MakeTxGetDataMessage(std::span{&requested_inv, 1}))};
 
@@ -2539,9 +2534,9 @@ BOOST_AUTO_TEST_CASE(agent_allotment_policy_decodes_desktop_policy_request)
     BOOST_CHECK_EQUAL(artifact->funding_descriptor, "agent-descriptor");
 }
 
-BOOST_AUTO_TEST_CASE(agent_allotment_policy_decodes_desktop_cosign_bundle)
+BOOST_AUTO_TEST_CASE(agent_allotment_policy_decodes_desktop_bundle)
 {
-    const auto key{GenerateRandomKey()};
+    const SLHDSAKey key{GenerateAgentKey()};
     auto artifact{agent::DecodeAllotmentPolicyBundle(
         AgentAllotmentBundleJson(key, 75 * COIN / 100, COIN / 4),
         Params().GetChainTypeString(), Params().GenesisBlock().GetHash().ToString())};
@@ -2549,7 +2544,8 @@ BOOST_AUTO_TEST_CASE(agent_allotment_policy_decodes_desktop_cosign_bundle)
     BOOST_CHECK_EQUAL(artifact->policy_request.id, "agent-1");
     BOOST_CHECK_EQUAL(artifact->policy_request.label, "test-agent");
     BOOST_CHECK_EQUAL(artifact->funding_address, AgentAllotmentAddress(key));
-    BOOST_CHECK_EQUAL(artifact->agent_secret, EncodeSecret(key));
+    BOOST_CHECK_EQUAL(artifact->agent_secret, AgentSecret(key));
+    BOOST_CHECK_EQUAL(artifact->agent_secret.size(), 2 * slhdsa::SEED_SIZE);
     BOOST_CHECK_EQUAL(artifact->funding_descriptor, AgentAllotmentDescriptor(key));
     BOOST_CHECK_EQUAL(artifact->policy_request.policy.funding_limit, COIN);
     BOOST_CHECK_EQUAL(artifact->policy_request.funding_available, 75 * COIN / 100);
@@ -2569,9 +2565,21 @@ BOOST_AUTO_TEST_CASE(agent_allotment_policy_refuses_pre_0_1_2_key_bundle)
         "This bundle was exported before 0.1.2. Its key can spend the funding outputs alone and cannot be revoked; this agent no longer uses that format. See \"Bundles exported before 0.1.2\" in doc/design/agent-client.md.");
 }
 
+// F-724 (D7): a bundle from the co-sign flow holds key A of tr(V,multi_a(2,A,C)), which cannot
+// spend without the vault's co-signature, and nothing co-signs any more.
+BOOST_AUTO_TEST_CASE(agent_allotment_policy_refuses_cosign_bundle)
+{
+    auto artifact{agent::DecodeAllotmentPolicyBundle(
+        R"({"type":"quicksilver.agent_allotment_cosign_bundle","version":1})",
+        Params().GetChainTypeString(), Params().GenesisBlock().GetHash().ToString())};
+    BOOST_REQUIRE(!artifact);
+    BOOST_CHECK_EQUAL(util::ErrorString(artifact).original,
+        "This bundle was made for the co-sign flow, which is gone: its key cannot spend alone. Create a new allotment in the vault and use its bundle.");
+}
+
 BOOST_AUTO_TEST_CASE(agent_allotment_policy_decodes_bundle_funding_outputs)
 {
-    const CKey funding_key{GenerateRandomKey()};
+    const SLHDSAKey funding_key{GenerateAgentKey()};
     const std::vector<agent::AllotmentFundingOutputArtifact> funding_outputs{
         {
             .txid = Txid::FromUint256(ArithToUint256(21)).ToString(),
@@ -2610,7 +2618,7 @@ BOOST_AUTO_TEST_CASE(agent_allotment_policy_decodes_bundle_funding_outputs)
 
 BOOST_AUTO_TEST_CASE(agent_allotment_policy_decodes_payment_receipt)
 {
-    const CKey funding_key{GenerateRandomKey()};
+    const SLHDSAKey funding_key{GenerateAgentKey()};
     const std::string funding_address{AgentAllotmentAddress(funding_key)};
     const agent::AllotmentFundingOutputArtifact funding_output{
         .txid = Txid::FromUint256(ArithToUint256(51)).ToString(),
@@ -2676,7 +2684,7 @@ BOOST_AUTO_TEST_CASE(agent_allotment_policy_decodes_payment_receipt)
 
 BOOST_AUTO_TEST_CASE(agent_allotment_payment_receipts_round_trip_store)
 {
-    const CKey funding_key{GenerateRandomKey()};
+    const SLHDSAKey funding_key{GenerateAgentKey()};
     const std::string funding_address{AgentAllotmentAddress(funding_key)};
     const std::vector<agent::AllotmentPaymentReceiptArtifact> receipts{
         agent::AllotmentPaymentReceiptArtifact{
@@ -2736,7 +2744,7 @@ BOOST_AUTO_TEST_CASE(agent_allotment_payment_receipts_round_trip_store)
     };
     const fs::path path{HeaderStorePath("allotment-receipts.dat")};
 
-    BOOST_CHECK_EQUAL(agent::AllotmentStoreResultString(agent::SaveAllotmentReceiptStore({.receipts = receipts, .activities = activities}, path, Params().GenesisBlock().GetHash())), "ok");
+    BOOST_CHECK_EQUAL(agent::AllotmentStoreResultString(agent::SaveAllotmentReceiptStore({.receipts = receipts, .activities = activities, .pending = {}}, path, Params().GenesisBlock().GetHash())), "ok");
     auto loaded{agent::LoadAllotmentPaymentReceipts(path, Params().GenesisBlock().GetHash())};
 
     BOOST_REQUIRE(loaded.ok());
@@ -2778,7 +2786,7 @@ BOOST_AUTO_TEST_CASE(agent_allotment_payment_receipts_round_trip_store)
 
 BOOST_AUTO_TEST_CASE(agent_allotment_payment_receipt_directory_scan_is_durable_and_idempotent)
 {
-    const CKey funding_key{GenerateRandomKey()};
+    const SLHDSAKey funding_key{GenerateAgentKey()};
     const std::string funding_address{AgentAllotmentAddress(funding_key)};
     const agent::AllotmentFundingOutputArtifact output{
         .txid = Txid::FromUint256(ArithToUint256(81)).ToString(),
@@ -2874,7 +2882,7 @@ BOOST_AUTO_TEST_CASE(agent_allotment_policy_rejects_wrong_policy_request_metadat
     BOOST_CHECK_EQUAL(util::ErrorString(old_version).original, "Agent allotment policy request version is not supported.");
 
     const std::string bundle{strprintf(
-        R"({"type":"quicksilver.agent_allotment_cosign_bundle","version":1,"policy_request":%s,"funding_address":"wrong-address","agent_secret_wif":"agent-secret","funding_descriptor":"agent-descriptor"})",
+        R"({"type":"quicksilver.agent_allotment_bundle","version":1,"policy_request":%s,"funding_address":"wrong-address","agent_secret_seed":"agent-secret","funding_descriptor":"agent-descriptor"})",
         policy_request)};
     auto wrong_bundle_address{agent::DecodeAllotmentPolicyBundle(bundle, Params().GetChainTypeString(), Params().GenesisBlock().GetHash().ToString())};
     BOOST_CHECK(!wrong_bundle_address);
@@ -2899,11 +2907,11 @@ BOOST_AUTO_TEST_CASE(agent_allotment_field_errors_name_the_document_read)
     BOOST_CHECK_EQUAL(util::ErrorString(bad_request).original, "Agent allotment policy request field 'label' must be a string.");
 
     const std::string bundle{strprintf(
-        R"({"type":"quicksilver.agent_allotment_cosign_bundle","version":1,"policy_request":%s,"funding_address":"agent-address","agent_secret_wif":"","funding_descriptor":"agent-descriptor"})",
+        R"({"type":"quicksilver.agent_allotment_bundle","version":1,"policy_request":%s,"funding_address":"agent-address","agent_secret_seed":"","funding_descriptor":"agent-descriptor"})",
         policy_request)};
     const auto bad_bundle{agent::DecodeAllotmentPolicyBundle(bundle, chain, genesis)};
     BOOST_REQUIRE(!bad_bundle);
-    BOOST_CHECK_EQUAL(util::ErrorString(bad_bundle).original, "Agent allotment policy bundle field 'agent_secret_wif' must not be empty.");
+    BOOST_CHECK_EQUAL(util::ErrorString(bad_bundle).original, "Agent allotment policy bundle field 'agent_secret_seed' must not be empty.");
 
     const std::string receipt{strprintf(
         R"({"type":"quicksilver.agent_payment_receipt","version":1,"chain":"%s","genesis_hash":"%s","funding_address":"agent-address","txid":"%s","vout":0,"amount_cinnabar":"5","received_time":"x"})",
@@ -2960,7 +2968,7 @@ BOOST_AUTO_TEST_CASE(agent_allotment_policy_rejects_invalid_or_unfunded_spends)
 BOOST_AUTO_TEST_CASE(agent_allotment_imports_bundle_and_signs_known_output_spend)
 {
     agent::HeaderChain chain{Params().GetConsensus(), Params().GenesisBlock()};
-    const CKey funding_key{GenerateRandomKey()};
+    const SLHDSAKey funding_key{GenerateAgentKey()};
     auto context{agent::ImportAllotmentBundle(
         AgentAllotmentBundleJson(funding_key),
         Params().GetChainTypeString(),
@@ -2994,11 +3002,12 @@ BOOST_AUTO_TEST_CASE(agent_allotment_imports_bundle_and_signs_known_output_spend
     BOOST_CHECK_EQUAL(signed_spend->change_amount, prevout_value - spend_amount);
     BOOST_CHECK_EQUAL(signed_spend->policy_check.code, agent::AllotmentPolicyResultCode::ALLOWED);
 
-    CheckAgentHalf(*signed_spend, funding_key);
-    BOOST_REQUIRE_EQUAL(context->signing_provider.keys.size(), 1U);
-    BOOST_CHECK(context->signing_provider.keys.contains(funding_key.GetPubKey().GetID()));
-    const auto maximum{MaximumAllotmentTransaction(*signed_spend)};
-    const auto target{GetTxPowTarget(Params().GetConsensus(), &chain.Tip(), maximum)};
+    CheckAgentSigned(*signed_spend, funding_key);
+    BOOST_CHECK(context->signing_provider.keys.empty());
+    BOOST_REQUIRE_EQUAL(context->signing_provider.slh_keys.size(), 1U);
+    BOOST_CHECK(context->signing_provider.slh_keys.contains(funding_key.GetPubKey()));
+    // The agent signs before it proves, so the proof is priced on the complete, signed transaction.
+    const auto target{GetTxPowTarget(Params().GetConsensus(), &chain.Tip(), tx)};
     BOOST_CHECK(signed_spend->proof_target == target);
     BOOST_CHECK(CheckTxProofOfWork(tx, target, chain.Tip().GetBlockHash(), Params().GetConsensus()));
 }
@@ -3044,7 +3053,7 @@ BOOST_AUTO_TEST_CASE(agent_interrupt_handler_restores_the_default_disposition)
 // --- F-153: THE AGENT GRIND MUST BE STOPPABLE ------------------------------
 // ProveAgentSpend passed /*cancel=*/{} to the solver, and its retry loop is
 // UNBOUNDED: every iteration starts a fresh 2^24-attempt budget and it only
-// leaves when a cycle beats the target. So there was no way to stop a signbundle
+// leaves when a cycle beats the target. So there was no way to stop a spend
 // grind at all. Worse than it sounds on POSIX -- the agent installs no signal
 // handler, and gpu_solver puts the solver in its own process group, so Ctrl-C
 // kills the agent and ORPHANS the graphics helper with the card pinned.
@@ -3059,7 +3068,7 @@ BOOST_AUTO_TEST_CASE(agent_allotment_proof_stops_when_cancelled)
     BOOST_REQUIRE(chain.AcceptHeader(anchor_header).accepted());
     const CBlockIndex& anchor{chain.Tip()};
 
-    const CKey funding_key{GenerateRandomKey()};
+    const SLHDSAKey funding_key{GenerateAgentKey()};
     auto context{agent::ImportAllotmentBundle(
         AgentAllotmentBundleJson(funding_key),
         Params().GetChainTypeString(),
@@ -3106,7 +3115,7 @@ BOOST_AUTO_TEST_CASE(agent_allotment_proof_matches_anchor_derived_target)
     const CBlockIndex& anchor{chain.Tip()};
     BOOST_REQUIRE_EQUAL(anchor.m_congestion, 8 * CONGESTION_ONE);
 
-    const CKey funding_key{GenerateRandomKey()};
+    const SLHDSAKey funding_key{GenerateAgentKey()};
     auto context{agent::ImportAllotmentBundle(
         AgentAllotmentBundleJson(funding_key),
         Params().GetChainTypeString(),
@@ -3151,7 +3160,7 @@ BOOST_AUTO_TEST_CASE(agent_allotment_proof_uses_header_sourced_congestion_at_thi
     BOOST_REQUIRE_EQUAL(chain.Tip().m_congestion, CONGESTION_ONE);
     BOOST_REQUIRE_GT(chain.Tip().nHeight, 0);  // past genesis: the case F-51 refused
 
-    const CKey funding_key{GenerateRandomKey()};
+    const SLHDSAKey funding_key{GenerateAgentKey()};
     auto context{agent::ImportAllotmentBundle(
         AgentAllotmentBundleJson(funding_key),
         Params().GetChainTypeString(),
@@ -3187,7 +3196,7 @@ BOOST_AUTO_TEST_CASE(agent_allotment_proof_uses_header_sourced_congestion_at_thi
 BOOST_AUTO_TEST_CASE(agent_allotment_selects_bundle_outputs_and_signs_spend)
 {
     agent::HeaderChain chain{Params().GetConsensus(), Params().GenesisBlock()};
-    const CKey funding_key{GenerateRandomKey()};
+    const SLHDSAKey funding_key{GenerateAgentKey()};
     const std::vector<agent::AllotmentFundingOutputArtifact> funding_outputs{
         {
             .txid = Txid::FromUint256(ArithToUint256(31)).ToString(),
@@ -3228,18 +3237,53 @@ BOOST_AUTO_TEST_CASE(agent_allotment_selects_bundle_outputs_and_signs_spend)
     BOOST_CHECK_EQUAL(tx.vout[0].nValue, spend_amount);
     BOOST_CHECK(tx.vout[1].scriptPubKey == context->funding_script);
 
-    CheckAgentHalf(*signed_spend, funding_key);
-    BOOST_REQUIRE_EQUAL(context->signing_provider.keys.size(), 1U);
-    BOOST_CHECK(context->signing_provider.keys.contains(funding_key.GetPubKey().GetID()));
-    const auto maximum{MaximumAllotmentTransaction(*signed_spend)};
-    const auto target{GetTxPowTarget(Params().GetConsensus(), &chain.Tip(), maximum)};
+    CheckAgentSigned(*signed_spend, funding_key);
+    BOOST_CHECK(context->signing_provider.keys.empty());
+    BOOST_REQUIRE_EQUAL(context->signing_provider.slh_keys.size(), 1U);
+    BOOST_CHECK(context->signing_provider.slh_keys.contains(funding_key.GetPubKey()));
+    // The agent signs before it proves, so the proof is priced on the complete, signed transaction.
+    const auto target{GetTxPowTarget(Params().GetConsensus(), &chain.Tip(), tx)};
     BOOST_CHECK(signed_spend->proof_target == target);
     BOOST_CHECK(CheckTxProofOfWork(tx, target, chain.Tip().GetBlockHash(), Params().GetConsensus()));
 }
 
+BOOST_AUTO_TEST_CASE(agent_allotment_refuses_a_spend_too_large_to_relay)
+{
+    // About 7.9 KB of witness per v2 input: 60 inputs exceed MAX_STANDARD_TX_WEIGHT, so the agent
+    // must refuse before signing rather than build a transaction no node will relay.
+    agent::HeaderChain chain{Params().GetConsensus(), Params().GenesisBlock()};
+    const SLHDSAKey funding_key{GenerateAgentKey()};
+    std::vector<agent::AllotmentFundingOutputArtifact> funding_outputs;
+    for (int i{0}; i < 60; ++i) {
+        funding_outputs.push_back({
+            .txid = Txid::FromUint256(ArithToUint256(1000 + i)).ToString(),
+            .vout = 0,
+            .amount = COIN / 100,
+        });
+    }
+    auto context{agent::ImportAllotmentBundle(
+        AgentAllotmentBundleJson(funding_key, /*funding_available=*/COIN, /*daily_limit=*/COIN, funding_outputs),
+        Params().GetChainTypeString(),
+        Params().GenesisBlock().GetHash().ToString())};
+    BOOST_REQUIRE_MESSAGE(context, util::ErrorString(context).original);
+
+    const CKey destination_key{GenerateRandomKey()};
+    const agent::AllotmentBundleSpendRequest request{
+        .destination = PKHash(destination_key.GetPubKey()),
+        .spend_amount = 60 * (COIN / 100),
+        .spent_today = 0,
+        .prove = false,
+        .anchor = &chain.Tip(),
+    };
+    auto signed_spend{agent::CreateSignedAllotmentSpendFromBundleOutputs(*context, request, Params().GetConsensus())};
+    BOOST_REQUIRE(!signed_spend);
+    BOOST_CHECK_EQUAL(util::ErrorString(signed_spend).original,
+                      "Agent allotment spend needs 60 funding outputs, too many for one transaction to relay. Spend a smaller amount.");
+}
+
 BOOST_AUTO_TEST_CASE(agent_allotment_rejects_insufficient_bundle_outputs)
 {
-    const CKey funding_key{GenerateRandomKey()};
+    const SLHDSAKey funding_key{GenerateAgentKey()};
     const std::vector<agent::AllotmentFundingOutputArtifact> funding_outputs{
         {
             .txid = Txid::FromUint256(ArithToUint256(41)).ToString(),
@@ -3270,7 +3314,7 @@ BOOST_AUTO_TEST_CASE(agent_allotment_rejects_insufficient_bundle_outputs)
 
 BOOST_AUTO_TEST_CASE(agent_allotment_signing_rejects_policy_denied_spend)
 {
-    const CKey funding_key{GenerateRandomKey()};
+    const SLHDSAKey funding_key{GenerateAgentKey()};
     auto context{agent::ImportAllotmentBundle(
         AgentAllotmentBundleJson(funding_key, /*funding_available=*/COIN, /*daily_limit=*/COIN / 4),
         Params().GetChainTypeString(),
@@ -3292,13 +3336,16 @@ BOOST_AUTO_TEST_CASE(agent_allotment_signing_rejects_policy_denied_spend)
     BOOST_CHECK_EQUAL(util::ErrorString(signed_spend).original, "Agent allotment policy rejected spend: daily-limit-exceeded");
 }
 
-BOOST_AUTO_TEST_CASE(agent_allotment_import_rejects_non_cosign_descriptor)
+BOOST_AUTO_TEST_CASE(agent_allotment_import_rejects_non_slh_descriptor)
 {
-    const auto key{GenerateRandomKey()};
-    const auto public_key{HexStr(XOnlyPubKey(key.GetPubKey()))};
-    for (const auto& body : {strprintf("tr(%s)", public_key),
-                            strprintf("tr(%s,multi_a(1,%s,%s))", public_key, public_key,
-                                      HexStr(XOnlyPubKey(AllotmentFixtureKey(2).GetPubKey())))}) {
+    const SLHDSAKey key{GenerateAgentKey()};
+    const auto xonly{HexStr(XOnlyPubKey(GenerateRandomKey().GetPubKey()))};
+    // Anything but the public slh(A) form: Taproot, the retired co-sign shape, and slh() with A's
+    // private seed in it.
+    for (const auto& body : {strprintf("tr(%s)", xonly),
+                             strprintf("tr(%s,multi_a(2,%s,%s))", xonly, HexStr(XOnlyPubKey(GenerateRandomKey().GetPubKey())),
+                                       HexStr(XOnlyPubKey(GenerateRandomKey().GetPubKey()))),
+                             strprintf("slh(%s)", AgentSecret(key))}) {
         UniValue bundle;
         BOOST_REQUIRE(bundle.read(AgentAllotmentBundleJson(key)));
         bundle.pushKV("funding_descriptor", AllotmentDescriptorChecksum(body));
@@ -3307,17 +3354,17 @@ BOOST_AUTO_TEST_CASE(agent_allotment_import_rejects_non_cosign_descriptor)
         bundle.pushKV("policy_request", request);
         auto context{agent::ImportAllotmentBundle(bundle.write(), Params().GetChainTypeString(), Params().GenesisBlock().GetHash().ToString())};
         BOOST_REQUIRE(!context);
-        BOOST_CHECK_EQUAL(util::ErrorString(context).original, "funding_descriptor must be a canonical tr(V,multi_a(2,A,C)) descriptor with distinct public keys");
+        BOOST_CHECK_EQUAL(util::ErrorString(context).original, "funding_descriptor must be a canonical slh(A) descriptor");
     }
 }
 
-BOOST_AUTO_TEST_CASE(agent_allotment_proof_prices_maximum_signed_size)
+BOOST_AUTO_TEST_CASE(agent_allotment_proof_prices_the_signed_size)
 {
     auto consensus{Params().GetConsensus()};
     consensus.nTxWorkCouplingK = 1;
     agent::HeaderChain chain{consensus, Params().GenesisBlock()};
     BOOST_REQUIRE(chain.AcceptHeader(NextHeader(chain, 0, {}, static_cast<uint32_t>(8 * CONGESTION_ONE))).accepted());
-    const auto key{GenerateRandomKey()};
+    const SLHDSAKey key{GenerateAgentKey()};
     auto context{agent::ImportAllotmentBundle(AgentAllotmentBundleJson(key), Params().GetChainTypeString(), Params().GenesisBlock().GetHash().ToString())};
     BOOST_REQUIRE_MESSAGE(context, util::ErrorString(context).original);
     auto spend{agent::CreateSignedAllotmentSpend(*context, {
@@ -3325,50 +3372,48 @@ BOOST_AUTO_TEST_CASE(agent_allotment_proof_prices_maximum_signed_size)
         .prevout_value = COIN, .destination = PKHash(GenerateRandomKey().GetPubKey()),
         .spend_amount = COIN / 4, .prove = true, .anchor = &chain.Tip()}, consensus)};
     BOOST_REQUIRE_MESSAGE(spend, util::ErrorString(spend).original);
-    CheckAgentHalf(*spend, key);
-    const auto maximum{MaximumAllotmentTransaction(*spend)};
-    const auto target{GetTxPowTarget(consensus, &chain.Tip(), maximum)};
-    const auto half_target{GetTxPowTarget(consensus, &chain.Tip(), spend->transaction)};
-    BOOST_REQUIRE_GT(GetSerializeSize(TX_WITH_WITNESS(maximum)), GetSerializeSize(TX_WITH_WITNESS(spend->transaction)));
-    BOOST_REQUIRE(UintToArith256(half_target) > UintToArith256(target));
+    CheckAgentSigned(*spend, key);
+    // The 7,856-byte signature is priced: the same transaction without its witness would owe less work.
+    CMutableTransaction unsigned_tx{spend->transaction};
+    for (auto& input : unsigned_tx.vin) input.scriptWitness.SetNull();
+    const auto target{GetTxPowTarget(consensus, &chain.Tip(), spend->transaction)};
+    const auto unsigned_target{GetTxPowTarget(consensus, &chain.Tip(), CTransaction{unsigned_tx})};
+    BOOST_REQUIRE(UintToArith256(unsigned_target) > UintToArith256(target));
     BOOST_CHECK(spend->proof_target == target);
     BOOST_CHECK(CheckTxProofOfWork(spend->transaction, target, chain.Tip().GetBlockHash(), consensus));
-    BOOST_CHECK(spend->psqt.tx->nCycle == spend->transaction.nCycle);
-    BOOST_CHECK_EQUAL(spend->psqt.tx->nPowNonce, spend->transaction.nPowNonce);
-    BOOST_CHECK_EQUAL(spend->psqt.tx->nAnchorHeight, spend->transaction.nAnchorHeight);
 }
 
 BOOST_AUTO_TEST_CASE(agent_allotment_import_rejects_mismatched_bundle_key)
 {
-    const CKey funding_key{GenerateRandomKey()};
+    const SLHDSAKey funding_key{GenerateAgentKey()};
     std::string bundle{AgentAllotmentBundleJson(funding_key)};
 
-    const CKey wrong_key{GenerateRandomKey()};
-    const std::string agent_secret{EncodeSecret(funding_key)};
+    const SLHDSAKey wrong_key{GenerateAgentKey()};
+    const std::string agent_secret{AgentSecret(funding_key)};
     const size_t secret_pos{bundle.find(agent_secret)};
     BOOST_REQUIRE_NE(secret_pos, std::string::npos);
-    bundle.replace(secret_pos, agent_secret.size(), EncodeSecret(wrong_key));
+    bundle.replace(secret_pos, agent_secret.size(), AgentSecret(wrong_key));
 
     auto context{agent::ImportAllotmentBundle(
         bundle,
         Params().GetChainTypeString(),
         Params().GenesisBlock().GetHash().ToString())};
     BOOST_CHECK(!context);
-    BOOST_CHECK_EQUAL(util::ErrorString(context).original, "agent_secret_wif does not match the descriptor agent key");
-    for (const auto& other_role_key : {AllotmentFixtureKey(1), AllotmentFixtureKey(2)}) {
-        UniValue wrong_role;
-        BOOST_REQUIRE(wrong_role.read(AgentAllotmentBundleJson(funding_key)));
-        wrong_role.pushKV("agent_secret_wif", EncodeSecret(other_role_key));
-        auto imported{agent::ImportAllotmentBundle(wrong_role.write(), Params().GetChainTypeString(), Params().GenesisBlock().GetHash().ToString())};
+    BOOST_CHECK_EQUAL(util::ErrorString(context).original, "agent_secret_seed does not match the descriptor's key");
+    // Not a 48-byte seed in hex: too short, not hex, or a secp256k1 key in the old WIF form.
+    for (const std::string& bad_secret : {agent_secret.substr(2), std::string(2 * slhdsa::SEED_SIZE, 'z'), EncodeSecret(GenerateRandomKey())}) {
+        UniValue wrong_form;
+        BOOST_REQUIRE(wrong_form.read(AgentAllotmentBundleJson(funding_key)));
+        wrong_form.pushKV("agent_secret_seed", bad_secret);
+        auto imported{agent::ImportAllotmentBundle(wrong_form.write(), Params().GetChainTypeString(), Params().GenesisBlock().GetHash().ToString())};
         BOOST_REQUIRE(!imported);
-        BOOST_CHECK_EQUAL(util::ErrorString(imported).original, "agent_secret_wif does not match the descriptor agent key");
+        BOOST_CHECK_EQUAL(util::ErrorString(imported).original, "agent_secret_seed is not a 48-byte SLH-DSA seed in hex");
     }
-
 }
 
 BOOST_AUTO_TEST_CASE(bundle_refuses_duplicate_funding_output)
 {
-    const CKey key{GenerateRandomKey()};
+    const SLHDSAKey key{GenerateAgentKey()};
     const agent::AllotmentFundingOutputArtifact output{
         .txid = Txid::FromUint256(ArithToUint256(91)).ToString(), .vout = 0, .amount = COIN / 2};
     const auto decoded{agent::DecodeAllotmentPolicyBundle(
@@ -3381,7 +3426,7 @@ BOOST_AUTO_TEST_CASE(bundle_refuses_duplicate_funding_output)
 
 BOOST_AUTO_TEST_CASE(bundle_refuses_available_above_limit)
 {
-    const CKey key{GenerateRandomKey()};
+    const SLHDSAKey key{GenerateAgentKey()};
     const auto decoded{agent::DecodeAllotmentPolicyBundle(
         AgentAllotmentBundleJson(key, 2 * COIN), Params().GetChainTypeString(), Params().GenesisBlock().GetHash().ToString())};
     BOOST_CHECK(!decoded);
@@ -3432,7 +3477,7 @@ BOOST_AUTO_TEST_CASE(receipt_store_lock_refuses_a_second_holder)
 
 BOOST_AUTO_TEST_CASE(apply_receipts_refuses_out_of_range_amount)
 {
-    const CKey key{GenerateRandomKey()};
+    const SLHDSAKey key{GenerateAgentKey()};
     auto context{agent::ImportAllotmentBundle(AgentAllotmentBundleJson(key),
         Params().GetChainTypeString(), Params().GenesisBlock().GetHash().ToString())};
     BOOST_REQUIRE(context);
@@ -3449,7 +3494,7 @@ BOOST_AUTO_TEST_CASE(apply_receipts_refuses_out_of_range_amount)
 
 BOOST_AUTO_TEST_CASE(apply_payment_receipts_drops_spent_bundle_outputs)
 {
-    const CKey funding_key{GenerateRandomKey()};
+    const SLHDSAKey funding_key{GenerateAgentKey()};
     const std::string funding_address{AgentAllotmentAddress(funding_key)};
     const agent::AllotmentFundingOutputArtifact original{
         .txid = Txid::FromUint256(ArithToUint256(51)).ToString(),
@@ -3528,7 +3573,7 @@ BOOST_AUTO_TEST_CASE(apply_payment_receipts_drops_spent_bundle_outputs)
 
 BOOST_AUTO_TEST_CASE(apply_payment_receipts_without_spent_filter_keeps_dead_output)
 {
-    const CKey funding_key{GenerateRandomKey()};
+    const SLHDSAKey funding_key{GenerateAgentKey()};
     const agent::AllotmentFundingOutputArtifact original{
         .txid = Txid::FromUint256(ArithToUint256(53)).ToString(),
         .vout = 0,
@@ -3629,6 +3674,291 @@ BOOST_AUTO_TEST_CASE(spent_today_sums_spend_amount_not_consumed_input)
     BOOST_CHECK_EQUAL(*other_address, 0);
 }
 
+// F-662: what spend records instead of consuming its inputs.
+agent::AllotmentPaymentReceiptArtifact PendingTestReceipt(const std::string& funding_address, uint64_t n, uint32_t vout, CAmount amount)
+{
+    return {
+        .chain = Params().GetChainTypeString(),
+        .genesis_hash = Params().GenesisBlock().GetHash().ToString(),
+        .funding_address = funding_address,
+        .funding_output = {.txid = Txid::FromUint256(ArithToUint256(n)).ToString(), .vout = vout, .amount = amount},
+        .received_time = 1000 + static_cast<int64_t>(n),
+        .payment_id = strprintf("payment-%u", n),
+        .label = {},
+        .memo = {},
+        .payer = {},
+    };
+}
+
+agent::AllotmentPendingSpend PendingTestSpend(const std::string& funding_address,
+                                              const agent::AllotmentPaymentReceiptArtifact& input,
+                                              CAmount change_amount,
+                                              int64_t signed_time)
+{
+    return {
+        .txid = Txid::FromUint256(ArithToUint256(900)).ToString(),
+        .funding_address = funding_address,
+        .anchor_height = 10,
+        .signed_time = signed_time,
+        .inputs = {input.funding_output},
+        .change_vout = 1,
+        .change_amount = change_amount,
+    };
+}
+
+BOOST_AUTO_TEST_CASE(receipt_store_keeps_pending_spends_across_restart)
+{
+    const std::string funding_address{"agent-address"};
+    agent::AllotmentReceiptStoreData data;
+    data.receipts.push_back(PendingTestReceipt(funding_address, 901, 0, COIN));
+    data.receipts.push_back(PendingTestReceipt(funding_address, 902, 3, COIN / 3));
+    BOOST_REQUIRE(agent::ReserveAllotmentSpend(data, PendingTestSpend(funding_address, data.receipts[0], COIN / 4, 1'700'000'000)));
+    agent::AllotmentPendingSpend second{PendingTestSpend(funding_address, data.receipts[1], 0, 1'700'000'001)};
+    second.txid = Txid::FromUint256(ArithToUint256(903)).ToString();
+    second.anchor_height = 77;
+    second.change_vout = 0;
+    BOOST_REQUIRE(agent::ReserveAllotmentSpend(data, second));
+
+    const fs::path path{HeaderStorePath("pending_receipts.dat")};
+    BOOST_REQUIRE(agent::SaveAllotmentReceiptStore(data, path, Params().GenesisBlock().GetHash()) == agent::AllotmentStoreResult::OK);
+    const auto loaded{agent::LoadAllotmentPaymentReceipts(path, Params().GenesisBlock().GetHash())};
+    BOOST_REQUIRE_EQUAL(agent::AllotmentStoreResultString(loaded.status), "ok");
+    BOOST_CHECK_EQUAL(loaded.receipts.size(), 2U);
+    BOOST_CHECK(loaded.activities.empty());
+    BOOST_REQUIRE_EQUAL(loaded.pending.size(), 2U);
+    for (size_t i{0}; i < 2; ++i) {
+        const agent::AllotmentPendingSpend& want{data.pending[i]};
+        const agent::AllotmentPendingSpend& got{loaded.pending[i]};
+        BOOST_CHECK_EQUAL(got.txid, want.txid);
+        BOOST_CHECK_EQUAL(got.funding_address, want.funding_address);
+        BOOST_CHECK_EQUAL(got.anchor_height, want.anchor_height);
+        BOOST_CHECK_EQUAL(got.signed_time, want.signed_time);
+        BOOST_REQUIRE_EQUAL(got.inputs.size(), 1U);
+        BOOST_CHECK_EQUAL(got.inputs[0].txid, want.inputs[0].txid);
+        BOOST_CHECK_EQUAL(got.inputs[0].vout, want.inputs[0].vout);
+        BOOST_CHECK_EQUAL(got.inputs[0].amount, want.inputs[0].amount);
+        BOOST_CHECK_EQUAL(got.change_vout, want.change_vout);
+        BOOST_CHECK_EQUAL(got.change_amount, want.change_amount);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(receipt_store_reads_a_version_3_store)
+{
+    // Byte for byte what a 0.1.x agent writes (allotmentstore.cpp at v0.1.0): mainnet
+    // stores are version 3 and must keep loading, with nothing pending.
+    const std::string funding_address{"agent-address"};
+    const agent::AllotmentPaymentReceiptArtifact receipt{PendingTestReceipt(funding_address, 910, 2, COIN / 5)};
+    const agent::AllotmentPaymentReceiptArtifact spent{PendingTestReceipt(funding_address, 911, 0, COIN / 6)};
+    const fs::path path{HeaderStorePath("v3_receipts.dat")};
+    {
+        AutoFile file{fsbridge::fopen(path, "wb")};
+        BOOST_REQUIRE(!file.IsNull());
+        file << uint32_t{0x47525351} << uint32_t{3} << Params().GenesisBlock().GetHash() << uint64_t{1};
+        file << receipt.chain << receipt.genesis_hash << receipt.funding_address << receipt.funding_output.txid
+             << receipt.funding_output.vout << receipt.funding_output.amount << receipt.received_time
+             << receipt.payment_id << receipt.label << receipt.memo << receipt.payer;
+        file << uint64_t{1};
+        file << uint8_t{1} << spent.funding_address << spent.funding_output.txid << spent.funding_output.vout
+             << spent.funding_output.amount << int64_t{1'700'000'000} << std::string{"aa"}
+             << std::string{} << std::string{} << std::string{} << std::string{};
+        BOOST_REQUIRE_EQUAL(file.fclose(), 0);
+    }
+    auto loaded{agent::LoadAllotmentReceiptStore(path, Params().GetChainTypeString(), Params().GenesisBlock().GetHash())};
+    BOOST_REQUIRE_MESSAGE(loaded, util::ErrorString(loaded).original);
+    BOOST_REQUIRE_EQUAL(loaded->receipts.size(), 1U);
+    BOOST_CHECK_EQUAL(loaded->receipts[0].funding_output.txid, receipt.funding_output.txid);
+    BOOST_CHECK_EQUAL(loaded->receipts[0].payment_id, receipt.payment_id);
+    BOOST_REQUIRE_EQUAL(loaded->activities.size(), 1U);
+    BOOST_CHECK_EQUAL(agent::AllotmentReceiptActivityTypeString(loaded->activities[0].type), "spent");
+    BOOST_CHECK(loaded->pending.empty());
+
+    // The next save writes version 4, which an older agent refuses (bad-version)
+    // rather than misreads.
+    BOOST_REQUIRE(agent::SaveAllotmentReceiptStore(*loaded, path, Params().GenesisBlock().GetHash()) == agent::AllotmentStoreResult::OK);
+    AutoFile reread{fsbridge::fopen(path, "rb")};
+    uint32_t magic{0}, version{0};
+    reread >> magic >> version;
+    BOOST_CHECK_EQUAL(version, 4U);
+}
+
+BOOST_AUTO_TEST_CASE(receipt_store_refuses_a_malformed_pending_spend)
+{
+    const std::string funding_address{"agent-address"};
+    const agent::AllotmentPaymentReceiptArtifact input{PendingTestReceipt(funding_address, 920, 0, COIN)};
+    agent::AllotmentReceiptStoreData data;
+    // Change that is not less than the inputs.
+    data.pending.push_back(PendingTestSpend(funding_address, input, COIN, 1'700'000'000));
+    const fs::path path{HeaderStorePath("bad_pending_receipts.dat")};
+    BOOST_CHECK_EQUAL(agent::AllotmentStoreResultString(agent::SaveAllotmentReceiptStore(data, path, Params().GenesisBlock().GetHash())), "bad-pending-spend");
+    BOOST_CHECK(!fs::exists(path));
+    BOOST_CHECK(!agent::ReserveAllotmentSpend(data, PendingTestSpend(funding_address, input, COIN, 1'700'000'000)));
+
+    data.pending.clear();
+    data.pending.push_back(PendingTestSpend(funding_address, input, 0, 1'700'000'000));
+    data.pending.push_back(PendingTestSpend(funding_address, input, 0, 1'700'000'000));
+    BOOST_CHECK_EQUAL(agent::AllotmentStoreResultString(agent::SaveAllotmentReceiptStore(data, path, Params().GenesisBlock().GetHash(), {.max_pending_spends = 1})),
+                      "too-many-pending-spends");
+}
+
+BOOST_AUTO_TEST_CASE(pending_spend_reserves_its_inputs_and_counts_today)
+{
+    const SLHDSAKey funding_key{GenerateAgentKey()};
+    const std::string funding_address{AgentAllotmentAddress(funding_key)};
+    const int64_t now{1'700'000'000};
+    agent::AllotmentReceiptStoreData store;
+    store.receipts.push_back(PendingTestReceipt(funding_address, 930, 0, COIN / 2));
+    store.receipts.push_back(PendingTestReceipt(funding_address, 931, 1, COIN / 4));
+    BOOST_REQUIRE(agent::ReserveAllotmentSpend(store, PendingTestSpend(funding_address, store.receipts[0], COIN / 8, now)));
+
+    // Nothing is consumed: both receipts stay, no activity is recorded.
+    BOOST_CHECK_EQUAL(store.receipts.size(), 2U);
+    BOOST_CHECK(store.activities.empty());
+    // The reserved input counts against today's limit at once: input minus change.
+    auto today{agent::SpentTodayFromStore(store, funding_address, now)};
+    BOOST_REQUIRE_MESSAGE(today, util::ErrorString(today).original);
+    BOOST_CHECK_EQUAL(*today, COIN / 2 - COIN / 8);
+    auto tomorrow{agent::SpentTodayFromStore(store, funding_address, now + agent::SECONDS_PER_UTC_DAY)};
+    BOOST_REQUIRE(tomorrow);
+    BOOST_CHECK_EQUAL(*tomorrow, 0);
+    // A second spend of the same input is refused.
+    agent::AllotmentPendingSpend again{PendingTestSpend(funding_address, store.receipts[0], 0, now)};
+    again.txid = Txid::FromUint256(ArithToUint256(932)).ToString();
+    BOOST_CHECK(!agent::ReserveAllotmentSpend(store, again));
+
+    // Neither the stored receipt nor the desktop's bundle can offer the reserved input.
+    auto context{agent::ImportAllotmentBundle(
+        AgentAllotmentBundleJson(funding_key, /*funding_available=*/COIN / 2, /*daily_limit=*/COIN, {store.receipts[0].funding_output}),
+        Params().GetChainTypeString(),
+        Params().GenesisBlock().GetHash().ToString())};
+    BOOST_REQUIRE_MESSAGE(context, util::ErrorString(context).original);
+    BOOST_REQUIRE(agent::ApplyPaymentReceiptsToBundle(context->bundle, store.receipts, store.activities, store.pending));
+    BOOST_REQUIRE_EQUAL(context->bundle.funding_outputs.size(), 1U);
+    BOOST_CHECK_EQUAL(context->bundle.funding_outputs[0].txid, store.receipts[1].funding_output.txid);
+    BOOST_CHECK_EQUAL(context->bundle.policy_request.funding_available, COIN / 4);
+}
+
+BOOST_AUTO_TEST_CASE(settling_a_pending_spend_records_it_spent_and_its_change)
+{
+    const SLHDSAKey funding_key{GenerateAgentKey()};
+    const std::string funding_address{AgentAllotmentAddress(funding_key)};
+    const int64_t signed_time{1'700'000'000};
+    agent::AllotmentReceiptStoreData store;
+    store.receipts.push_back(PendingTestReceipt(funding_address, 940, 0, COIN / 2));
+    const agent::AllotmentPendingSpend spend{PendingTestSpend(funding_address, store.receipts[0], COIN / 8, signed_time)};
+    BOOST_REQUIRE(agent::ReserveAllotmentSpend(store, spend));
+
+    auto change{agent::SettlePendingSpend(store, spend.txid, Params().GetChainTypeString(), Params().GenesisBlock().GetHash().ToString())};
+    BOOST_REQUIRE_MESSAGE(change, util::ErrorString(change).original);
+    BOOST_REQUIRE(change->has_value());
+    BOOST_CHECK_EQUAL((*change)->funding_output.txid, spend.txid);
+    BOOST_CHECK_EQUAL((*change)->funding_output.vout, 1U);
+    BOOST_CHECK_EQUAL((*change)->funding_output.amount, COIN / 8);
+
+    BOOST_CHECK(store.pending.empty());
+    BOOST_REQUIRE_EQUAL(store.receipts.size(), 1U);
+    BOOST_CHECK_EQUAL(store.receipts[0].funding_output.txid, spend.txid);
+    BOOST_REQUIRE_EQUAL(store.activities.size(), 2U);
+    BOOST_CHECK_EQUAL(agent::AllotmentReceiptActivityTypeString(store.activities[0].type), "spent");
+    BOOST_CHECK_EQUAL(store.activities[0].funding_output.txid, spend.inputs[0].txid);
+    BOOST_CHECK_EQUAL(store.activities[0].payment_id, "payment-940");
+    BOOST_CHECK_EQUAL(store.activities[0].event_time, signed_time);
+    BOOST_CHECK_EQUAL(store.activities[0].related_txid, spend.txid);
+    BOOST_CHECK_EQUAL(agent::AllotmentReceiptActivityTypeString(store.activities[1].type), "change");
+    BOOST_CHECK_EQUAL(store.activities[1].event_time, signed_time);
+    BOOST_CHECK_EQUAL(store.activities[1].related_txid, spend.txid);
+    // Mined later the same day or not, it counts once, on the day it was signed.
+    auto today{agent::SpentTodayFromStore(store, funding_address, signed_time)};
+    BOOST_REQUIRE(today);
+    BOOST_CHECK_EQUAL(*today, COIN / 2 - COIN / 8);
+    BOOST_CHECK(!agent::SettlePendingSpend(store, spend.txid, Params().GetChainTypeString(), Params().GenesisBlock().GetHash().ToString()));
+
+    // The change is now what a bundle can spend.
+    auto context{agent::ImportAllotmentBundle(
+        AgentAllotmentBundleJson(funding_key, /*funding_available=*/COIN / 2, /*daily_limit=*/COIN, {spend.inputs[0]}),
+        Params().GetChainTypeString(),
+        Params().GenesisBlock().GetHash().ToString())};
+    BOOST_REQUIRE_MESSAGE(context, util::ErrorString(context).original);
+    BOOST_REQUIRE(agent::ApplyPaymentReceiptsToBundle(context->bundle, store.receipts, store.activities, store.pending));
+    BOOST_REQUIRE_EQUAL(context->bundle.funding_outputs.size(), 1U);
+    BOOST_CHECK_EQUAL(context->bundle.funding_outputs[0].txid, spend.txid);
+}
+
+BOOST_AUTO_TEST_CASE(settling_keeps_an_imported_change_receipt)
+{
+    // The desktop can write a receipt for the change of an agent spend it saw before the
+    // agent sees it mined; settling keeps that receipt and records CHANGE once.
+    const std::string funding_address{"agent-address"};
+    agent::AllotmentReceiptStoreData store;
+    store.receipts.push_back(PendingTestReceipt(funding_address, 950, 0, COIN / 2));
+    const agent::AllotmentPendingSpend spend{PendingTestSpend(funding_address, store.receipts[0], COIN / 8, 1'700'000'000)};
+    BOOST_REQUIRE(agent::ReserveAllotmentSpend(store, spend));
+    agent::AllotmentPaymentReceiptArtifact imported{PendingTestReceipt(funding_address, 951, 1, COIN / 8)};
+    imported.funding_output.txid = spend.txid;
+    imported.label = "from the desktop";
+    BOOST_REQUIRE(agent::AddAllotmentPaymentReceipts(store, {imported}));
+
+    BOOST_REQUIRE(agent::SettlePendingSpend(store, spend.txid, Params().GetChainTypeString(), Params().GenesisBlock().GetHash().ToString()));
+    BOOST_REQUIRE_EQUAL(store.receipts.size(), 1U);
+    BOOST_CHECK_EQUAL(store.receipts[0].label, "from the desktop");
+    BOOST_REQUIRE_EQUAL(store.activities.size(), 2U);
+    BOOST_CHECK_EQUAL(agent::AllotmentReceiptActivityTypeString(store.activities[1].type), "change");
+    BOOST_CHECK_EQUAL(store.activities[1].label, "from the desktop");
+
+    // A change receipt that disagrees with the spend is refused and nothing changes.
+    agent::AllotmentReceiptStoreData conflicting;
+    conflicting.receipts.push_back(PendingTestReceipt(funding_address, 952, 0, COIN / 2));
+    BOOST_REQUIRE(agent::ReserveAllotmentSpend(conflicting, PendingTestSpend(funding_address, conflicting.receipts[0], COIN / 8, 1'700'000'000)));
+    imported.funding_output.amount = COIN / 7;
+    BOOST_REQUIRE(agent::AddAllotmentPaymentReceipts(conflicting, {imported}));
+    BOOST_CHECK(!agent::SettlePendingSpend(conflicting, spend.txid, Params().GetChainTypeString(), Params().GenesisBlock().GetHash().ToString()));
+    BOOST_CHECK_EQUAL(conflicting.pending.size(), 1U);
+    BOOST_CHECK(conflicting.activities.empty());
+    BOOST_CHECK_EQUAL(conflicting.receipts.size(), 2U);
+}
+
+BOOST_AUTO_TEST_CASE(releasing_a_pending_spend_returns_its_inputs_and_allowance)
+{
+    const std::string funding_address{"agent-address"};
+    const int64_t now{1'700'000'000};
+    agent::AllotmentReceiptStoreData store;
+    store.receipts.push_back(PendingTestReceipt(funding_address, 960, 0, COIN / 2));
+    const agent::AllotmentPendingSpend spend{PendingTestSpend(funding_address, store.receipts[0], 0, now)};
+    BOOST_REQUIRE(agent::ReserveAllotmentSpend(store, spend));
+    BOOST_CHECK_EQUAL(*agent::SpentTodayFromStore(store, funding_address, now), COIN / 2);
+
+    BOOST_CHECK(agent::ReleasePendingSpend(store, spend.txid));
+    BOOST_CHECK(!agent::ReleasePendingSpend(store, spend.txid));
+    BOOST_CHECK(store.pending.empty());
+    BOOST_CHECK(store.activities.empty());
+    BOOST_CHECK_EQUAL(store.receipts.size(), 1U);
+    BOOST_CHECK_EQUAL(*agent::SpentTodayFromStore(store, funding_address, now), 0);
+    // The input can be reserved again.
+    BOOST_CHECK(agent::ReserveAllotmentSpend(store, spend));
+}
+
+BOOST_AUTO_TEST_CASE(pending_spend_window_follows_the_anchor_rule)
+{
+    agent::AllotmentPendingSpend spend{PendingTestSpend("agent-address", PendingTestReceipt("agent-address", 970, 0, COIN), 0, 0)};
+    spend.anchor_height = 10;
+    const int age{20};
+    // A block at height H checks the anchor against its parent (CheckTxAnchor).
+    BOOST_CHECK_EQUAL(agent::PendingSpendFirstHeight(spend), 11);
+    BOOST_CHECK_EQUAL(agent::PendingSpendLastHeight(spend, age), 31);
+    BOOST_CHECK(!agent::PendingSpendExpired(spend, 31, age));
+    BOOST_CHECK(!agent::PendingSpendExpired(spend, 31 + agent::PENDING_SPEND_RELEASE_DEPTH - 1, age));
+    BOOST_CHECK(agent::PendingSpendExpired(spend, 31 + agent::PENDING_SPEND_RELEASE_DEPTH, age));
+}
+
+// F-662: a spend found in a block settles only once that block has
+// PENDING_SPEND_SETTLE_DEPTH confirmations, so a shallower reorg leaves it pending.
+BOOST_AUTO_TEST_CASE(pending_spend_settles_at_its_confirmation_depth)
+{
+    BOOST_CHECK_EQUAL(agent::PENDING_SPEND_SETTLE_DEPTH, 6);
+    // Mined at 40: one confirmation at tip 40, six at tip 45.
+    BOOST_CHECK_EQUAL(agent::PendingSpendSettleHeight(40), 45);
+    BOOST_CHECK_EQUAL(agent::PendingSpendSettleHeight(40) - 40 + 1, agent::PENDING_SPEND_SETTLE_DEPTH);
+}
+
 BOOST_AUTO_TEST_CASE(agent_allotment_passes_the_target_as_the_accept_predicate)
 {
     struct EnvRestore {
@@ -3662,7 +3992,7 @@ BOOST_AUTO_TEST_CASE(agent_allotment_passes_the_target_as_the_accept_predicate)
     BOOST_REQUIRE(chain.AcceptHeader(NextHeader(chain, 0, {}, static_cast<uint32_t>(8 * CONGESTION_ONE))).accepted());
     const CBlockIndex& anchor{chain.Tip()};
 
-    const CKey funding_key{GenerateRandomKey()};
+    const SLHDSAKey funding_key{GenerateAgentKey()};
     auto context{agent::ImportAllotmentBundle(AgentAllotmentBundleJson(funding_key),
                                                Params().GetChainTypeString(),
                                                Params().GenesisBlock().GetHash().ToString())};
@@ -3806,7 +4136,7 @@ BOOST_AUTO_TEST_CASE(agent_allotment_e28_spend_without_opt_in_names_the_missing_
     const CBlockHeader anchor_header{NextHeader(chain)};
     BOOST_REQUIRE(chain.AcceptHeader(anchor_header).accepted());
 
-    const CKey funding_key{GenerateRandomKey()};
+    const SLHDSAKey funding_key{GenerateAgentKey()};
     auto context{agent::ImportAllotmentBundle(
         AgentAllotmentBundleJson(funding_key),
         Params().GetChainTypeString(),

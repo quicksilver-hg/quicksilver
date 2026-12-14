@@ -66,6 +66,8 @@ private Q_SLOTS:
     void cpuFallbackWarningPreferencePersists();
     void allowCpuBlockMiningPersistsWithoutRestart();
     void hardwareTabFitsAtTheOpeningSize();
+    void optionsHardwareTabFitsAtDefaultSize();
+    void optionsDialogStaysOnScreenWhenItGrows();
     void graphicsSettingsOpenOnTheHardwareTab();
     void mainTabMatchesCardSurface();
     void documentModeStripHasNoLightBase();

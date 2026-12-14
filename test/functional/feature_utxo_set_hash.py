@@ -69,8 +69,10 @@ class UTXOSetHashTest(QuicksilverTestFramework):
         assert_equal(finalized[::-1].hex(), node_muhash)
 
         self.log.info("Test deterministic UTXO set hash results")
-        assert_equal(node.gettxoutsetinfo()['muhash'], "f50af2bb33b6d99515d1cd13bb4ed8cefeeaafa4fa10c56589c390aa9141c792")
-        assert_equal(node.gettxoutsetinfo("muhash")['muhash'], "f50af2bb33b6d99515d1cd13bb4ed8cefeeaafa4fa10c56589c390aa9141c792")
+        # The MiniVault coins pay a P2WPKH script and spend it with a signature (was an unsigned
+        # P2TR spend; F-677), which changed the hash.
+        assert_equal(node.gettxoutsetinfo()['muhash'], "efc0ed82031855b224c26ec5e21567fc9c8c2434f7305534bc7181b73cbda1e8")
+        assert_equal(node.gettxoutsetinfo("muhash")['muhash'], "efc0ed82031855b224c26ec5e21567fc9c8c2434f7305534bc7181b73cbda1e8")
 
     def run_test(self):
         self.test_muhash_implementation()

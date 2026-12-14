@@ -468,7 +468,7 @@ void MinerTestingSetup::TestBasicMining(const CScript& scriptPubKey, const std::
     LOCK(tx_relaypool.cs);
 
     // non-final txs in relaypool
-    SetMockTime(m_node.chainman->ActiveChain().Tip()->GetMedianTimePast() + 1);
+    SetMockTime(std::chrono::seconds{m_node.chainman->ActiveChain().Tip()->GetMedianTimePast() + 1});
     const int flags{LOCKTIME_VERIFY_SEQUENCE};
     // height map
     std::vector<int> prevheights;
@@ -592,7 +592,7 @@ void MinerTestingSetup::TestBasicMining(const CScript& scriptPubKey, const std::
         next->BuildSkip();
         m_node.chainman->ActiveChain().SetTip(*next);
     }
-    SetMockTime(m_node.chainman->ActiveChain().Tip()->GetMedianTimePast() + 1);
+    SetMockTime(std::chrono::seconds{m_node.chainman->ActiveChain().Tip()->GetMedianTimePast() + 1});
 
     block_template = mining->createNewBlock(options);
     BOOST_REQUIRE(block_template);
@@ -746,12 +746,12 @@ BOOST_AUTO_TEST_CASE(CreateNewBlock_validity)
     TestBasicMining(scriptPubKey, txFirst, baseheight);
 
     m_node.chainman->ActiveChain().Tip()->nHeight--;
-    SetMockTime(0);
+    SetMockTime(std::chrono::seconds{0});
 
     TestNoPackageBoost(scriptPubKey, txFirst);
 
     m_node.chainman->ActiveChain().Tip()->nHeight--;
-    SetMockTime(0);
+    SetMockTime(std::chrono::seconds{0});
 
     TestSurplusWorkMining(scriptPubKey, txFirst);
 }

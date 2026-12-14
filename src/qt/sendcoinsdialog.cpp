@@ -11,7 +11,6 @@
 #include <qt/addresstablemodel.h>
 #include <qt/benchpanel.h>
 #include <qt/quicksilverunits.h>
-#include <qt/clientmodel.h>
 #include <qt/coincontroldialog.h>
 #include <qt/guiutil.h>
 #include <qt/gpusituation.h>
@@ -232,6 +231,7 @@ SendCoinsDialog::SendCoinsDialog(const PlatformStyle *_platformStyle, QWidget *p
     ui->labelCoinControlQuantity->addAction(clipboardQuantityAction);
     ui->labelCoinControlAmount->addAction(clipboardAmountAction);
     ui->labelCoinControlChange->addAction(clipboardChangeAction);
+    m_copy_amount_actions = {clipboardAmountAction, clipboardChangeAction};
 
     GUIUtil::ExceptionSafeConnect(ui->sendButton, &QPushButton::clicked, this, &SendCoinsDialog::sendButtonClicked);
     connect(ui->sendWorkCancelButton, &QPushButton::clicked, this, &SendCoinsDialog::cancelSendWork);
@@ -239,14 +239,20 @@ SendCoinsDialog::SendCoinsDialog(const PlatformStyle *_platformStyle, QWidget *p
     m_send_work_update_timer.setInterval(1000);
 }
 
-void SendCoinsDialog::setClientModel(ClientModel *_clientModel)
+bool SendCoinsDialog::valuesHidden() const
 {
-    this->clientModel = _clientModel;
+    return model && model->getOptionsModel() && model->getOptionsModel()->getMaskValues();
+}
+
+void SendCoinsDialog::applyHiddenValues()
+{
+    for (QAction* action : m_copy_amount_actions) action->setEnabled(!valuesHidden());
 }
 
 void SendCoinsDialog::setModel(VaultModel *_model)
 {
     this->model = _model;
+    applyHiddenValues();
     updateSendWorkDisclosure();
 
     if(_model && _model->getOptionsModel())
@@ -264,6 +270,8 @@ void SendCoinsDialog::setModel(VaultModel *_model)
         connect(_model, &VaultModel::balanceChanged, this, &SendCoinsDialog::setBalance);
         connect(_model->getOptionsModel(), &OptionsModel::displayUnitChanged, this, &SendCoinsDialog::refreshBalance);
         refreshBalance();
+
+        connect(_model->getOptionsModel(), &OptionsModel::maskValuesChanged, this, &SendCoinsDialog::applyHiddenValues);
 
         // Coin Control
         connect(_model->getOptionsModel(), &OptionsModel::displayUnitChanged, this, &SendCoinsDialog::coinControlUpdateLabels);
@@ -320,6 +328,7 @@ bool SendCoinsDialog::prepareTransactionForAsync(std::unique_ptr<VaultModelTrans
     QList<SendCoinsRecipient> recipients;
     bool valid = true;
     bool non_positive_amount = false;
+    bool not_post_quantum = false;
 
     for (int i = 0; i < ui->entries->count(); ++i) {
         auto* entry = qobject_cast<SendCoinsEntry*>(ui->entries->itemAt(i)->widget());
@@ -329,6 +338,9 @@ bool SendCoinsDialog::prepareTransactionForAsync(std::unique_ptr<VaultModelTrans
         // amount through the same status/message path as the worker.
         if (model->validateAddress(recipient.address) && recipient.amount <= 0) {
             non_positive_amount = true;
+        }
+        if (model->addressRefusedFromFork(recipient.address)) {
+            not_post_quantum = true;
         }
         if (entry->validate()) {
             recipients.append(recipient);
@@ -345,6 +357,7 @@ bool SendCoinsDialog::prepareTransactionForAsync(std::unique_ptr<VaultModelTrans
         return false;
     };
     if (non_positive_amount) return refuse(VaultModel::InvalidAmount);
+    if (not_post_quantum) return refuse(VaultModel::AddressNotPostQuantum);
     if (!valid || recipients.isEmpty()) return false;
 
     QSet<QString> addresses;
@@ -428,7 +441,7 @@ bool SendCoinsDialog::PrepareSendText(QString& question_string, QString& informa
         question_string.append(tr("Please, review your transaction."));
     }
     question_string.append("<br /><br />");
-    question_string.append(tr("Sending uses proof-of-work. Nothing is deducted from the amount; the full amount arrives after this desktop solves the required work."));
+    question_string.append(tr("Sending uses proof-of-work, which this desktop has already solved. Nothing is deducted from the amount; the full amount arrives."));
     if (m_current_transaction->getWtx() && model->vault().spendsUnconfirmedChange(*m_current_transaction->getWtx())) {
         question_string.append("<br /><br />");
         question_string.append(tr("This transfer spends change from an earlier transfer that has not confirmed yet. If that transfer is dropped, this one fails too and its work is lost. To avoid this, wait for the earlier transfer to confirm."));
@@ -1185,6 +1198,10 @@ void SendCoinsDialog::processSendCoinsReturn(const VaultModel::SendCoinsReturn &
     case VaultModel::DuplicateAddress:
         msgParams.first = tr("Duplicate address found: addresses should only be used once each.");
         break;
+    case VaultModel::AddressNotPostQuantum:
+        msgParams.first = tr("Only slhdsa addresses are accepted.");
+        msgParams.second = CClientUIInterface::MSG_ERROR;
+        break;
     case VaultModel::VaultSyncUnavailable:
         msgParams.first = tr("Transfer is waiting for vault header sync. Start consensus or wait for the thin header source before sending.");
         break;
@@ -1272,17 +1289,19 @@ void SendCoinsDialog::coinControlClipboardQuantity()
 // Coin Control: copy label "Amount" to clipboard
 void SendCoinsDialog::coinControlClipboardAmount()
 {
+    if (valuesHidden()) return;
     const auto unit = model && model->getOptionsModel() ? model->getOptionsModel()->getDisplayUnit() : QuicksilverUnit::HGS;
     const CAmount amount = static_cast<CAmount>(ui->labelCoinControlAmount->property(CoinControlDialog::kRawAmountProperty).toLongLong());
-    GUIUtil::setClipboard(QuicksilverUnits::format(unit, amount, false, QuicksilverUnits::SeparatorStyle::NEVER));
+    GUIUtil::setClipboard(QuicksilverUnits::formatForCopy(unit, amount));
 }
 
 // Coin Control: copy label "Change" to clipboard
 void SendCoinsDialog::coinControlClipboardChange()
 {
+    if (valuesHidden()) return;
     const auto unit = model && model->getOptionsModel() ? model->getOptionsModel()->getDisplayUnit() : QuicksilverUnit::HGS;
     const CAmount amount = static_cast<CAmount>(ui->labelCoinControlChange->property(CoinControlDialog::kRawAmountProperty).toLongLong());
-    GUIUtil::setClipboard(QuicksilverUnits::format(unit, amount, false, QuicksilverUnits::SeparatorStyle::NEVER));
+    GUIUtil::setClipboard(QuicksilverUnits::formatForCopy(unit, amount));
 }
 
 // Coin Control: settings menu - coin control enabled/disabled by user

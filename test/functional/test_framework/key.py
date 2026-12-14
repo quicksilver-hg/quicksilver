@@ -164,16 +164,16 @@ class ECKey:
         ret.compressed = self.compressed
         return ret
 
-    def sign_ecdsa(self, msg, low_s=True, rfc6979=False):
+    def sign_ecdsa(self, msg, low_s=True, rfc6979=False, extra_entropy=b''):
         """Construct a DER-encoded ECDSA signature with this key.
 
         See https://en.wikipedia.org/wiki/Elliptic_Curve_Digital_Signature_Algorithm for the
-        ECDSA signer algorithm."""
+        ECDSA signer algorithm. With rfc6979, extra_entropy varies the deterministic nonce."""
         assert self.valid
         z = int.from_bytes(msg, 'big')
         # Note: no RFC6979 by default, but a simple random nonce (some tests rely on distinct transactions for the same operation)
         if rfc6979:
-            k = int.from_bytes(rfc6979_nonce(self.secret.to_bytes(32, 'big') + msg), 'big')
+            k = int.from_bytes(rfc6979_nonce(self.secret.to_bytes(32, 'big') + msg + extra_entropy), 'big')
         else:
             k = random.randrange(1, ORDER)
         R = k * secp256k1.G

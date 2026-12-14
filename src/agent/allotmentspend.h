@@ -10,7 +10,6 @@
 #include <crypto/cuckatoo/cuckatoo.h>
 #include <consensus/amount.h>
 #include <primitives/transaction.h>
-#include <psqt.h>
 #include <script/signingprovider.h>
 #include <uint256.h>
 #include <util/result.h>
@@ -93,8 +92,8 @@ struct AllotmentSpendInput {
 };
 
 struct AllotmentSignedSpend {
+    //! Complete: signed by A and, when proved, carrying its proof. Ready to relay.
     CTransaction transaction;
-    PartiallySignedQuicksilverTransaction psqt{};
     //! Actual target passed to the grinder, for inspection of witness pricing.
     uint256 proof_target{};
     AllotmentPolicyCheck policy_check;

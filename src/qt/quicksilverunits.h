@@ -71,8 +71,12 @@ public:
     static QString formatInlineWithPrivacy(Unit unit, const CAmount& amount, SeparatorStyle separators, bool privacy);
     //! The same inline amount and privacy mask, without the unit, for a figure whose unit is shown beside it.
     static QString formatInlineValueWithPrivacy(Unit unit, const CAmount& amount, SeparatorStyle separators, bool privacy);
+    //! Plain text for the clipboard: no grouping, a space, then the unit's short name ("1.50000000 Hg")
+    static QString formatForCopy(Unit unit, const CAmount& amount);
     //! Parse string to coin amount
     static bool parse(Unit unit, const QString& value, CAmount* val_out);
+    //! As parse(), but a trailing short name of this unit is allowed, so a copied amount pastes back
+    static bool parseWithUnit(Unit unit, const QString& value, CAmount* val_out);
     //! Title for an amount column, naming the given display unit
     static QString getAmountColumnTitle(Unit unit);
     ///@}

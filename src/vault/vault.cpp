@@ -11,6 +11,7 @@
 #include <blockfilter.h>
 #include <chain.h>
 #include <chainparams.h>
+#include <policy/policy.h>
 #include <coins.h>
 #include <common/args.h>
 #include <common/messages.h>
@@ -36,6 +37,7 @@
 #include <pubkey.h>
 #include <quicksilver-build-config.h> // IWYU pragma: keep
 #include <random.h>
+#include <slhdsakey.h>
 #include <script/descriptor.h>
 #include <script/interpreter.h>
 #include <script/script.h>
@@ -530,7 +532,7 @@ std::shared_ptr<CVault> RestoreVault(VaultContext& context, const fs::path& back
  * @{
  */
 
-const CVaultTx* CVault::GetVaultTx(const uint256& hash) const
+const CVaultTx* CVault::GetVaultTx(const Txid& hash) const
 {
     AssertLockHeld(cs_vault);
     const auto it = mapVault.find(hash);
@@ -552,6 +554,12 @@ bool CVault::Unlock(const SecureString& strVaultPassphrase)
             if (!crypter.Decrypt(pMasterKey.second.vchCryptedKey, _vMasterKey))
                 continue; // try another master key
             if (Unlock(_vMasterKey)) {
+                // F-724: an encrypted vault that was locked at load gets its slh() descriptors now.
+                try {
+                    MaybeAddSLHDSADescriptors();
+                } catch (const std::exception& e) {
+                    VaultLogPrintf("slhdsa-upgrade failed at unlock: %s", e.what());
+                }
                 return true;
             }
         }
@@ -579,28 +587,27 @@ bool CVault::ChangeVaultPassphrase(const SecureString& strOldVaultPassphrase, co
                 return false;
             if (Unlock(_vMasterKey)) {
                 const CMasterKey old_master_key{pMasterKey.second};
-                constexpr MillisecondsDouble target{100};
-                auto start{SteadyClock::now()};
-                crypter.SetKeyFromPassphrase(strNewVaultPassphrase, pMasterKey.second.vchSalt, pMasterKey.second.nDeriveIterations);
-                pMasterKey.second.nDeriveIterations = static_cast<unsigned int>(pMasterKey.second.nDeriveIterations * target / (SteadyClock::now() - start));
-
-                start = SteadyClock::now();
-                crypter.SetKeyFromPassphrase(strNewVaultPassphrase, pMasterKey.second.vchSalt, pMasterKey.second.nDeriveIterations);
-                pMasterKey.second.nDeriveIterations = (pMasterKey.second.nDeriveIterations + static_cast<unsigned int>(pMasterKey.second.nDeriveIterations * target / (SteadyClock::now() - start))) / 2;
-
-                if (pMasterKey.second.nDeriveIterations < 25000)
-                    pMasterKey.second.nDeriveIterations = 25000;
+                // The new passphrase gets this machine's current strength (F-680),
+                // whatever count the old record carried.
+                // Any failure from here leaves the old record in place, in memory as on
+                // disk, and the vault as locked as it was.
+                const auto keep_old = [&] {
+                    pMasterKey.second = old_master_key;
+                    if (fWasLocked) Lock();
+                    return false;
+                };
+                const unsigned int rounds{CalibrateDeriveIterations(strNewVaultPassphrase, pMasterKey.second.vchSalt)};
+                if (rounds == 0) return keep_old();
+                pMasterKey.second.nDeriveIterations = rounds;
 
                 VaultLogPrintf("ready passphrase_changed=1 derive_iterations=%i", pMasterKey.second.nDeriveIterations);
 
                 if (!crypter.SetKeyFromPassphrase(strNewVaultPassphrase, pMasterKey.second.vchSalt, pMasterKey.second.nDeriveIterations))
-                    return false;
+                    return keep_old();
                 if (!crypter.Encrypt(_vMasterKey, pMasterKey.second.vchCryptedKey))
-                    return false;
+                    return keep_old();
                 if (!VaultBatch(GetDatabase()).WriteMasterKey(pMasterKey.first, pMasterKey.second)) {
-                    pMasterKey.second = old_master_key;
-                    if (fWasLocked) Lock();
-                    return false;
+                    return keep_old();
                 }
                 if (fWasLocked)
                     Lock();
@@ -639,9 +646,9 @@ void CVault::SetMinVersion(VaultBatch* batch_in)
         delete batch;
 }
 
-std::set<uint256> CVault::GetConflicts(const uint256& txid) const
+std::set<Txid> CVault::GetConflicts(const Txid& txid) const
 {
-    std::set<uint256> result;
+    std::set<Txid> result;
     AssertLockHeld(cs_vault);
 
     const auto it = mapVault.find(txid);
@@ -705,7 +712,7 @@ void CVault::SyncMetaData(std::pair<TxSpends::iterator, TxSpends::iterator> rang
 
     // Now copy data from copyFrom to rest:
     for (TxSpends::iterator it = range.first; it != range.second; ++it) {
-        const uint256& hash = it->second;
+        const Txid& hash = it->second;
         CVaultTx* copyTo = &mapVault.at(hash);
         if (copyFrom == copyTo) continue;
         assert(copyFrom && "Oldest vault transaction in range assumed to have been found.");
@@ -730,8 +737,8 @@ bool CVault::IsSpent(const COutPoint& outpoint) const
     range = mapTxSpends.equal_range(outpoint);
 
     for (TxSpends::const_iterator it = range.first; it != range.second; ++it) {
-        const uint256& wtxid = it->second;
-        const auto mit = mapVault.find(wtxid);
+        const Txid& txid = it->second;
+        const auto mit = mapVault.find(txid);
         if (mit != mapVault.end()) {
             const auto& wtx = mit->second;
             if (!wtx.isAbandoned() && !wtx.isBlockConflicted() && !wtx.isRelayPoolConflicted())
@@ -741,9 +748,9 @@ bool CVault::IsSpent(const COutPoint& outpoint) const
     return false;
 }
 
-void CVault::AddToSpends(const COutPoint& outpoint, const uint256& wtxid, VaultBatch* batch)
+void CVault::AddToSpends(const COutPoint& outpoint, const Txid& txid, VaultBatch* batch)
 {
-    mapTxSpends.insert(std::make_pair(outpoint, wtxid));
+    mapTxSpends.insert(std::make_pair(outpoint, txid));
 
     if (batch) {
         UnlockCoin(outpoint, batch);
@@ -783,17 +790,8 @@ bool CVault::EncryptVault(const SecureString& strVaultPassphrase)
     GetStrongRandBytes(kMasterKey.vchSalt);
 
     CCrypter crypter;
-    constexpr MillisecondsDouble target{100};
-    auto start{SteadyClock::now()};
-    crypter.SetKeyFromPassphrase(strVaultPassphrase, kMasterKey.vchSalt, 25000);
-    kMasterKey.nDeriveIterations = static_cast<unsigned int>(25000 * target / (SteadyClock::now() - start));
-
-    start = SteadyClock::now();
-    crypter.SetKeyFromPassphrase(strVaultPassphrase, kMasterKey.vchSalt, kMasterKey.nDeriveIterations);
-    kMasterKey.nDeriveIterations = (kMasterKey.nDeriveIterations + static_cast<unsigned int>(kMasterKey.nDeriveIterations * target / (SteadyClock::now() - start))) / 2;
-
-    if (kMasterKey.nDeriveIterations < 25000)
-        kMasterKey.nDeriveIterations = 25000;
+    kMasterKey.nDeriveIterations = CalibrateDeriveIterations(strVaultPassphrase, kMasterKey.vchSalt);
+    if (kMasterKey.nDeriveIterations == 0) return false;
 
     VaultLogPrintf("ready encrypted=1 derive_iterations=%i", kMasterKey.nDeriveIterations);
 
@@ -875,12 +873,12 @@ void CVault::MarkDirty()
 {
     {
         LOCK(cs_vault);
-        for (std::pair<const uint256, CVaultTx>& item : mapVault)
+        for (std::pair<const Txid, CVaultTx>& item : mapVault)
             item.second.MarkDirty();
     }
 }
 
-void CVault::SetSpentKeyState(VaultBatch& batch, const uint256& hash, unsigned int n, bool used, std::set<CTxDestination>& tx_destinations)
+void CVault::SetSpentKeyState(VaultBatch& batch, const Txid& hash, unsigned int n, bool used, std::set<CTxDestination>& tx_destinations)
 {
     AssertLockHeld(cs_vault);
     const CVaultTx* srctx = GetVaultTx(hash);
@@ -913,13 +911,33 @@ bool CVault::IsSpentKey(const CScript& scriptPubKey) const
     return false;
 }
 
+void CVault::LockAgentAllotmentOutputs(const CTransaction& tx, VaultBatch& batch)
+{
+    AssertLockHeld(cs_vault);
+    // Allotment addresses are witness v2: look at the records only when such an output is the vault's.
+    const bool any_v2{std::any_of(tx.vout.begin(), tx.vout.end(), [&](const CTxOut& out) EXCLUSIVE_LOCKS_REQUIRED(cs_vault) {
+        std::vector<std::vector<unsigned char>> solutions;
+        return Solver(out.scriptPubKey, solutions) == TxoutType::WITNESS_V2_SLHDSA && IsMine(out.scriptPubKey) != ISMINE_NO;
+    })};
+    if (!any_v2) return;
+    std::set<CScript> funding_scripts;
+    for (const AgentAllotmentRecord& record : ListAgentAllotmentRecords()) {
+        const CTxDestination dest{DecodeDestination(record.funding_address)};
+        if (std::holds_alternative<WitnessV2SLHDSA>(dest)) funding_scripts.insert(GetScriptForDestination(dest));
+    }
+    for (uint32_t i = 0; i < tx.vout.size(); ++i) {
+        if (!funding_scripts.contains(tx.vout[i].scriptPubKey)) continue;
+        if (!LockCoin(COutPoint{tx.GetHash(), i}, &batch)) VaultLogPrintf("could not lock agent allotment output %s:%u", tx.GetHash().ToString(), i);
+    }
+}
+
 CVaultTx* CVault::AddToVault(CTransactionRef tx, const TxState& state, const UpdateVaultTxFn& update_wtx, bool fFlushOnClose, bool rescanning_old_block, std::optional<std::pair<int64_t, uint32_t>> archived_times)
 {
     LOCK(cs_vault);
 
     VaultBatch batch(GetDatabase(), fFlushOnClose);
 
-    uint256 hash = tx->GetHash();
+    const Txid hash = tx->GetHash();
 
     if (IsVaultFlagSet(VAULT_FLAG_AVOID_REUSE)) {
         // Mark used destinations
@@ -944,6 +962,7 @@ CVaultTx* CVault::AddToVault(CTransactionRef tx, const TxState& state, const Upd
         wtx.m_it_wtxOrdered = wtxOrdered.insert(std::make_pair(wtx.nOrderPos, &wtx));
         wtx.nTimeSmart = archived_times ? archived_times->second : ComputeTimeSmart(wtx, rescanning_old_block);
         AddToSpends(wtx, &batch);
+        LockAgentAllotmentOutputs(*tx, batch);
 
         // Update birth time when tx time is older than it.
         MaybeUpdateBirthTime(wtx.GetTxTime());
@@ -1040,7 +1059,7 @@ CVaultTx* CVault::AddToVault(CTransactionRef tx, const TxState& state, const Upd
     return &wtx;
 }
 
-bool CVault::LoadToVault(const uint256& hash, const UpdateVaultTxFn& fill_wtx)
+bool CVault::LoadToVault(const Txid& hash, const UpdateVaultTxFn& fill_wtx)
 {
     const auto& ins = mapVault.emplace(std::piecewise_construct, std::forward_as_tuple(hash), std::forward_as_tuple(nullptr, TxStateInactive{}));
     CVaultTx& wtx = ins.first->second;
@@ -1106,24 +1125,35 @@ bool CVault::AddToVaultIfInvolvingMe(const CTransactionRef& ptx, const SyncTxSta
             // between. Collect them and write the address-book entries in one database transaction:
             // one commit per skipped address (two writes each) held the vault for minutes.
             std::vector<CTxDestination> new_receive_addresses;
-            for (const CTxOut& txout : tx.vout) {
-                for (const auto& spk_man : GetScriptPubKeyMans(txout.scriptPubKey)) {
-                    for (auto& dest : spk_man->MarkUnusedAddresses(txout.scriptPubKey)) {
-                        // If internal flag is not defined try to infer it from the ScriptPubKeyMan
-                        if (!dest.internal.has_value()) {
-                            dest.internal = IsInternalScriptPubKeyMan(spk_man);
-                        }
+            {
+                // F-721: the keypool writes of every output share one database transaction. One
+                // commit per owned output (several fdatasync each) held block connection for over
+                // a minute when a transaction paid hundreds of this vault's addresses.
+                VaultBatch keypool_batch(GetDatabase());
+                const bool keypool_txn{keypool_batch.TxnBegin()};
+                if (!keypool_txn) VaultLogPrintf("%s: no database transaction for the keypool writes; writing each on its own\n", __func__);
+                for (const CTxOut& txout : tx.vout) {
+                    for (const auto& spk_man : GetScriptPubKeyMans(txout.scriptPubKey)) {
+                        for (auto& dest : spk_man->MarkUnusedAddresses(keypool_batch, txout.scriptPubKey)) {
+                            // If internal flag is not defined try to infer it from the ScriptPubKeyMan
+                            if (!dest.internal.has_value()) {
+                                dest.internal = IsInternalScriptPubKeyMan(spk_man);
+                            }
 
-                        // skip if can't determine whether it's a receiving address or not
-                        if (!dest.internal.has_value()) continue;
+                            // skip if can't determine whether it's a receiving address or not
+                            if (!dest.internal.has_value()) continue;
 
-                        // If this is a receiving address and it's not in the address book yet
-                        // (e.g. it wasn't generated on this node or we're restoring from backup)
-                        // add it to the address book for proper transaction accounting
-                        if (!*dest.internal && !FindAddressBookEntry(dest.dest, /* allow_change= */ false)) {
-                            new_receive_addresses.push_back(dest.dest);
+                            // If this is a receiving address and it's not in the address book yet
+                            // (e.g. it wasn't generated on this node or we're restoring from backup)
+                            // add it to the address book for proper transaction accounting
+                            if (!*dest.internal && !FindAddressBookEntry(dest.dest, /* allow_change= */ false)) {
+                                new_receive_addresses.push_back(dest.dest);
+                            }
                         }
                     }
+                }
+                if (keypool_txn && !keypool_batch.TxnCommit()) {
+                    throw std::runtime_error(strprintf("Error during descriptors keypool top up. Cannot commit changes for vault %s", GetDisplayName()));
                 }
             }
             if (!new_receive_addresses.empty()) {
@@ -1162,7 +1192,7 @@ void CVault::MarkInputsDirty(const CTransactionRef& tx)
     }
 }
 
-bool CVault::AbandonTransaction(const uint256& hashTx)
+bool CVault::AbandonTransaction(const Txid& hashTx)
 {
     LOCK(cs_vault);
     auto it = mapVault.find(hashTx);
@@ -1205,7 +1235,7 @@ bool CVault::AbandonTransaction(CVaultTx& tx)
     return true;
 }
 
-void CVault::MarkConflicted(const uint256& hashBlock, int conflicting_height, const uint256& hashTx)
+void CVault::MarkConflicted(const uint256& hashBlock, int conflicting_height, const Txid& hashTx)
 {
     LOCK(cs_vault);
 
@@ -1234,22 +1264,22 @@ void CVault::MarkConflicted(const uint256& hashBlock, int conflicting_height, co
     RecursiveUpdateTxState(hashTx, try_updating_state);
 }
 
-void CVault::RecursiveUpdateTxState(const uint256& tx_hash, const TryUpdatingStateFn& try_updating_state)
+void CVault::RecursiveUpdateTxState(const Txid& tx_hash, const TryUpdatingStateFn& try_updating_state)
 {
     // Do not flush the vault here for performance reasons
     VaultBatch batch(GetDatabase(), false);
     RecursiveUpdateTxState(&batch, tx_hash, try_updating_state);
 }
 
-void CVault::RecursiveUpdateTxState(VaultBatch* batch, const uint256& tx_hash, const TryUpdatingStateFn& try_updating_state)
+void CVault::RecursiveUpdateTxState(VaultBatch* batch, const Txid& tx_hash, const TryUpdatingStateFn& try_updating_state)
 {
-    std::set<uint256> todo;
-    std::set<uint256> done;
+    std::set<Txid> todo;
+    std::set<Txid> done;
 
     todo.insert(tx_hash);
 
     while (!todo.empty()) {
-        uint256 now = *todo.begin();
+        Txid now = *todo.begin();
         todo.erase(now);
         done.insert(now);
         auto it = mapVault.find(now);
@@ -1263,7 +1293,7 @@ void CVault::RecursiveUpdateTxState(VaultBatch* batch, const uint256& tx_hash, c
             if (batch && !batch->WriteTx(wtx)) VaultLogPrintf("failed to write updated state of tx=%s", wtx.GetHash().ToString());
             // Iterate over all its outputs, and update those tx states as well (if applicable)
             for (unsigned int i = 0; i < wtx.tx->vout.size(); ++i) {
-                std::pair<TxSpends::const_iterator, TxSpends::const_iterator> range = mapTxSpends.equal_range(COutPoint(Txid::FromUint256(now), i));
+                std::pair<TxSpends::const_iterator, TxSpends::const_iterator> range = mapTxSpends.equal_range(COutPoint(now, i));
                 for (TxSpends::const_iterator iter = range.first; iter != range.second; ++iter) {
                     if (!done.count(iter->second)) {
                         todo.insert(iter->second);
@@ -1310,7 +1340,7 @@ void CVault::transactionAddedToRelayPool(const CTransactionRef& tx)
     for (const CTxIn& tx_in : tx->vin) {
         // For each vault transaction spending this prevout..
         for (auto range = mapTxSpends.equal_range(tx_in.prevout); range.first != range.second; range.first++) {
-            const uint256& spent_id = range.first->second;
+            const Txid& spent_id = range.first->second;
             // Skip the recently added tx
             if (spent_id == txid) continue;
             RecursiveUpdateTxState(/*batch=*/nullptr, spent_id, [&txid](CVaultTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_vault) {
@@ -1361,7 +1391,7 @@ void CVault::transactionRemovedFromRelayPool(const CTransactionRef& tx, RelayPoo
         // and recursively mark them as no longer conflicting with
         // txid
         for (auto range = mapTxSpends.equal_range(tx_in.prevout); range.first != range.second; range.first++) {
-            const uint256& spent_id = range.first->second;
+            const Txid& spent_id = range.first->second;
 
             RecursiveUpdateTxState(/*batch=*/nullptr, spent_id, [&txid](CVaultTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_vault) {
                 return wtx.relaypool_conflicts.erase(txid) ? TxUpdate::CHANGED : TxUpdate::UNCHANGED;
@@ -1378,6 +1408,10 @@ void CVault::blockConnected(const interfaces::BlockInfo& block)
     m_last_block_processed_height = block.height;
     m_last_block_processed = block.hash;
     m_last_block_processed_time = block.data->GetBlockTime();
+
+    // F-724: the slh() descriptors keep no look-ahead before the post-quantum fork height. Make it
+    // when the next block is the first at that height, so payments to them are seen from the start.
+    if (block.height + 1 == Params().GetConsensus().nPQForkHeight) TopUpKeyPool();
 
     // No need to scan block if it was created before the vault birthday.
     // Uses chain max time and twice the grace period to adjust time for block time variability.
@@ -1968,12 +2002,12 @@ TxSubmissionResult CVault::SubmitTxMemoryPoolAndRelay(CVaultTx& wtx, std::string
     return {TxSubmissionStatus::FAILED, error};
 }
 
-std::set<uint256> CVault::GetTxConflicts(const CVaultTx& wtx) const
+std::set<Txid> CVault::GetTxConflicts(const CVaultTx& wtx) const
 {
     AssertLockHeld(cs_vault);
 
-    const uint256 myHash{wtx.GetHash()};
-    std::set<uint256> result{GetConflicts(myHash)};
+    const Txid myHash{wtx.GetHash()};
+    std::set<Txid> result{GetConflicts(myHash)};
     result.erase(myHash);
     return result;
 }
@@ -2104,7 +2138,7 @@ void CVault::AbandonExpiredTransactions()
     if (expired_any) NotifyTransferExpired();
 }
 
-std::vector<uint256> CVault::TakeExpiredTransfers()
+std::vector<Txid> CVault::TakeExpiredTransfers()
 {
     LOCK(cs_vault);
     return std::exchange(m_expired_unannounced, {});
@@ -2150,8 +2184,39 @@ bool CVault::SignTransaction(CMutableTransaction& tx, std::map<int, bilingual_st
     return SignTransaction(tx, coins, SIGHASH_DEFAULT, input_errors);
 }
 
+namespace {
+//! F-623: a DEFAULT or ALL signature on a witness v2 input commits to the proof-of-work tail.
+//! Made before the grind, it is invalid the moment the proof is added, so the vault does not make it.
+bool SignsV2BeforeProof(const CVault& vault, const CMutableTransaction& tx, int sighash, const CScript& spent_script)
+    EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault)
+{
+    AssertLockHeld(vault.cs_vault);
+    if (!PQSighashCommitsPowTail(sighash) || HasTxPowCycle(tx)) return false;
+    if (vault.IsVaultFlagSet(VAULT_FLAG_DISABLE_PRIVATE_KEYS)) return false; // it signs nothing
+    std::vector<std::vector<unsigned char>> solutions;
+    return Solver(spent_script, solutions) == TxoutType::WITNESS_V2_SLHDSA && vault.IsMine(spent_script) != ISMINE_NO;
+}
+
+bilingual_str V2BeforeProofError()
+{
+    return _("The transfer has no proof-of-work yet, and a slhdsa signature covers it. Prove the transfer, then sign it.");
+}
+} // namespace
+
 bool CVault::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const
 {
+    {
+        LOCK(cs_vault);
+        bool refused{false};
+        for (unsigned int i = 0; i < tx.vin.size(); ++i) {
+            const auto coin{coins.find(tx.vin[i].prevout)};
+            if (coin != coins.end() && !coin->second.IsSpent() && SignsV2BeforeProof(*this, tx, sighash, coin->second.out.scriptPubKey)) {
+                input_errors[i] = V2BeforeProofError();
+                refused = true;
+            }
+        }
+        if (refused) return false;
+    }
     // Try to sign with all ScriptPubKeyMans
     for (ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
         // spk_man->SignTransaction will return true if the transaction is complete,
@@ -2182,7 +2247,7 @@ std::optional<PSQTError> CVault::FillPSQT(PartiallySignedQuicksilverTransaction&
 
         // If we have no utxo, grab it from the vault.
         if (!input.non_witness_utxo) {
-            const uint256& txhash = txin.prevout.hash;
+            const Txid& txhash = txin.prevout.hash;
             const auto it = mapVault.find(txhash);
             if (it != mapVault.end()) {
                 const CVaultTx& wtx = it->second;
@@ -2190,6 +2255,16 @@ std::optional<PSQTError> CVault::FillPSQT(PartiallySignedQuicksilverTransaction&
                 //   The signing code will switch to the smaller witness_utxo if this is ok.
                 input.non_witness_utxo = wtx.tx;
             }
+        }
+    }
+
+    if (sign) {
+        for (unsigned int i = 0; i < psqtx.tx->vin.size(); ++i) {
+            const PSQTInput& input{psqtx.inputs.at(i)};
+            if (PSQTInputSigned(input)) continue;
+            CTxOut utxo;
+            if (!psqtx.GetInputUTXO(utxo, i)) continue;
+            if (SignsV2BeforeProof(*this, *psqtx.tx, sighash_type, utxo.scriptPubKey)) return PSQTError::POW_TAIL_MISSING;
         }
     }
 
@@ -2232,28 +2307,155 @@ SigningResult CVault::SignMessage(const std::string& message, const PKHash& pkha
     return SigningResult::PRIVATE_KEY_NOT_AVAILABLE;
 }
 
+OutputType CVault::GetDefaultAddressType() const
+{
+    // D8: from the fork height slhdsa is the only type. The node may have started before the fork with
+    // another -addresstype, so the setting is ignored from then on rather than refused at startup.
+    if (IsPQActive()) {
+        if (m_address_type_explicit && m_default_address_type != OutputType::SLHDSA && !m_warned_address_type_ignored.exchange(true)) {
+            VaultLogPrintf("Warning: -addresstype=%s is ignored: only slhdsa addresses are used.", FormatOutputType(m_default_address_type));
+        }
+        return OutputType::SLHDSA;
+    }
+    return m_default_address_type;
+}
+
+bool CVault::IsPQActive() const
+{
+    // A vault not yet attached to a chain (height -1) judges by the genesis block's successor.
+    LOCK(cs_vault);
+    return IsPQActiveAt(std::max(m_last_block_processed_height, -1) + 1, Params().GetConsensus());
+}
+
+bool CVault::IsSecpSunsetActive() const
+{
+    LOCK(cs_vault);
+    return std::max(m_last_block_processed_height, -1) + 1 >= Params().GetConsensus().nSecpSunsetHeight;
+}
+
+std::optional<bilingual_str> CVault::RefuseSLHDSABeforeFork() const
+{
+    if (IsPQActive()) return std::nullopt;
+    return strprintf(_("Error: slhdsa addresses cannot be used before the post-quantum fork height (%d)."), Params().GetConsensus().nPQForkHeight);
+}
+
+std::optional<bilingual_str> CVault::RefuseTypeFromFork(OutputType type) const
+{
+    if (type == OutputType::SLHDSA || !IsPQActive()) return std::nullopt;
+    return _("Error: Only slhdsa addresses are accepted.");
+}
+
+std::optional<bilingual_str> CVault::RefuseBech32m(OutputType type) const
+{
+    if (type != OutputType::BECH32M) return std::nullopt;
+    return _("Error: bech32m addresses cannot be created.");
+}
+
+std::optional<bilingual_str> CVault::RefuseOutput(const CScript& script) const
+{
+    const bool pq_active{IsPQActive()};
+    if (pq_active ? IsAllowedOutputFromPQFork(script) : IsAllowedOutputBeforePQFork(script)) return std::nullopt;
+    CTxDestination dest;
+    const std::string named{ExtractDestination(script, dest) ? EncodeDestination(dest) : "script " + HexStr(script)};
+    if (pq_active) return strprintf(_("Error: Only slhdsa addresses are accepted. %s is not one."), named);
+    return strprintf(_("Error: Only base58, bech32 and slhdsa addresses are accepted. %s is not one."), named);
+}
+
+std::optional<bilingual_str> CVault::RefuseDescriptorOutputs(ScriptPubKeyMan& spk_man, const OutputType type) const
+{
+    // An active descriptor makes one output type, so the next address stands for all of them, and the
+    // refusal names the address that would have been handed out.
+    auto* desc_spk_man{dynamic_cast<DescriptorScriptPubKeyMan*>(&spk_man)};
+    if (!desc_spk_man) return std::nullopt;
+    auto script{desc_spk_man->GetNextScript(type)};
+    if (!script) {
+        spk_man.TopUp();
+        script = desc_spk_man->GetNextScript(type);
+    }
+    if (!script) return std::nullopt;
+    return RefuseOutput(*script);
+}
+
+bool CVault::MaybeAddSLHDSADescriptors()
+{
+    LOCK(cs_vault);
+    if (!IsVaultFlagSet(VAULT_FLAG_DESCRIPTORS) || IsVaultFlagSet(VAULT_FLAG_DISABLE_PRIVATE_KEYS) || IsVaultFlagSet(VAULT_FLAG_EXTERNAL_SIGNER)) return false;
+    if (GetScriptPubKeyMan(OutputType::SLHDSA, /*internal=*/false) && GetScriptPubKeyMan(OutputType::SLHDSA, /*internal=*/true)) return false;
+    if (IsLocked()) return false;
+
+    // The seed is the master key of the active bech32 receive descriptor, the one every vault gets.
+    auto* bech32{dynamic_cast<DescriptorScriptPubKeyMan*>(GetScriptPubKeyMan(OutputType::BECH32, /*internal=*/false))};
+    if (!bech32) return false;
+    CExtKey master_key;
+    {
+        LOCK(bech32->cs_desc_man);
+        std::set<CPubKey> pubkeys;
+        std::set<CExtPubKey> xpubs;
+        bech32->GetVaultDescriptor().descriptor->GetPubKeys(pubkeys, xpubs);
+        if (xpubs.size() != 1 || xpubs.begin()->nDepth != 0) {
+            VaultLogPrintf("slhdsa-upgrade skipped: the bech32 descriptor's key is not a master key");
+            return false;
+        }
+        const std::optional<CKey> key{bech32->GetKey(xpubs.begin()->pubkey.GetID())};
+        if (!key) {
+            VaultLogPrintf("slhdsa-upgrade skipped: the master private key is not in the vault");
+            return false;
+        }
+        master_key = CExtKey(*xpubs.begin(), *key);
+    }
+
+    const auto start{SteadyClock::now()};
+    if (!RunWithinTxn(GetDatabase(), /*process_desc=*/"add slh descriptors", [&](VaultBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(cs_vault) {
+            for (bool internal : {false, true}) {
+                if (!GetScriptPubKeyMan(OutputType::SLHDSA, internal)) {
+                    SetupDescriptorScriptPubKeyMan(batch, master_key, OutputType::SLHDSA, internal);
+                }
+            }
+            return true;
+        })) {
+        throw std::runtime_error("Error: cannot process db transaction for the slh() descriptors");
+    }
+    VaultLogPrintf("slhdsa-upgrade added slh() descriptors elapsed_ms=%d", Ticks<std::chrono::milliseconds>(SteadyClock::now() - start));
+    return true;
+}
+
 OutputType CVault::TransactionChangeType(const std::optional<OutputType>& change_type, const std::vector<CRecipient>& vecSend) const
 {
+    // D8: from the post-quantum fork height change is always slhdsa. A -changetype of another type,
+    // possibly set before the fork, is ignored with one warning in the log. A change type asked for
+    // in a single call is refused instead (BuildTransactionForProof).
+    if (IsPQActive()) {
+        if (m_default_change_type && *m_default_change_type != OutputType::SLHDSA && !m_warned_change_type_ignored.exchange(true)) {
+            VaultLogPrintf("Warning: -changetype=%s is ignored: change is always slhdsa.", FormatOutputType(*m_default_change_type));
+        }
+        return OutputType::SLHDSA;
+    }
     // If -changetype is specified, always use that change type.
     if (change_type) {
         return *change_type;
     }
 
     // If the default address type is PKH, use PKH change.
-    if (m_default_address_type == OutputType::BASE58) {
+    if (GetDefaultAddressType() == OutputType::BASE58) {
         return OutputType::BASE58;
     }
 
-    bool any_tr{false};
-    bool any_wpkh{false};
+    // F-724: from the post-quantum fork height change goes to witness v2. After the secp256k1
+    // sunset nothing else can be spent, and an SLH-DSA key is safe to show on the chain.
+    if (IsPQActive() && GetScriptPubKeyMan(OutputType::SLHDSA, /*internal=*/true)) {
+        return OutputType::SLHDSA;
+    }
+
+    // Change never defaults to Taproot (D5): a Taproot output shows its key on the
+    // chain. A Taproot recipient is matched by P2WPKH change, which keeps the key
+    // behind a hash; only an explicit change type above can ask for Taproot.
+    bool any_wpkh_or_tr{false};
     bool any_sh{false};
     bool any_pkh{false};
 
     for (const auto& recipient : vecSend) {
-        if (std::get_if<WitnessV1Taproot>(&recipient.dest)) {
-            any_tr = true;
-        } else if (std::get_if<WitnessV0KeyHash>(&recipient.dest)) {
-            any_wpkh = true;
+        if (std::get_if<WitnessV1Taproot>(&recipient.dest) || std::get_if<WitnessV0KeyHash>(&recipient.dest)) {
+            any_wpkh_or_tr = true;
         } else if (std::get_if<ScriptHash>(&recipient.dest)) {
             any_sh = true;
         } else if (std::get_if<PKHash>(&recipient.dest)) {
@@ -2261,13 +2463,8 @@ OutputType CVault::TransactionChangeType(const std::optional<OutputType>& change
         }
     }
 
-    const bool has_bech32m_spkman(GetScriptPubKeyMan(OutputType::BECH32M, /*internal=*/true));
-    if (has_bech32m_spkman && any_tr) {
-        // Currently tr is the only type supported by the BECH32M spkman
-        return OutputType::BECH32M;
-    }
     const bool has_bech32_spkman(GetScriptPubKeyMan(OutputType::BECH32, /*internal=*/true));
-    if (has_bech32_spkman && any_wpkh) {
+    if (has_bech32_spkman && any_wpkh_or_tr) {
         // Currently wpkh is the only type supported by the BECH32 spkman
         return OutputType::BECH32;
     }
@@ -2277,14 +2474,12 @@ OutputType CVault::TransactionChangeType(const std::optional<OutputType>& change
         return OutputType::BASE58;
     }
 
-    if (has_bech32m_spkman) {
-        return OutputType::BECH32M;
-    }
     if (has_bech32_spkman) {
         return OutputType::BECH32;
     }
-    // else use m_default_address_type for change
-    return m_default_address_type;
+    // Never Taproot (F-677), even in a vault that holds a Taproot change descriptor.
+    // else use the default address type for change
+    return GetDefaultAddressType();
 }
 
 CommitTransactionResult CVault::CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::vector<std::pair<std::string, std::string>> orderForm)
@@ -2341,7 +2536,7 @@ CommitTransactionResult CVault::CommitTransaction(CTransactionRef tx, mapValue_t
         // against something that can never confirm, and would report a transfer
         // as sent that will never arrive.
         VaultLogPrintf("submitted ok=0 reason=consensus-invalid detail=%s", err_string);
-        std::vector<uint256> remove{wtx->GetHash()};
+        std::vector<Txid> remove{wtx->GetHash()};
         if (auto removed{RemoveTxs(remove)}; !removed) {
             throw std::runtime_error(strprintf("%s: rejected transaction cleanup failed: %s", __func__, util::ErrorString(removed).original));
         }
@@ -2377,7 +2572,7 @@ DBErrors CVault::LoadVault()
     return nLoadVaultRet;
 }
 
-util::Result<void> CVault::RemoveTxs(std::vector<uint256>& txs_to_remove)
+util::Result<void> CVault::RemoveTxs(std::vector<Txid>& txs_to_remove)
 {
     AssertLockHeld(cs_vault);
     bilingual_str str_err; // future: make RunWithinTxn return a util::Result
@@ -2391,16 +2586,16 @@ util::Result<void> CVault::RemoveTxs(std::vector<uint256>& txs_to_remove)
     return {}; // all good
 }
 
-util::Result<void> CVault::RemoveTxs(VaultBatch& batch, std::vector<uint256>& txs_to_remove)
+util::Result<void> CVault::RemoveTxs(VaultBatch& batch, std::vector<Txid>& txs_to_remove)
 {
     AssertLockHeld(cs_vault);
     if (!batch.HasActiveTxn()) return util::Error{strprintf(_("The transactions removal process can only be executed within a db txn"))};
 
     // Check for transaction existence and remove entries from disk
-    using TxIterator = std::unordered_map<uint256, CVaultTx, SaltedTxidHasher>::const_iterator;
+    using TxIterator = std::unordered_map<Txid, CVaultTx, SaltedTxidHasher>::const_iterator;
     std::vector<TxIterator> erased_txs;
     bilingual_str str_err;
-    for (const uint256& hash : txs_to_remove) {
+    for (const Txid& hash : txs_to_remove) {
         auto it_wtx = mapVault.find(hash);
         if (it_wtx == mapVault.end()) {
             return util::Error{strprintf(_("Transaction %s does not belong to this vault"), hash.GetHex())};
@@ -2415,7 +2610,7 @@ util::Result<void> CVault::RemoveTxs(VaultBatch& batch, std::vector<uint256>& tx
     batch.RegisterTxnListener({.on_commit = [&, erased_txs]() EXCLUSIVE_LOCKS_REQUIRED(cs_vault) {
                                    // Update the in-memory state and notify upper layers about the removals
                                    for (const auto& it : erased_txs) {
-                                       const uint256 hash{it->first};
+                                       const Txid hash{it->first};
                                        wtxOrdered.erase(it->second.m_it_wtxOrdered);
                                        // Erase only this transaction's spend records: a
                                        // conflicting transaction spending the same outpoint
@@ -2568,14 +2763,36 @@ bool CVault::TopUpKeyPool(unsigned int kpSize)
 util::Result<CTxDestination> CVault::GetNewDestination(const OutputType type, const std::string label)
 {
     LOCK(cs_vault);
+    if (type == OutputType::SLHDSA) {
+        if (auto refusal{RefuseSLHDSABeforeFork()}) return util::Error{*refusal};
+    }
+    if (auto refusal{RefuseTypeFromFork(type)}) return util::Error{*refusal};
+    if (auto refusal{RefuseBech32m(type)}) return util::Error{*refusal};
     auto spk_man = GetScriptPubKeyMan(type, /*internal=*/false);
     if (!spk_man) {
         return util::Error{strprintf(_("Error: No %s addresses available."), FormatOutputType(type))};
     }
+    if (auto refusal{RefuseDescriptorOutputs(*spk_man, type)}) return util::Error{*refusal};
 
-    auto op_dest = spk_man->GetNewDestination(type);
-    if (op_dest) {
-        SetAddressBook(*op_dest, label, AddressPurpose::RECEIVE);
+    // F-723: the address-book entry is written in the descriptor's transaction, so the index and
+    // the label are saved by one commit, together or not at all. Before, a failed entry write
+    // still handed the address out with its label unsaved.
+    std::optional<CTxDestination> entry_dest;
+    std::optional<CAddressBookData> previous_entry;
+    auto op_dest = spk_man->GetNewDestination(type, [&](VaultBatch& batch, const CTxDestination& dest) EXCLUSIVE_LOCKS_REQUIRED(cs_vault) {
+        entry_dest = dest;
+        if (const auto it{m_address_book.find(dest)}; it != m_address_book.end()) previous_entry = it->second;
+        return SetAddressBookWithDB(batch, dest, label, AddressPurpose::RECEIVE);
+    });
+    if (!op_dest && entry_dest) {
+        // The entry was not saved: put the in-memory book back to what the vault file holds.
+        if (previous_entry) {
+            m_address_book[*entry_dest] = *previous_entry;
+            NotifyAddressBookChanged(*entry_dest, previous_entry->GetLabel(), IsMine(*entry_dest) != ISMINE_NO,
+                                     previous_entry->purpose.value_or(AddressPurpose::RECEIVE), CT_UPDATED);
+        } else if (m_address_book.erase(*entry_dest)) {
+            NotifyAddressBookChanged(*entry_dest, "", IsMine(*entry_dest) != ISMINE_NO, AddressPurpose::RECEIVE, CT_DELETED);
+        }
     }
 
     return op_dest;
@@ -2584,6 +2801,11 @@ util::Result<CTxDestination> CVault::GetNewDestination(const OutputType type, co
 util::Result<CTxDestination> CVault::GetNewChangeDestination(const OutputType type)
 {
     LOCK(cs_vault);
+    if (type == OutputType::SLHDSA) {
+        if (auto refusal{RefuseSLHDSABeforeFork()}) return util::Error{*refusal};
+    }
+    if (auto refusal{RefuseTypeFromFork(type)}) return util::Error{*refusal};
+    if (auto refusal{RefuseBech32m(type)}) return util::Error{*refusal};
 
     ReserveDestination reservedest(this, type);
     auto op_dest = reservedest.GetReservedDestination(true);
@@ -2654,6 +2876,8 @@ util::Result<CTxDestination> ReserveDestination::GetReservedDestination(bool int
     }
 
     if (nIndex == -1) {
+        // F-677: no change from a descriptor whose outputs the relay pool refuses.
+        if (auto refusal{pvault->RefuseDescriptorOutputs(*m_spk_man, type)}) return util::Error{*refusal};
         int64_t index;
         auto op_address = m_spk_man->GetReservedDestination(type, internal, index);
         if (!op_address) return op_address;
@@ -2978,7 +3202,14 @@ std::shared_ptr<CVault> CVault::Create(VaultContext& context, const std::string&
             error = strprintf(_("Unknown address type '%s'"), args.GetArg("-addresstype", ""));
             return nullptr;
         }
-        vaultInstance->m_default_address_type = parsed.value();
+        // F-677: the vault makes no bech32m addresses. The setting is ignored with a warning in the log
+        // rather than refused, like the post-quantum fork's own ignored settings (D8).
+        if (parsed == OutputType::BECH32M) {
+            vaultInstance->VaultLogPrintf("Warning: -addresstype=bech32m is ignored: bech32m addresses cannot be created.");
+        } else {
+            vaultInstance->m_default_address_type = parsed.value();
+            vaultInstance->m_address_type_explicit = true;
+        }
     }
 
     if (!args.GetArg("-changetype", "").empty()) {
@@ -2987,7 +3218,12 @@ std::shared_ptr<CVault> CVault::Create(VaultContext& context, const std::string&
             error = strprintf(_("Unknown change type '%s'"), args.GetArg("-changetype", ""));
             return nullptr;
         }
-        vaultInstance->m_default_change_type = parsed.value();
+        // F-677: no bech32m change; ignored with a warning in the log, as -addresstype=bech32m is.
+        if (parsed == OutputType::BECH32M) {
+            vaultInstance->VaultLogPrintf("Warning: -changetype=bech32m is ignored: bech32m addresses cannot be created.");
+        } else {
+            vaultInstance->m_default_change_type = parsed.value();
+        }
     }
 
     vaultInstance->m_spend_zero_conf_change = args.GetBoolArg("-spendzeroconfchange", DEFAULT_SPEND_ZEROCONF_CHANGE);
@@ -2996,6 +3232,10 @@ std::shared_ptr<CVault> CVault::Create(VaultContext& context, const std::string&
 
     // Try to top up keypool. No-op if the vault is locked.
     vaultInstance->TopUpKeyPool();
+
+    // F-724: a vault made before witness v2 gets its slh() descriptors from its own seed, once.
+    // An encrypted vault that is locked now gets them at its next unlock.
+    vaultInstance->MaybeAddSLHDSADescriptors();
 
     WITH_LOCK(vaultInstance->cs_vault, vaultInstance->MigrateLegacyBackupFlag());
 
@@ -3096,6 +3336,10 @@ bool CVault::AttachChain(const std::shared_ptr<CVault>& vaultInstance, interface
         vaultInstance->m_last_block_processed_height = -1;
         vaultInstance->m_last_block_processed_time = -1;
     }
+
+    // F-724: the slh() look-ahead is made only from the post-quantum fork height, and the vault learns
+    // the height only here. Make it before the startup rescan, so that rescan sees v2 payments.
+    if (vaultInstance->IsPQActive()) vaultInstance->TopUpKeyPool();
 
     if (tip_height && *tip_height != rescan_height) {
         // No need to read and scan block if block was created before
@@ -3440,6 +3684,10 @@ util::Result<AgentAllotmentRecord> CVault::RecordAgentAllotmentSetup(const std::
     if (!IsVaultFlagSet(VAULT_FLAG_DESCRIPTORS)) {
         return util::Error{_("This vault does not support agent allotment setup.")};
     }
+    // Witness v2 outputs are non-standard until the post-quantum fork, and anyone could take them.
+    if (!IsPQActive()) {
+        return util::Error{strprintf(_("Agent allotments cannot be created before the post-quantum fork height (%d)."), Params().GetConsensus().nPQForkHeight)};
+    }
 
     VaultBatch batch(GetDatabase());
     std::vector<AgentAllotmentRecord> records;
@@ -3454,28 +3702,27 @@ util::Result<AgentAllotmentRecord> CVault::RecordAgentAllotmentSetup(const std::
         VaultLogPrintf("Agent allotment records from before 0.1.2 were not loaded; their funding outputs stay locked. See doc/design/agent-client.md, \"Bundles exported before 0.1.2\".");
     }
 
-    const CKey vault_key{GenerateRandomKey()};
-    const CKey agent_key{GenerateRandomKey()};
-    const CKey cosigner_key{GenerateRandomKey()};
-    // The WIF copies and the private descriptor are wiped on every exit (c04-21).
-    struct CleansedSecrets {
-        std::string vault_wif, agent_wif, cosigner_wif, descriptor;
-        ~CleansedSecrets()
-        {
-            for (std::string* s : {&vault_wif, &agent_wif, &cosigner_wif, &descriptor}) memory_cleanse(s->data(), s->size());
-        }
-    } secrets{EncodeSecret(vault_key), EncodeSecret(agent_key), EncodeSecret(cosigner_key), {}};
-    secrets.descriptor.reserve(64 + secrets.vault_wif.size() + secrets.agent_wif.size() + secrets.cosigner_wif.size());
-    secrets.descriptor.append("tr(").append(secrets.vault_wif).append(",multi_a(2,").append(secrets.agent_wif).append(",").append(secrets.cosigner_wif).append("))");
-    const std::string& private_descriptor{secrets.descriptor};
-
-    FlatSigningProvider provider;
-    std::string parse_error;
-    auto parsed{Parse(private_descriptor, provider, parse_error, /*require_checksum=*/false)};
-    if (parsed.size() != 1) {
-        return util::Error{_("Agent allotment descriptor could not be parsed.")};
+    // F-724 (D7): the allotment is one SLH-DSA key A, slh(A). A is fresh: 48 bytes from the strong
+    // random source fed to slhdsa::KeyGen, never derived from the vault's seed, because the agent holds
+    // it and nothing the agent holds may lead to the vault's own keys. The vault keeps a copy, so it
+    // can reclaim the allotment's coins without the agent.
+    SLHDSAKey agent_key;
+    {
+        CKeyingMaterial seed(slhdsa::SEED_SIZE);
+        GetStrongRandBytes(seed);
+        agent_key = SLHDSAKey::FromSeed(std::span<const unsigned char, slhdsa::SEED_SIZE>{seed.data(), slhdsa::SEED_SIZE});
     }
-    std::shared_ptr<Descriptor> descriptor{std::move(parsed.at(0))};
+    std::shared_ptr<Descriptor> descriptor;
+    FlatSigningProvider provider;
+    {
+        std::string parse_error;
+        auto parsed{Parse(strprintf("slh(%s)", HexStr(agent_key.GetPubKey())), provider, parse_error, /*require_checksum=*/false)};
+        if (parsed.size() != 1) {
+            return util::Error{_("Agent allotment descriptor could not be parsed.")};
+        }
+        descriptor = std::move(parsed.at(0));
+    }
+    provider.slh_keys.emplace(agent_key.GetPubKey(), agent_key);
 
     std::vector<CScript> scripts;
     FlatSigningProvider expanded;
@@ -3483,8 +3730,8 @@ util::Result<AgentAllotmentRecord> CVault::RecordAgentAllotmentSetup(const std::
         return util::Error{_("Agent allotment descriptor did not produce a funding address.")};
     }
     CTxDestination funding_dest;
-    if (!ExtractDestination(scripts[0], funding_dest) || !std::holds_alternative<WitnessV1Taproot>(funding_dest)) {
-        return util::Error{_("Agent allotment descriptor did not produce a taproot funding address.")};
+    if (!ExtractDestination(scripts[0], funding_dest) || !std::holds_alternative<WitnessV2SLHDSA>(funding_dest)) {
+        return util::Error{_("Agent allotment descriptor did not produce a post-quantum funding address.")};
     }
 
     const std::string address_label{strprintf("agent:%s", trimmed_label)};
@@ -3520,23 +3767,6 @@ util::Result<AgentAllotmentRecord> CVault::RecordAgentAllotmentSetup(const std::
         return util::Error{_("Agent allotment setup could not be saved to this vault.")};
     }
     return record;
-}
-
-bool CVault::StopAgentAllotment(const std::string& id)
-{
-    LOCK(cs_vault);
-    VaultBatch batch(GetDatabase());
-    std::vector<AgentAllotmentRecord> records;
-    if (!batch.ReadAgentAllotmentRecords(records)) return false;
-
-    const auto record_it{std::find_if(records.begin(), records.end(), [&](const AgentAllotmentRecord& record) {
-        return record.id == id;
-    })};
-    if (record_it == records.end()) return false;
-    if (record_it->stopped_time != 0) return true;
-
-    record_it->stopped_time = TicksSinceEpoch<std::chrono::seconds>(NodeClock::now());
-    return batch.WriteAgentAllotmentRecords(records);
 }
 
 std::vector<AgentAllotmentRecord> CVault::ListAgentAllotmentRecords() const
@@ -3618,6 +3848,10 @@ util::Result<AgentAllotmentPolicyRequestMetadata> CVault::ValidateAgentAllotment
 int CVault::GetTxDepthInMainChain(const CVaultTx& wtx) const
 {
     AssertLockHeld(cs_vault);
+    // Before the vault has processed a block (during -reindex, until the first block
+    // connects) no depth is known: report none rather than reach the last-block
+    // getters, whose height assertion would abort the node (S0203-B-05).
+    if (m_last_block_processed_height < 0) return 0;
     if (auto* conf = wtx.state<TxStateConfirmed>()) {
         assert(conf->confirmed_block_height >= 0);
         return GetLastBlockHeight() - conf->confirmed_block_height + 1;
@@ -3853,7 +4087,7 @@ void CVault::SetupDescriptorScriptPubKeyMans(VaultBatch& batch, const CExtKey& m
 {
     AssertLockHeld(cs_vault);
     for (bool internal : {false, true}) {
-        for (OutputType t : OUTPUT_TYPES) {
+        for (OutputType t : DEFAULT_DESCRIPTOR_TYPES) {
             SetupDescriptorScriptPubKeyMan(batch, master_key, t, internal);
         }
     }
@@ -3992,6 +4226,10 @@ ScriptPubKeyMan* CVault::AddVaultDescriptor(VaultDescriptor& desc, const FlatSig
     for (const auto& entry : signing_provider.keys) {
         const CKey& key = entry.second;
         spk_man->AddDescriptorKey(key, key.GetPubKey());
+    }
+    // F-724: and a single SLH-DSA key (the private slh(SEED) form)
+    for (const auto& [pubkey, key] : signing_provider.slh_keys) {
+        spk_man->AddSLHDSADescriptorKey(key);
     }
 
     // Top up key pool, the manager will generate new scriptPubKeys internally

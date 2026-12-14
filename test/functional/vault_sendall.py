@@ -503,6 +503,31 @@ class SendallTest(QuicksilverTestFramework):
                                 self.vault.sendall, recipients=[self.remainder_target], locktime=far_locktime, lock_unspents=True)
         assert_equal(self.vault.listlockunspent(), [])
 
+    def sendall_rejects_options_it_does_not_read(self):
+        self.log.info("Test that sendall refuses options it does not read (S0202-A-04)")
+        for key, value in [("solving_data", {}), ("include_unsafe", True), ("change_address", self.remainder_target), ("add_inputs", True)]:
+            assert_raises_rpc_error(-3, f"Unexpected key {key}", self.vault.sendall, [self.remainder_target], {key: value})
+        assert "solving_data" not in self.vault.help("sendall")
+
+    def send_and_sendall_refuse_a_locked_vault_before_proof(self):
+        self.log.info("Test that send and sendall refuse a locked vault before any proof-of-work, unless a PSQT is asked for (S0202-A-02)")
+        self.nodes[0].createvault("lockedvault")
+        locked = self.nodes[0].get_vault_rpc("lockedvault")
+        self.def_vault.sendtoaddress(locked.getnewaddress(), 5)
+        self.generate(self.nodes[0], 1)
+        locked.encryptvault("pass")
+        # No proof-of-work is started for a transfer that cannot be signed.
+        with self.nodes[0].assert_debug_log(expected_msgs=[], unexpected_msgs=["tx-pow grind"]):
+            assert_raises_rpc_error(-13, "Please enter the vault passphrase", locked.sendall, [self.remainder_target])
+            assert_raises_rpc_error(-13, "Please enter the vault passphrase", locked.send, [{self.recipient: 1}])
+        # Asking for a PSQT is still allowed: it is built, proved and returned unsigned.
+        res = locked.sendall([self.remainder_target], {"psqt": True})
+        assert_equal(res["complete"], False)
+        assert "psqt" in res
+        res = locked.send([{self.recipient: 1}], {"psqt": True})
+        assert_equal(res["complete"], False)
+        locked.unloadvault()
+
     # This tests needs to be the last one otherwise @cleanup will fail with "Transaction too large" error
     def sendall_fails_with_transaction_too_large(self):
         self.log.info("Test that sendall fails if resulting transaction is too large")
@@ -595,6 +620,10 @@ class SendallTest(QuicksilverTestFramework):
 
         # Sendall fails when many inputs result to too large transaction
         self.sendall_failed_finish_leaves_inputs_unlocked()
+
+        self.sendall_rejects_options_it_does_not_read()
+
+        self.send_and_sendall_refuse_a_locked_vault_before_proof()
 
         self.sendall_fails_with_transaction_too_large()
 

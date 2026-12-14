@@ -57,7 +57,7 @@ struct AllotmentPolicyBundleArtifact {
     AllotmentPolicyArtifact policy_request;
     std::string policy_request_json;
     std::string funding_address;
-    //! Key A's WIF; every copy is wiped when it is destroyed (c04-21).
+    //! Key A as its 48-byte seed in hex; every copy is wiped when it is destroyed (c04-21).
     std::string agent_secret;
     std::string funding_descriptor;
     std::vector<AllotmentFundingOutputArtifact> funding_outputs;

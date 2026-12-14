@@ -72,7 +72,7 @@ class BIP66Test(QuicksilverTestFramework):
 
     def run_test(self):
         peer = self.nodes[0].add_p2p_connection(P2PInterface())
-        self.minivault = MiniVault(self.nodes[0], mode=MiniVaultMode.RAW_P2PK)
+        self.minivault = MiniVault(self.nodes[0], mode=MiniVaultMode.RAW_P2PKH)
 
         self.test_dersig_info(is_active=False)
 

@@ -366,7 +366,8 @@ class VaultSendTest(QuicksilverTestFramework):
         addr = self.nodes[0].deriveaddresses(desc)[0]
         addr_info = ext_fund.getaddressinfo(addr)
 
-        self.nodes[0].sendtoaddress(addr, 10)
+        # The vault pays no P2WSH address (F-677): that coin is mined directly.
+        self.mine_outpoints(self.nodes[0], outputs=[{addr: 10}])
         self.nodes[0].sendtoaddress(ext_vault.getnewaddress(), 10)
         self.generate(self.nodes[0], 6)
         ext_utxo = ext_fund.listunspent(addresses=[addr])[0]

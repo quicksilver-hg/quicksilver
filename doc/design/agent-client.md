@@ -5,12 +5,12 @@
 > client-side agent allotment policy-request decoder plus daily-guardrail check are
 > in tree and covered by focused tests. The command-line agent can check a
 > desktop-issued policy request against a proposed spend amount. An agent
-> allotment is a co-signed taproot output: the desktop vault exports a co-sign
-> bundle holding the agent's one key and the allotment's public descriptor, and
-> the command-line agent verifies that the key is the descriptor's agent key
-> before applying the same guardrail check. Bundle-output spend signing produces
-> the agent's half of a spend, proved, as a PSQT; the desktop reviews it,
-> co-signs it with the vault's key, and broadcasts it through its own node.
+> allotment is a single-key post-quantum address, `slh(A)`: the desktop vault
+> exports a bundle holding the agent's key A and the allotment's public
+> descriptor, and the command-line agent checks that A is the descriptor's key
+> before applying the same guardrail check. The agent spends alone: `spend`
+> signs and proves a complete transaction, which the agent relays itself with
+> `sendtxpeer`.
 > Persisted payment receipt ingestion, local receipt-inbox scanning, output-level
 > receipt activity history, optional receipt metadata, post-spend change receipt
 > rotation, a persistent configured relay peer store, local-node addrman import,
@@ -118,8 +118,8 @@ Quicksilver transaction.
 The implemented slice is intentionally transport-agnostic. It creates and
 processes ordinary P2P message payloads, owns local header state, and queues
 outbound messages for a caller-provided transport. Its allotment-spend primitive can
-import the agent's key from a co-sign bundle, select known funding outputs, sign
-the agent's half of a spend, and grind transaction proof-of-work, but the core still does not
+import the agent's key from an allotment bundle, select known funding outputs, sign
+the spend, and grind transaction proof-of-work, but the core still does not
 own a rich durable allotment or persist payment history beyond the command-line
 receipt store and its output-level activity ledger. The command-line consumer
 provides the current manual socket transport harness and configured-peer
@@ -162,13 +162,13 @@ discovery harness.
   `quicksilver.agent_payment_receipt` artifacts in a genesis-bound local store so
   the command-line agent can remember handoff funding and post-spend change
   outputs across invocations. The same store keeps an append-only output activity
-  ledger for imported, spent, and change receipt events.
-- **Desktop co-sign handoff:** the vault validates a desktop-issued policy request
+  ledger for imported, spent, and change receipt events, and the spends the agent
+  has signed but not yet seen mined (pending spends).
+- **Desktop handoff:** the vault validates a desktop-issued policy request
   against its recorded setup, proves the funding address is spendable by that
-  vault, and exports a co-sign bundle: the agent's key A, the allotment's public
-  descriptor, and its current funding outputs. A cannot spend alone. The vault
-  co-signs a pasted spend request with its cosigner key, or refuses it, and
-  broadcasts what it signs (see "Coordination between vault and agent"). The
+  vault, and exports an allotment bundle: the agent's key A, the allotment's
+  public descriptor, and its current funding outputs. The agent spends with A
+  alone (see "Coordination between vault and agent"). The
   same setup row can copy a
   `scantxoutset start ["addr(...)"] | quicksilver-agent ... importrecovery`
   command for recovering spendable outputs at the reserved funding address
@@ -179,17 +179,14 @@ discovery harness.
   `importnodeaddresses`, `announcetx`, `sendtx`, `addpeer`, `removepeer`,
   `listpeers`, `discoverpeers`,
   `syncheaderspeer`,
-  `sendtxpeer`, `checkpolicy`, `checkbundle`, `signbundle`, `importreceipt`,
-  `importrecovery`, `scanreceipts`, `listreceipts`, and `listreceiptactivity`.
+  `sendtxpeer`, `checkpolicy`, `spend`, `checkpending`,
+  `cancelpending`, `importreceipt`, `importrecovery`, `scanreceipts`,
+  `listreceipts`, and `listreceiptactivity`.
   Message commands accept hex-encoded P2P payloads from `-message=<hex>` or
   standard input and print queued outbound payloads for an external transport.
   `checkpolicy` accepts a desktop-issued policy request plus a proposed spend
   amount and exits successfully only when the request decodes for the active
   chain and the spend fits the recorded daily guardrail.
-  `checkbundle` accepts the desktop co-sign bundle plus stored and
-  optional `-paymentreceipt=<json>` artifacts, verifies that the bundle's agent
-  key is the agent key of the bundle's descriptor, reports the merged funding-output count and
-  total, and then applies the same policy check without printing the secret.
   `importreceipt`, `importrecovery`, `scanreceipts`, `listreceipts`, and
   `listreceiptactivity` manage and inspect the local receipt store, including
   optional receipt metadata such as `payment_id`, `label`, `memo`, and `payer`.
@@ -202,24 +199,36 @@ discovery harness.
   retains a copied `scanreceipts` command for external-host workflows. Spent
   activity suppresses stale inbox artifacts, so rescans cannot restore a
   consumed output.
-  `signbundle` imports the same bundle and receipts into an in-memory signing
-  context, checks the requested spend against the guardrail, selects known
-  funding outputs when explicit UTXO arguments are not supplied, adds change back
-  to the allotment's address, and signs the agent's half of the spend. It proves
-  the spend before the vault co-signs, so it prices the largest witness the
-  leaf can carry: two 65-byte signatures, the script and the control block. A
-  larger size only lowers the target, so the proof still holds for the real,
-  smaller witness, and the vault's signature changes neither the proof's
-  pre-image nor the txid. It prints the request as `psqt=<base64>` for the
-  desktop's Agent spend request panel; it prints no relay payload, because a
-  half-signed spend cannot relay. Proving reads the anchor's congestion
+  `spend` imports the allotment bundle and stored and optional
+  `-paymentreceipt=<json>` receipts into an in-memory signing context, checks
+  that the bundle's key A is the key of its descriptor, checks the requested
+  spend against the funding and daily limits, selects known funding outputs when
+  explicit UTXO arguments are not supplied, adds change back to the allotment's
+  address, signs each input with A (SLH-DSA, about 0.7 s per input) and proves the
+  spend. The proof's pre-image leaves out the witness, so the signatures still
+  hold once the proof is added, and the proof is priced on the real, signed size.
+  It prints the finished transaction as `transaction_hex` for `sendtxpeer`.
+  Proving reads the anchor's congestion
   multiplier out of the header chain (see "The congestion multiplier" above), so
   `-prove=1` works at any anchor a thin client has synced, not only at genesis and not
-  only under a full node. On
-  each signed request it removes consumed stored receipts,
-  records spent-output activity, stores the change receipt when change is
-  created, records change-output activity, and prints that `change_paymentreceipt`
-  artifact for external handoff.
+  only under a full node. A signed spend consumes nothing yet: it may never be
+  relayed, or may not confirm. `spend` records it in the receipt
+  store as a pending spend instead. Its inputs are reserved, so no later spend
+  selects them, and it counts against the daily limit from the moment it is
+  signed. `checkpending` syncs headers from a relay peer and fetches each block
+  that could hold a pending spend, from its anchor's height + 1 to the last height
+  its proof allows (`nMaxAnchorAge` + 1 above the anchor), checking each block
+  against its header's merkle root. A spend found in a block with six
+  confirmations is settled: its
+  inputs are recorded as spent, its change receipt is stored and recorded as
+  change, and the `change_paymentreceipt` artifact is printed for external
+  handoff. Until its block has six confirmations it stays pending, and each
+  `checkpending` looks for it in the then-best chain again, so a reorg that drops
+  its block leaves it pending rather than settled. A spend not found once the header tip is six blocks past the last of
+  those heights can never be mined, so it is released: its inputs can be selected
+  again and it no longer counts against the daily limit. `cancelpending` releases a
+  pending spend at once, for a spend that will never be relayed; if it is
+  relayed and confirms after all, the agent does not know of that spend.
   Imported metadata is preserved in the spendable receipt list and copied into
   receipt activity rows, so operators can reconcile receipts after a spend rotates
   the live output set to change.
@@ -247,7 +256,7 @@ discovery harness.
   through `-proxy` or `-onion`.
   `importrecovery` accepts the JSON result printed by `scantxoutset start`,
   validates recovered unspents for an explicit funding address (for an
-  allotment, its taproot address), converts them to
+  allotment, its `slh()` address), converts them to
   payment receipts with recovery metadata, and imports only new outputs into the
   local receipt store.
 - **Regression coverage:**
@@ -255,10 +264,10 @@ discovery harness.
   header chain/store/sync driver, message adapters, peer set, client facade, and
   CLI-style payload decoding paths.
 
-The v1 allotment flow is end to end: the vault issues a co-signed allotment,
-receipts feed the agent's bundle signing, and the desktop reviews, co-signs and
-broadcasts the agent's request through its own node. Remaining integration gaps
-are deliberately outside that flow:
+The v1 allotment flow is end to end: the vault creates the allotment and exports
+its bundle, receipts feed the agent's spend, and the agent signs, proves and
+relays the spend itself. Remaining integration gaps are deliberately outside that
+flow:
 
 - network-native payment discovery beyond the shipped receipt handoff and
   recovery imports (intentionally deferred for v1);
@@ -278,53 +287,60 @@ against a pruned node. This recovers balance, not transaction history — see
 
 ## Agent allotment
 
-An agent spends from an allotment: one taproot output script,
-`tr(V,multi_a(2,A,C))`, built from three fresh random keys when the user creates
-the allotment. V is the vault's reclaim key, which spends alone by key path. A is
-the agent's key and C is the vault's cosigner key, and the script path needs
-both. The vault imports the descriptor with all three private keys, encrypted
-with the vault when the vault is encrypted. The agent receives A and the public
-descriptor, nothing else. A is never a child of any vault descriptor and no
-extended public key is exported, because a non-hardened child plus its parent
-extended public key would let the holder of the child climb to the parent.
+An agent spends from an allotment: one witness version 2 (SLH-DSA) output script,
+`slh(A)`, where A is a fresh key made when the user creates the allotment: 48 bytes
+from the strong random source, fed to SLH-DSA key generation. The vault keeps a copy
+of A, encrypted with the vault when the vault is encrypted. The agent receives A and
+the public descriptor, nothing else. A is never derived from the vault's seed or from
+any vault descriptor, because the agent holds it: nothing the agent holds lets it
+reach the vault's own keys.
+
+Witness version 2 outputs are non-standard before the post-quantum fork, so the vault
+refuses to create an allotment before the fork height.
 
 The user funds the allotment, sets a funding limit and an optional daily limit,
 and can take unspent funds back to the vault at any time without the agent: a
-coin-control send of the allotment's outputs, which the vault signs by key path
-with V. Funding and reclaim each cost one proof-of-work grind.
+coin-control send of the allotment's outputs, which the vault signs with its copy
+of A. Funding and reclaim each cost one proof-of-work grind.
 
 Because A is not derivable from anything else in the vault, a backup made before
 the allotment existed cannot spend its outputs. Creating an allotment therefore
 clears the vault's "backup recorded" state, and the desktop asks for a new backup.
 
-### The agent cannot spend alone, and this is stated plainly
+### The agent spends alone, and this is stated plainly
 
-The agent holds one key of a 2-of-2. Every spend from the allotment needs the
-vault's co-signature, and the vault gives it only when the user pastes the
-agent's request into the desktop and chooses to co-sign it (see "Coordination
-between vault and agent"). This has consequences that the interface must state
-rather than obscure:
+The agent holds A, and A alone spends the allotment. The vault does not approve or
+see a spend before it is relayed (see "Coordination between vault and agent"). This
+has consequences that the interface must state rather than obscure:
 
 **Spending limits are not protocol guarantees.** The script does not contain a
-limit. The agent's client applies the funding and daily limits to itself, and the
-vault also refuses to co-sign a spend that would take what it has co-signed for
-the allotment in the UTC day over the daily limit (F-661). No interface text may
+limit, and the vault takes no part in a spend. The agent's client enforces the
+funding and daily limits on itself, and nothing else does. No interface text may
 describe the limits as guaranteed or protected.
 
 Two distinct risks are disclosed at allotment creation, and acceptance is recorded:
 
-1. **A dishonest agent** cannot spend until the vault co-signs. It can ask for
-   spends the user did not want, so the user reviews each request before
-   co-signing it.
-2. **A compromised agent host** holds A, and A alone spends nothing. Spending
-   still needs the vault's signature. A compromised vault machine is the
-   treasury itself, and it can spend the allotment by key path with V.
+1. **A dishonest agent** can spend everything at the allotment's address, at any
+   time, to anyone.
+2. **A compromised agent host** gives A to whoever compromised it, who can do the
+   same. What the user funds is what is at risk. A compromised vault machine is the
+   treasury itself, and it can spend the allotment with its copy of A.
 
-**Stop is the revocation.** Stopping an allotment makes the vault refuse every
-later co-sign request for it, permanently; to fund the agent again, the user
-creates a new allotment. A spend the vault has already co-signed and broadcast
-still confirms. Stop does not move the coins. Taking them back is the reclaim
-send above.
+**Reclaim is the revocation.** There is no stop switch: the only way to take an
+allotment away from the agent is to spend its outputs from the vault, by the
+reclaim send above. A spend the agent has already relayed may confirm first.
+
+### Allotments made for the co-sign flow
+
+From 0.1.2 until 1.0 an allotment was a taproot output, `tr(V,multi_a(2,A,C))`,
+and every agent spend needed the vault's co-signature. That flow is gone. A vault that holds
+such an allotment still loads it, and its descriptor and keys are ordinary vault
+keys. The Agents page marks the allotment's row as made for the co-sign flow and
+offers no funding, bundle or receipts for it; the vault refuses to export its bundle,
+and the agent refuses a co-sign bundle. Take its coins back with a coin-control send:
+open coin control, unlock its outputs if they are locked, and send them to an address
+of this vault. Create a new allotment if the agent should keep
+working.
 
 ### Bundles exported before 0.1.2
 
@@ -368,55 +384,45 @@ A daemon remains reasonable when it is **not** next to the treasury — on a sec
 machine the user controls. That is deferred rather than refused: it is purely
 additive against the same core, so adding it later creates no migration debt.
 
-Co-signing does not need a listener either. The agent hands its request over as
-text that the user pastes into the desktop, so nothing on the treasury machine
-accepts a connection from the agent.
+Handing an allotment to an agent does not need a listener either. The user copies
+the bundle out of the desktop, and the agent relays its own spends through
+ordinary peers, so nothing on the treasury machine accepts a connection from the
+agent.
 
 ## Coordination between vault and agent
 
-An agent spend is a handoff in three steps, and nothing listens at either end:
+An agent spend needs nothing from the vault, and nothing listens at either end:
 
-1. **Request.** `signbundle` builds the spend from the allotment's known outputs,
-   with change back to the allotment's address, signs the agent's half with A,
-   proves it, and prints it as a PSQT. The agent proves first because the vault
-   never grinds for it.
-2. **Co-sign.** The user pastes the request into the desktop's Agent spend
-   request panel and reviews it: the allotment, the input total, each output's
-   address and amount, the change, and the anchor's age. The vault then checks
-   it against its own records, refusing before it signs anything if the request
-   spends outputs of more than one allotment, spends anything that is not this
-   allotment's unspent output, belongs to a stopped allotment, lacks the agent's
-   signature, or carries no proof or an expired one. Otherwise it signs with C
-   only, so the spend takes the script path and needs both signatures.
-3. **Broadcast.** The desktop broadcasts the finished transaction through its own
-   node and shows its txid. It never hands a co-signature back to the agent, so
-   co-signing needs Consensus on.
+1. **Spend.** `spend` builds the spend from the allotment's known outputs, with
+   change back to the allotment's address, checks it against the funding and
+   daily limits, signs it with A, proves it, and prints the finished transaction.
+2. **Relay.** The agent relays it with `sendtxpeer` to a relay peer.
+3. **Settle.** The agent's `checkpending` finds the spend in a block with six
+   confirmations and only then records its inputs as spent and its change as
+   spendable. Until then the inputs are reserved and the spend counts against the
+   daily limit; a spend whose proof expires unmined is released.
 
-The proof is bound to an anchor block, and a request whose anchor is more than
+The proof is bound to an anchor block, and a spend whose anchor is more than
 `nMaxAnchorAge` blocks below the tip (100 on main and publictest, roughly eight
 hours at five-minute blocks) is refused as expired. The agent makes a fresh
-request.
+spend.
 
-Because the vault broadcasts every agent spend itself, it never learns of one
-late. The residual race is between a request the agent has proved but not yet
-handed over and a reclaim the user sends in the meantime. If the reclaim spends
-the outputs first, the vault refuses the request because those outputs are no
-longer unspent. A collision there wastes work. It does not produce an incorrect
-balance or a double spend.
+The vault holds a copy of A, so it sees the agent's spends and their change like
+any spend of its own coins.
+The residual race is between a spend the agent has relayed and a reclaim the user
+sends in the meantime. Both spend the same outputs, so only one confirms. A
+collision wastes work. It does not produce an incorrect balance or a double spend.
 
-**Decided 2026-08-04: the vault locks the agent's funding outputs at the moment it
-exports them.** `CVault::ExportAgentAllotmentPolicyBundle` hands over the agent's key *and* the list
-of outputs the agent may ask the vault to co-sign; from that instant the agent can
-build requests against them. So the same call locks each of those outputs, persisted to the vault
-database, which removes them from ordinary coin selection — `AvailableCoins` skips
-locked outputs unless a caller opts out, and only the coin-control listing does.
-`CVault::CosignAgentAllotmentSpend` does the same for any change the spend returns
-to the allotment's address, before broadcasting, because the agent's next request
-spends that change.
+**The vault locks an allotment's outputs when they arrive.** Every output the vault
+records at an allotment's address, the funding it sends and the change of the
+agent's spends, is locked as the transaction is added to the vault, persisted to
+the vault database. That removes it from ordinary coin selection: `AvailableCoins`
+skips locked outputs unless a caller opts out, and only the coin-control listing
+does. Exporting a bundle also locks the outputs it hands over.
 
-The lock keeps ordinary coin selection from spending the agent's allotment by key
-path. This makes the collision structurally impossible for exported outputs rather
-than merely improbable, and it needs no protocol, no daemon and no shared state, which
+The lock keeps ordinary coin selection from spending the agent's funding with the
+vault's copy of A. This makes that collision structurally impossible rather than
+merely improbable, and it needs no protocol, no daemon and no shared state, which
 matters because the vault and the agent are on different machines by design. The
 alternative considered — giving the agent its own derivation path and teaching the
 vault's coin selection to avoid it — was rejected because it does not match what
@@ -426,16 +432,16 @@ persisted.
 
 Two consequences, both intended:
 
-- **The vault's spendable balance drops when a bundle is exported, and the same amount
-  appears as a delegated balance.** Locking an output removes it from coin selection but
-  not from ownership, so reporting one number without the other would be wrong in both
-  directions: counting delegated coins as available produces a figure a transfer then
-  refuses to honour, and dropping them silently reads as money that vanished. `GetBalance`
-  therefore returns `m_mine_delegated` alongside `m_mine_trusted`, the overview shows a
-  *Delegated* row when it is non-zero, and `getbalances` reports `mine.delegated`. The
-  total the vault claims to own is unchanged. Coin control still displays the outputs,
-  marked locked, so an explicit reclaim remains available — which is what the vault's
-  reclaim key V is for.
+- **The vault's spendable balance drops when it funds an allotment, and the same
+  amount appears as a delegated balance.** Locking an output removes it from coin
+  selection but not from ownership, so reporting one number without the other would
+  be wrong in both directions: counting delegated coins as available produces a
+  figure a transfer then refuses to honour, and dropping them silently reads as
+  money that vanished. `GetBalance` therefore returns `m_mine_delegated` alongside
+  `m_mine_trusted`, the overview shows a *Delegated* row when it is non-zero, and
+  `getbalances` reports `mine.delegated`. The total the vault claims to own is
+  unchanged. Coin control still displays the outputs, marked locked, so an explicit
+  reclaim remains available.
 - **Re-exporting a bundle still enumerates the agent's outputs**, because the export
   path deliberately does not skip locked outputs when it builds the list. Otherwise a
   refreshed bundle would tell the agent it holds nothing.
@@ -445,9 +451,8 @@ are both locked and paid to an agent's reserved funding address. Nothing locked 
 nothing delegated, which is what lets a vault that has never funded an agent skip the
 lookup entirely.
 
-Outputs the vault sends to the funding address *after* an export and before the next
-one are not yet locked, so ordinary coin selection can still spend them by key path.
-The agent does not know of them until the next bundle or receipt.
+The agent learns of funding the vault sends after an export from the next bundle or
+receipt.
 
 ## Backup is the only history
 

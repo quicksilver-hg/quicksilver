@@ -13,6 +13,8 @@
 #include <consensus/amount.h>
 #include <consensus/validation.h>
 #include <crypto/cuckatoo/cuckatoo.h>
+#include <crypto/cuckatoo/gpu_devices.h>
+#include <crypto/cuckatoo/gpu_solver.h>
 #include <interfaces/chain.h>
 #include <key_io.h>
 #include <node/types.h>
@@ -45,7 +47,10 @@
 
 #include <cmath>
 #include <limits>
+#include <set>
 #include <optional>
+#include <string>
+#include <vector>
 
 using common::TransactionErrorString;
 using interfaces::FoundBlock;
@@ -225,6 +230,9 @@ TxSize CalculateMaximumSignedTxSize(const CTransaction &tx, const CVault *vault,
     // harmless only while size did not affect validity. After the byte-pricing flag day an
     // understated estimate is an under-grind, and an under-ground transaction is
     // invalid.
+    // One spent output per input: fewer would leave inputs uncounted and understate the
+    // estimate, more would read past tx.vin (S0192-A-07).
+    if (txouts.size() != tx.vin.size()) return TxSize{-1, -1};
     const int64_t header_bytes = 4 + 4 + TX_POW_TAIL_SIZE + GetSizeOfCompactSize(tx.vin.size()) + GetSizeOfCompactSize(tx.vout.size());
     int64_t weight = header_bytes * WITNESS_SCALE_FACTOR;
     // Tracked alongside weight, not derived from it: weight is 3*base + total and
@@ -271,7 +279,7 @@ TxSize CalculateMaximumSignedTxSize(const CTransaction &tx, const CVault *vault,
         const auto mi = vault->mapVault.find(input.prevout.hash);
         // Can not estimate size without knowing the input details
         if (mi != vault->mapVault.end()) {
-            assert(input.prevout.n < mi->second.tx->vout.size());
+            if (input.prevout.n >= mi->second.tx->vout.size()) return TxSize{-1, -1};
             txouts.emplace_back(mi->second.tx->vout.at(input.prevout.n));
         } else if (coin_control) {
             const auto& txout{coin_control->GetExternalOutput(input.prevout)};
@@ -336,11 +344,24 @@ void CoinsResult::Add(OutputType type, const COutput& out)
     total_amount += out.txout.nValue;
 }
 
+bool IsSpendableAfterSecpSunset(const CScript& script)
+{
+    std::vector<std::vector<unsigned char>> solutions;
+    return Solver(script, solutions) == TxoutType::WITNESS_V2_SLHDSA;
+}
+
+bilingual_str SecpSunsetError()
+{
+    return _("Insufficient funds: only slhdsa coins can be spent.");
+}
+
 static OutputType GetOutputType(TxoutType type, bool is_from_p2sh)
 {
     switch (type) {
         case TxoutType::WITNESS_V1_TAPROOT:
             return OutputType::BECH32M;
+        case TxoutType::WITNESS_V2_SLHDSA:
+            return OutputType::SLHDSA;
         case TxoutType::WITNESS_V0_KEYHASH:
         case TxoutType::WITNESS_V0_SCRIPTHASH:
             return is_from_p2sh ? OutputType::BASE58 : OutputType::BECH32;
@@ -415,10 +436,10 @@ CoinsResult AvailableCoins(const CVault& vault,
     const int max_depth = {coinControl ? coinControl->m_max_depth : DEFAULT_MAX_DEPTH};
     const bool only_safe = {coinControl ? !coinControl->m_include_unsafe_inputs : true};
     const bool can_grind_r = vault.CanGrindR();
-    std::set<uint256> trusted_parents;
+    std::set<Txid> trusted_parents;
     for (const auto& entry : vault.mapVault)
     {
-        const uint256& txid = entry.first;
+        const Txid& txid = entry.first;
         const CVaultTx& wtx = entry.second;
 
         if (vault.IsTxImmatureCoinBase(wtx) && !params.include_immature_coinbase)
@@ -447,7 +468,7 @@ CoinsResult AvailableCoins(const CVault& vault,
 
         for (unsigned int i = 0; i < wtx.tx->vout.size(); i++) {
             const CTxOut& output = wtx.tx->vout[i];
-            const COutPoint outpoint(Txid::FromUint256(txid), i);
+            const COutPoint outpoint(txid, i);
 
             if (output.nValue < params.min_amount || output.nValue > params.max_amount)
                 continue;
@@ -853,7 +874,8 @@ util::Result<SelectionResult> AutomaticCoinSelection(const CVault& vault, CoinsR
             if (group.m_ancestors >= max_ancestors || group.m_descendants >= max_descendants) total_unconf_long_chain += group.GetSelectionAmount();
         }
 
-        if (CAmount total_amount = available_coins.GetTotalAmount() - total_discarded < value_to_select) {
+        const CAmount total_amount{available_coins.GetTotalAmount() - total_discarded};
+        if (total_amount < value_to_select) {
             // Special case, too-long-relaypool cluster.
             if (total_amount + total_unconf_long_chain > value_to_select) {
                 return util::Error{_("Unconfirmed UTXOs are available, but spending them creates a chain of transactions that will be rejected by the relay pool")};
@@ -1051,6 +1073,82 @@ bool AllowsTxPowCpuFallback(uint8_t edgebits)
     return edgebits == sandbox_edgebits || edgebits == real_edgebits;
 }
 
+uint64_t ExpectedTxPowCycles(const uint256& target)
+{
+    // GetTxPowTarget is floor((2^256 - 1) / work), so this division recovers the work
+    // exactly while it is far below 2^128.
+    const arith_uint256 t{UintToArith256(target)};
+    if (t == 0) return std::numeric_limits<uint64_t>::max();
+    const arith_uint256 work{(~arith_uint256(0)) / t};
+    if (work > arith_uint256(std::numeric_limits<uint64_t>::max())) return std::numeric_limits<uint64_t>::max();
+    return work.GetLow64();
+}
+
+namespace {
+std::optional<int64_t> g_seconds_per_cycle_for_testing;
+
+//! Whether a transfer's grind is expected to run on a graphics card. Decided from what is
+//! already known, without listing the cards: a listing starts a helper process. Before the
+//! first listing the card is assumed, the faster estimate, so a vault with a card is not
+//! refused for the CPU's pace.
+bool TxPowGrindsOnGpu(uint8_t edgebits)
+{
+    if (!cuckatoo::GpuHelperConfigured(edgebits)) return false;
+    const auto last{cuckatoo::LastGpuDiscovery(edgebits)};
+    if (!last) return true;
+    return last->situation == cuckatoo::GpuSituation::kReady || last->situation == cuckatoo::GpuSituation::kPartial;
+}
+
+//! A duration for a message: "45 seconds", "3 minutes 20 seconds", "2 hours 5 minutes".
+std::string FormatProofDuration(int64_t seconds)
+{
+    const auto unit{[](int64_t n, const char* name) { return strprintf("%d %s%s", n, name, n == 1 ? "" : "s"); }};
+    seconds = std::max<int64_t>(seconds, 0);
+    if (seconds < 60) return unit(seconds, "second");
+    if (seconds < 3600) {
+        const int64_t rest{seconds % 60};
+        return unit(seconds / 60, "minute") + (rest ? " " + unit(rest, "second") : "");
+    }
+    const int64_t minutes{(seconds % 3600) / 60};
+    return unit(seconds / 3600, "hour") + (minutes ? " " + unit(minutes, "minute") : "");
+}
+} // namespace
+
+int64_t TxPowSecondsPerCycle()
+{
+    if (g_seconds_per_cycle_for_testing) return *g_seconds_per_cycle_for_testing;
+    static const uint8_t real_edgebits{CChainParams::Main()->GetConsensus().nTxEdgeBits};
+    const Consensus::Params& cp{Params().GetConsensus()};
+    if (cp.fTxPowNoCycle || cp.nTxEdgeBits != real_edgebits) return 0;
+    return TxPowGrindsOnGpu(cp.nTxEdgeBits) ? DEFAULT_GPU_SECONDS_PER_CYCLE : DEFAULT_CPU_SECONDS_PER_CYCLE;
+}
+
+void SetTxPowSecondsPerCycleForTesting(std::optional<int64_t> seconds)
+{
+    g_seconds_per_cycle_for_testing = seconds;
+}
+
+std::optional<bilingual_str> CheckUnlockOutlastsProof(CVault& vault, const CMutableTransaction& tx, uint64_t bytes, int anchor_height)
+{
+    AssertLockHeld(vault.cs_vault);
+    // Unencrypted, unlocked without a timer, or locked already (signing then fails with its
+    // own message): no unlock runs out during the grind.
+    if (!vault.IsCrypted() || vault.nRelockTime <= 0 || vault.IsLocked()) return std::nullopt;
+
+    const uint64_t cycles{ExpectedTxPowCycles(vault.chain().txPowTarget(anchor_height, bytes, tx.vout.size(), tx.vin.size()))};
+    const int64_t per_cycle{TxPowSecondsPerCycle()};
+    const int64_t expected{per_cycle <= 0 ? 0 :
+        cycles > static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / per_cycle) ? std::numeric_limits<int64_t>::max() :
+        static_cast<int64_t>(cycles) * per_cycle};
+    const int64_t remaining{vault.nRelockTime - TicksSinceEpoch<std::chrono::seconds>(NodeClock::now())};
+    vault.VaultLogPrintf("tx-pow: timed unlock check: %lld s until the vault locks, %u cycles at %lld s expected (%lld s)\n",
+                         static_cast<long long>(remaining), static_cast<unsigned long long>(cycles),
+                         static_cast<long long>(per_cycle), static_cast<long long>(expected));
+    if (remaining >= expected) return std::nullopt;
+    return strprintf(_("The vault locks again in %s, but proving this transfer is expected to take about %s. Unlock the vault for longer, then try again."),
+                     FormatProofDuration(remaining), FormatProofDuration(expected));
+}
+
 std::optional<bilingual_str> GrindTransactionPow(CVault& vault, CMutableTransaction& txNew,
                                                  uint64_t bytes, int anchor_height,
                                                  const cuckatoo::SolverProgressCallback& tx_proof_progress,
@@ -1119,6 +1217,10 @@ std::optional<bilingual_str> GrindTransactionPow(CVault& vault, CMutableTransact
     const bool cpu_ok = AllowsTxPowCpuFallback(cp.nTxEdgeBits);
     uint32_t start_nonce = 0;
     bool proved = false;
+    // F-727: a card whose helper fails is benched and the grind goes on without
+    // it, on the other cards or the processor. The card's fault text points at
+    // the debug log, so the reason is written here, once per card per proof.
+    std::set<std::string> logged_fault_devices;
     while (!proved) {
         // Polled here as well as inside the solver: a sweep that finds a cycle which
         // misses the target comes back around, and a caller that asked to stop should
@@ -1127,10 +1229,18 @@ std::optional<bilingual_str> GrindTransactionPow(CVault& vault, CMutableTransact
         const auto accept = [&](const cuckatoo::Cycle& candidate, uint32_t) {
             return UintToArith256(cuckatoo::CuckatooProofHash(candidate)) <= UintToArith256(target);
         };
-        if (!cuckatoo::CuckatooSolveBytes(pre.data(), pre.size(), cp.nTxEdgeBits,
-                                          start_nonce, 1u << 24, cyc, won, cpu_ok,
-                                          tx_proof_progress, tx_proof_cancel,
-                                          /*gpu_status=*/nullptr, &discarded_cycles, accept)) {
+        std::vector<cuckatoo::GpuDeviceFault> gpu_faults;
+        const bool solved = cuckatoo::CuckatooSolveBytes(pre.data(), pre.size(), cp.nTxEdgeBits,
+                                                         start_nonce, 1u << 24, cyc, won, cpu_ok,
+                                                         tx_proof_progress, tx_proof_cancel,
+                                                         /*gpu_status=*/nullptr, &discarded_cycles, accept,
+                                                         &gpu_faults);
+        for (const auto& fault : gpu_faults) {
+            if (!logged_fault_devices.insert(fault.device).second) continue;
+            vault.VaultLogPrintf("tx-pow: graphics helper failed on device %s (status=%s): %s\n",
+                                 fault.device, cuckatoo::GpuSolveStatusName(fault.status), fault.detail);
+        }
+        if (!solved) {
             // A cancelled solve also returns false, so ask before blaming the hardware:
             // reporting a missing graphics card to someone who pressed Cancel sends them
             // looking for a fault that is not there.
@@ -1174,6 +1284,8 @@ struct BuiltTransaction {
     //! Upper bound on the finished serialization, what the proof is ground against.
     uint64_t pow_bytes;
     int pow_anchor_height;
+    //! The caller's weight limit, checked again on the signed transaction.
+    int max_tx_weight;
     //! Kept alive across the grind so the change key is still reserved when the
     //! finalize step keeps it. Must be destroyed with cs_vault held: returning an
     //! unkept key to the pool touches the vault.
@@ -1185,12 +1297,36 @@ struct BuiltTransaction {
     int64_t nBytes;
 };
 
+//! Sign a proved transaction with the vault's keys. On failure, say why (F-520): a locked
+//! vault has no keys to sign with, so name that rather than the per-input script error it
+//! produces. Every input's reason goes to the log; the message carries the first.
+static std::optional<bilingual_str> SignProvedTransaction(CVault& vault, CMutableTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault)
+{
+    AssertLockHeld(vault.cs_vault);
+    std::map<int, bilingual_str> input_errors;
+    if (vault.SignTransaction(tx, input_errors)) return std::nullopt;
+    const bool locked{vault.IsLocked()};
+    vault.VaultLogPrintf("Signing transaction failed: locked=%d inputs=%u failed=%u\n",
+                         locked, tx.vin.size(), input_errors.size());
+    for (const auto& [index, reason] : input_errors) {
+        vault.VaultLogPrintf("Signing transaction failed: input %d (%s): %s\n",
+                             index, tx.vin.at(index).prevout.ToString(), reason.original);
+    }
+    if (locked) {
+        return _("Signing transaction failed: the vault locked again before the transfer was signed. Try the transfer again.");
+    }
+    if (input_errors.empty()) {
+        return _("Signing transaction failed: no signer in this vault could sign it.");
+    }
+    const auto& [index, reason] = *input_errors.begin();
+    return strprintf(_("Signing transaction failed for input %u of %u: %s"), index + 1, tx.vin.size(), reason);
+}
+
 static util::Result<BuiltTransaction> BuildTransactionForProof(
         CVault& vault,
         const std::vector<CRecipient>& vecSend,
         std::optional<unsigned int> change_pos,
-        const CCoinControl& coin_control,
-        bool sign) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault)
+        const CCoinControl& coin_control) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault)
 {
     AssertLockHeld(vault.cs_vault);
 
@@ -1217,6 +1353,28 @@ static util::Result<BuiltTransaction> BuildTransactionForProof(
 
     CAmount recipients_sum = 0;
     const OutputType change_type = vault.TransactionChangeType(coin_control.m_change_type ? *coin_control.m_change_type : vault.m_default_change_type, vecSend);
+    // F-724: before the post-quantum fork height a witness v2 output is non-standard, and anyone could
+    // take it until the rules activate, so the vault makes none: neither a payment nor change.
+    // Only an explicit change type or a v2 recipient can ask for one here; the defaults never do.
+    if (auto refusal{vault.RefuseSLHDSABeforeFork()}) {
+        const bool v2_recipient{std::any_of(vecSend.begin(), vecSend.end(), [](const CRecipient& r) { return std::holds_alternative<WitnessV2SLHDSA>(r.dest); })};
+        const bool v2_change{change_type == OutputType::SLHDSA && std::get_if<CNoDestination>(&coin_control.destChange)};
+        const bool v2_change_address{std::holds_alternative<WitnessV2SLHDSA>(coin_control.destChange)};
+        if (v2_recipient || v2_change || v2_change_address) return util::Error{*refusal};
+    }
+    // D8: from the post-quantum fork height a block may create only witness v2 (slhdsa) and OP_RETURN
+    // outputs, so every payment and the change must be one of those. F-677: before it, only P2PKH,
+    // P2WPKH and OP_RETURN outputs are relayed, and the vault makes no Taproot change.
+    for (const auto& recipient : vecSend) {
+        if (auto refusal{vault.RefuseOutput(GetScriptForDestination(recipient.dest))}) return util::Error{*refusal};
+    }
+    if (coin_control.m_change_type) {
+        if (auto refusal{vault.RefuseTypeFromFork(*coin_control.m_change_type)}) return util::Error{*refusal};
+        if (auto refusal{vault.RefuseBech32m(*coin_control.m_change_type)}) return util::Error{*refusal};
+    }
+    if (!std::get_if<CNoDestination>(&coin_control.destChange)) {
+        if (auto refusal{vault.RefuseOutput(GetScriptForDestination(coin_control.destChange))}) return util::Error{*refusal};
+    }
     auto reservedest = std::make_unique<ReserveDestination>(&vault, change_type);
     for (const auto& recipient : vecSend) {
         // Quicksilver is feeless/exact-change: no dust floor on recipient amounts.
@@ -1275,11 +1433,29 @@ static util::Result<BuiltTransaction> BuildTransactionForProof(
         preset_inputs = *res_fetch_inputs;
     }
 
+    // F-724: from the secp256k1 sunset height only witness v2 (SLH-DSA) coins can be spent.
+    const bool secp_sunset{vault.IsSecpSunsetActive()};
+    if (secp_sunset) {
+        for (const auto& coin : preset_inputs.coins) {
+            if (!IsSpendableAfterSecpSunset(coin->txout.scriptPubKey)) return util::Error{SecpSunsetError()};
+        }
+    }
+
     // Fetch vault available coins if "other inputs" are
     // allowed (coins automatically selected by the vault)
     CoinsResult available_coins;
+    bool sunset_removed_coins{false};
     if (coin_control.m_allow_other_inputs) {
         available_coins = AvailableCoins(vault, &coin_control);
+        if (secp_sunset) {
+            std::unordered_set<COutPoint, SaltedOutpointHasher> secp_locked;
+            for (const auto& [type, outputs] : available_coins.coins) {
+                if (type == OutputType::SLHDSA) continue;
+                for (const COutput& output : outputs) secp_locked.insert(output.outpoint);
+            }
+            sunset_removed_coins = !secp_locked.empty();
+            available_coins.Erase(secp_locked);
+        }
     }
 
     // Choose coins to use
@@ -1287,6 +1463,7 @@ static util::Result<BuiltTransaction> BuildTransactionForProof(
     if (!select_coins_res) {
         // 'SelectCoins' either returns a specific error message or, if empty, means a general "Insufficient funds".
         const bilingual_str& err = util::ErrorString(select_coins_res);
+        if (err.empty() && sunset_removed_coins) return util::Error{SecpSunsetError()};
         return util::Error{err.empty() ?_("Insufficient funds") : err};
     }
     const SelectionResult& result = *select_coins_res;
@@ -1368,7 +1545,12 @@ static util::Result<BuiltTransaction> BuildTransactionForProof(
         use_fresh_locktime = false;
     }
     if (use_fresh_locktime) {
-        SetFreshVaultLocktime(txNew, rng_fast, vault.chain(), vault.GetLastBlockHash(), vault.GetLastBlockHeight());
+        // The tip getters assert before the vault has processed a block (-reindex, S0203-B-05).
+        uint256 tip_hash;
+        if (!vault.TryGetLastBlockHash(tip_hash)) {
+            return util::Error{_("The vault has not processed a block yet. Try again once the node has connected one.")};
+        }
+        SetFreshVaultLocktime(txNew, rng_fast, vault.chain(), tip_hash, vault.GetLastBlockHeight());
     }
 
     TxSize tx_sizes = CalculateMaximumSignedTxSize(CTransaction(txNew), &vault, &coin_control);
@@ -1388,31 +1570,6 @@ static util::Result<BuiltTransaction> BuildTransactionForProof(
         return util::Error{error};
     }
 
-    if (sign) {
-        std::map<int, bilingual_str> input_errors;
-        if (!vault.SignTransaction(txNew, input_errors)) {
-            // Say why (F-520): a locked vault has no keys to sign with, so name that
-            // rather than the per-input script error it produces. Every input's reason
-            // goes to the log; the message carries the first.
-            const bool locked{vault.IsLocked()};
-            vault.VaultLogPrintf("Signing transaction failed: locked=%d inputs=%u failed=%u\n",
-                                 locked, txNew.vin.size(), input_errors.size());
-            for (const auto& [index, reason] : input_errors) {
-                vault.VaultLogPrintf("Signing transaction failed: input %d (%s): %s\n",
-                                     index, txNew.vin.at(index).prevout.ToString(), reason.original);
-            }
-            if (locked) {
-                return util::Error{_("Signing transaction failed: the vault locked again before the transfer was signed. Try the transfer again.")};
-            }
-            if (input_errors.empty()) {
-                return util::Error{_("Signing transaction failed: no signer in this vault could sign it.")};
-            }
-            const auto& [index, reason] = *input_errors.begin();
-            return util::Error{strprintf(_("Signing transaction failed for input %u of %u: %s"),
-                                         index + 1, txNew.vin.size(), reason)};
-        }
-    }
-
     // Limit size. This runs BEFORE the proof-of-work grind below, not after it. The
     // per-transaction target scales with the transaction's serialized size, so an
     // oversized transaction asks for the most expensive grind the vault can be made
@@ -1425,11 +1582,13 @@ static util::Result<BuiltTransaction> BuildTransactionForProof(
     // nCycle and nPowNonce, and those are a fixed word, a fixed 42-word array and a
     // fixed word, so they occupy the same bytes ground or not.
     //
+    // Nothing is signed yet (F-623: a witness v2 signature covers the proof, so the
+    // vault signs after the grind), so this checks the upper bound on the signed
+    // weight. CreateTransaction checks the signed weight again once it has signed.
+    //
     // The limit is the caller's max_tx_weight, MAX_STANDARD_TX_WEIGHT unless set (F-714).
     const int max_tx_weight{coin_selection_params.m_max_tx_weight.value()};
-    if ((sign && GetTransactionWeight(CTransaction(txNew)) > max_tx_weight) ||
-        (!sign && tx_sizes.weight > max_tx_weight))
-    {
+    if (tx_sizes.weight > max_tx_weight) {
         return util::Error{_("Transaction too large")};
     }
 
@@ -1448,6 +1607,7 @@ static util::Result<BuiltTransaction> BuildTransactionForProof(
         .change_pos = change_pos,
         .pow_bytes = static_cast<uint64_t>(tx_sizes.bytes),
         .pow_anchor_height = pow_anchor_height,
+        .max_tx_weight = max_tx_weight,
         .reservedest = std::move(reservedest),
         .algo_name = GetAlgorithmName(result.GetAlgo()),
         .inputs = result.GetInputSet().size(),
@@ -1497,7 +1657,10 @@ util::Result<CreatedTransactionResult> CreateTransaction(
         recipients_total += recipient.nAmount;
     }
 
-    // Three phases, and the middle one deliberately holds no vault lock.
+    // Three phases, and the middle one deliberately holds no vault lock. The order is
+    // build, grind, sign (F-623): a witness v2 signature covers the proof-of-work tail,
+    // so it can only be made once the proof exists. The proof pre-image leaves out
+    // scriptSig and witness, so grinding the unsigned transaction is sound.
     //
     // The per-transaction proof-of-work runs for tens of seconds to minutes at
     // mainnet edge bits. Holding cs_vault across it stops every other vault
@@ -1521,11 +1684,11 @@ util::Result<CreatedTransactionResult> CreateTransaction(
                pos.has_value() ? int32_t(*pos) : -1);
     };
 
-    // Phase 1 — select, build and sign, with the vault locked.
+    // Phase 1 — select and build, with the vault locked. Nothing is signed yet.
     std::optional<BuiltTransaction> built;
     {
         LOCK(vault.cs_vault);
-        auto res = BuildTransactionForProof(vault, vecSend, change_pos, coin_control, sign);
+        auto res = BuildTransactionForProof(vault, vecSend, change_pos, coin_control);
         if (!res) {
             trace_result(false, std::nullopt);
             return util::Error{util::ErrorString(res)};
@@ -1547,41 +1710,68 @@ util::Result<CreatedTransactionResult> CreateTransaction(
         }
     } reset_under_lock{vault, built};
 
-    // Phase 2 — grind the proof, unlocked.
+    // Phase 2 — grind the proof, unlocked, against the upper bound on the signed size.
+    // When signing follows, here or in the caller, a timed unlock must outlast the grind:
+    // every spend is signed after it, and a vault that locks meanwhile loses the grind.
+    const bool signs_after_proof{sign || coin_control.m_signs_after_proof};
     const auto grind_pow = [&](uint64_t bytes) -> std::optional<bilingual_str> {
+        if (signs_after_proof) {
+            LOCK(vault.cs_vault);
+            if (auto err{CheckUnlockOutlastsProof(vault, built->txNew, bytes, built->pow_anchor_height)}) return err;
+        }
         auto result = GrindTransactionPow(vault, built->txNew, bytes, built->pow_anchor_height, tx_proof_progress, tx_proof_cancel);
         return result;
     };
     std::optional<bilingual_str> grind_err{grind_pow(built->pow_bytes)};
 
-    // The proof above was ground against an ESTIMATE of the final size. The estimate
+    // Phase 3 — sign and finalize, with the vault locked again. `built` is reset
+    // explicitly on every path out of here: destroying it returns an unkept change key
+    // to the pool, and that touches the vault, so it must happen while the lock is held.
+    //
+    // The proof above was ground against an ESTIMATE of the signed size. The estimate
     // is an upper bound by construction, but it is built from descriptor metadata
     // that has been wrong before: upstream's taproot estimator assumed a key-path
     // spend and underestimated script-path spends by orders of magnitude, which under
-    // byte-priced work means a transaction the network rejects. Where we signed
-    // locally we now know the true size, so check rather than trust.
-    //
-    // Regrinding here is safe: the signature hash does not cover nAnchorHeight,
-    // nCycle or nPowNonce, so a new proof does not invalidate what was signed in
-    // phase 1. The send RPC also uses sign == false, but finishes locally and checks
-    // the signed bytes in FinishTransaction. Only the external PSQT/offline flow
-    // assembles the final transaction elsewhere, where this check cannot run and the
-    // estimate must simply be right. That is why the taproot estimator was fixed
-    // rather than papered over here.
-    if (!grind_err && sign) {
-        const CTransaction final_tx{built->txNew};
-        const FinalTxPow final_pow{GetFinalTxPow(vault, final_tx, built->pow_anchor_height)};
-        if (UintToArith256(cuckatoo::CuckatooProofHash(built->txNew.nCycle)) > UintToArith256(final_pow.target)) {
-            vault.VaultLogPrintf("tx-pow: size estimate ran low (%u estimated, %u actual); regrinding\n",
+    // byte-priced work means a transaction the network rejects. Once signed, the true
+    // size is known, so check rather than trust. If the proof falls short, regrind the
+    // unsigned transaction against the exact size, unlocked, and sign again: a v2
+    // signature covers the old proof, so it cannot be kept (F-623). Signing is
+    // deterministic, so the second signing gives the same size. The send RPC uses
+    // sign == false and signs in FinishTransaction, which runs the same check; only the
+    // external PSQT/offline flow assembles the final transaction elsewhere, where this
+    // check cannot run and the estimate must simply be right. That is why the taproot
+    // estimator was fixed rather than papered over here.
+    std::optional<CMutableTransaction> signed_tx;
+    for (int attempt{0}; sign && !grind_err && !signed_tx; ++attempt) {
+        uint64_t exact_bytes{0};
+        {
+            LOCK(vault.cs_vault);
+            CMutableTransaction candidate{built->txNew};
+            if (auto sign_err{SignProvedTransaction(vault, candidate)}) {
+                grind_err = std::move(sign_err);
+                break;
+            }
+            if (GetTransactionWeight(CTransaction{candidate}) > built->max_tx_weight) {
+                grind_err = _("Transaction too large");
+                break;
+            }
+            const FinalTxPow final_pow{GetFinalTxPow(vault, CTransaction{candidate}, built->pow_anchor_height)};
+            if (UintToArith256(cuckatoo::CuckatooProofHash(candidate.nCycle)) <= UintToArith256(final_pow.target)) {
+                LogFinalTxPow(vault, CTransaction{candidate}, built->pow_anchor_height);
+                signed_tx = std::move(candidate);
+                break;
+            }
+            if (attempt > 0) {
+                grind_err = _("Could not produce per-tx proof-of-work");
+                break;
+            }
+            vault.VaultLogPrintf("tx-pow: size estimate ran low (%u estimated, %u actual); regrinding, then signing again\n",
                                  static_cast<unsigned>(built->pow_bytes), static_cast<unsigned>(final_pow.bytes));
-            grind_err = grind_pow(final_pow.bytes);
+            exact_bytes = final_pow.bytes;
         }
-        if (!grind_err) LogFinalTxPow(vault, CTransaction{built->txNew}, built->pow_anchor_height);
+        grind_err = grind_pow(exact_bytes);
     }
 
-    // Phase 3 — finalize, with the vault locked again. `built` is reset explicitly
-    // on every path out of here: destroying it returns an unkept change key to the
-    // pool, and that touches the vault, so it must happen while the lock is held.
     LOCK(vault.cs_vault);
 
     if (grind_err) {
@@ -1589,6 +1779,7 @@ util::Result<CreatedTransactionResult> CreateTransaction(
         trace_result(false, std::nullopt);
         return util::Error{*grind_err};
     }
+    if (signed_tx) built->txNew = std::move(*signed_tx);
     CTransactionRef tx = MakeTransactionRef(std::move(built->txNew));
 
     if (gArgs.GetBoolArg("-vaultrejectlongchains", DEFAULT_VAULT_REJECT_LONG_CHAINS)) {
@@ -1677,20 +1868,18 @@ util::Result<CreatedTransactionResult> FundTransaction(CVault& vault, const CMut
     return res;
 }
 
-// The agent's key is the first key inside multi_a(2,A,C).
-static std::optional<XOnlyPubKey> AgentKeyFromFundingDescriptor(const std::string& funding_descriptor)
+// The allotment key A of a slh(A) funding descriptor, or nullopt for anything else. Allotments made
+// for the removed co-sign flow have a tr(V,multi_a(2,A,C)) descriptor and are refused.
+static std::optional<uint256> AgentKeyFromFundingDescriptor(const std::string& funding_descriptor)
 {
-    const std::string marker{"multi_a(2,"};
-    const size_t marker_pos{funding_descriptor.find(marker)};
-    if (marker_pos == std::string::npos) return std::nullopt;
-    const size_t key_begin{marker_pos + marker.size()};
-    const size_t key_end{funding_descriptor.find(',', key_begin)};
-    if (key_end == std::string::npos || key_end == key_begin) return std::nullopt;
-    const std::vector<unsigned char> bytes{ParseHex(funding_descriptor.substr(key_begin, key_end - key_begin))};
-    if (bytes.size() != 32) return std::nullopt;
-    const XOnlyPubKey key{bytes};
-    if (!key.IsFullyValid()) return std::nullopt;
-    return key;
+    const std::string prefix{"slh("};
+    if (!funding_descriptor.starts_with(prefix)) return std::nullopt;
+    const size_t key_end{funding_descriptor.find(')')};
+    if (key_end != prefix.size() + 2 * WITNESS_V2_SLHDSA_SIZE) return std::nullopt;
+    const std::string hex{funding_descriptor.substr(prefix.size(), 2 * WITNESS_V2_SLHDSA_SIZE)};
+    if (!IsHex(hex)) return std::nullopt;
+    const std::vector<unsigned char> bytes{ParseHex(hex)};
+    return uint256{Span{bytes}};
 }
 
 // Defined here rather than in vault.cpp: building the bundle needs AvailableCoins, and
@@ -1727,17 +1916,20 @@ util::Result<AgentAllotmentPolicyBundle> CVault::ExportAgentAllotmentPolicyBundl
     if (!desc_spk_man) {
         return util::Error{Untranslated("Agent allotment funding descriptor is not in this vault.")};
     }
-    const auto agent_xonly{AgentKeyFromFundingDescriptor(metadata->funding_descriptor)};
-    if (!agent_xonly) {
-        return util::Error{Untranslated("Agent allotment funding descriptor has no agent key.")};
+    const auto agent_pubkey{AgentKeyFromFundingDescriptor(metadata->funding_descriptor)};
+    if (!agent_pubkey) {
+        return util::Error{Untranslated("This allotment was made for the co-sign flow, which this version no longer has. Its coins can be moved with an ordinary send from this vault: open coin control, unlock its outputs, and send them to an address of this vault.")};
     }
+    // A locked vault yields no private keys, which would surface below as missing key
+    // metadata or a missing agent key; say what the user has to do instead (S0192-A-09).
+    if (IsLocked()) return util::Error{Untranslated("Unlock this vault to export an agent allotment policy bundle.")};
     std::unique_ptr<FlatSigningProvider> provider{desc_spk_man->GetPrivateSigningProvider(funding_script)};
     if (!provider) {
         return util::Error{Untranslated("Agent allotment policy request funding address key metadata is not available.")};
     }
 
-    CKey agent_key;
-    if (!provider->GetKeyByXOnly(*agent_xonly, agent_key) || !agent_key.IsValid()) {
+    SLHDSAKey agent_key;
+    if (!provider->GetSLHDSAKey(*agent_pubkey, agent_key) || !agent_key.IsValid()) {
         return util::Error{Untranslated("Agent allotment agent private key is not available.")};
     }
 
@@ -1758,8 +1950,8 @@ util::Result<AgentAllotmentPolicyBundle> CVault::ExportAgentAllotmentPolicyBundl
         outpoints_to_lock.push_back(coin.outpoint);
     }
 
-    // The vault can spend this output by key path. Lock it so ordinary coin selection
-    // does not spend the agent's allotment that way. Coin control can still select it,
+    // The vault holds a copy of A, so it can spend this output. Lock it so ordinary coin
+    // selection does not spend the agent's allotment. Coin control can still select it,
     // which is how the vault reclaims the output. A collision with the agent would not
     // double-spend, but it would waste a full grind: 50 seconds on a GPU and about 16
     // minutes on a CPU.
@@ -1777,17 +1969,17 @@ util::Result<AgentAllotmentPolicyBundle> CVault::ExportAgentAllotmentPolicyBundl
     AgentAllotmentPolicyBundle bundle;
     bundle.metadata = *metadata;
     bundle.policy_request = request_json;
-    bundle.agent_secret = EncodeSecret(agent_key);
+    bundle.agent_secret = HexStr(agent_key.GetSeed());
     bundle.funding_descriptor = metadata->funding_descriptor;
     bundle.funding_outputs = funding_outputs;
 
     UniValue bundle_json{UniValue::VOBJ};
-    bundle_json.pushKV("type", "quicksilver.agent_allotment_cosign_bundle");
+    bundle_json.pushKV("type", "quicksilver.agent_allotment_bundle");
     bundle_json.pushKV("version", 1);
     bundle_json.pushKV("policy_request", policy);
     bundle_json.pushKV("funding_address", metadata->funding_address);
     bundle_json.pushKV("funding_descriptor", metadata->funding_descriptor);
-    bundle_json.pushKV("agent_secret_wif", bundle.agent_secret);
+    bundle_json.pushKV("agent_secret_seed", bundle.agent_secret);
     UniValue funding_outputs_json{UniValue::VARR};
     for (const AgentAllotmentFundingOutput& output : bundle.funding_outputs) {
         UniValue output_json{UniValue::VOBJ};
@@ -1799,227 +1991,13 @@ util::Result<AgentAllotmentPolicyBundle> CVault::ExportAgentAllotmentPolicyBundl
     bundle_json.pushKV("funding_outputs", std::move(funding_outputs_json));
     bundle.bundle_json = bundle_json.write();
     // bundle.agent_secret and bundle.bundle_json are the hand-over itself and stay
-    // plain strings (the GUI reads them). The UniValue's own copy of the WIF is
+    // plain strings (the GUI reads them). The UniValue's own copy of the seed is
     // wiped here before it is freed (c04-21); the object is not const, so writing
     // through the accessor's reference is defined.
     {
-        std::string& wif_copy{const_cast<std::string&>(bundle_json.find_value("agent_secret_wif").get_str())};
-        memory_cleanse(wif_copy.data(), wif_copy.size());
+        std::string& seed_copy{const_cast<std::string&>(bundle_json.find_value("agent_secret_seed").get_str())};
+        memory_cleanse(seed_copy.data(), seed_copy.size());
     }
     return bundle;
-}
-namespace {
-//! The agent's day is agent::SECONDS_PER_UTC_DAY (agent/allotmentstore.h): the vault
-//! uses the same boundary for the daily limit (F-661).
-using agent::SECONDS_PER_UTC_DAY;
-
-//! What an agent spend sends away from its allotment: every output that is not change back to
-//! the funding script. The chain is feeless, so this equals inputs minus change, the amount the
-//! agent counts against its daily limit. nullopt if an amount is out of range.
-std::optional<CAmount> AgentSpendAmount(const std::vector<CTxOut>& outputs, const CScript& funding_script)
-{
-    CAmount sent{0};
-    for (const CTxOut& out : outputs) {
-        if (!MoneyRange(out.nValue) || !MoneyRange(sent + out.nValue)) return std::nullopt;
-        if (out.scriptPubKey != funding_script) sent += out.nValue;
-    }
-    return sent;
-}
-} // namespace
-
-util::Result<AgentCosignResult> CVault::CosignAgentAllotmentSpend(const std::string& psqt_base64)
-{
-    PartiallySignedQuicksilverTransaction request;
-    std::string decode_error;
-    if (!DecodeBase64PSQT(request, psqt_base64, decode_error)) {
-        return util::Error{Untranslated(decode_error)};
-    }
-
-    // Stop and the entire refusal/sign/commit sequence share this lock. A stop
-    // cannot race a signature into existence after its stopped record is saved.
-    LOCK(cs_vault);
-    const auto records{ListAgentAllotmentRecords()};
-    const AgentAllotmentRecord* record{nullptr};
-    for (const auto& input : request.inputs) {
-        const auto found{std::find_if(records.begin(), records.end(), [&](const auto& candidate) {
-            return input.witness_utxo.scriptPubKey == GetScriptForDestination(DecodeDestination(candidate.funding_address));
-        })};
-        if (found == records.end()) {
-            return util::Error{Untranslated("Agent spend request spends an output that is not this vault's agent allotment.")};
-        }
-        if (record && record->id != found->id) {
-            return util::Error{Untranslated("Agent spend request mixes inputs from more than one allotment.")};
-        }
-        record = &*found;
-    }
-    if (!record) {
-        return util::Error{Untranslated("Agent spend request spends an output that is not this vault's agent allotment.")};
-    }
-    if (record->stopped_time != 0) {
-        return util::Error{Untranslated("This agent allotment is stopped. The vault no longer co-signs for it.")};
-    }
-
-    CoinFilterParams filter;
-    filter.skip_locked = false;
-    const auto coins{AvailableCoins(*this, /*coinControl=*/nullptr, filter).All()};
-    for (size_t i = 0; i < request.inputs.size(); ++i) {
-        const auto found{std::find_if(coins.begin(), coins.end(), [&](const COutput& coin) {
-            return coin.outpoint == request.tx->vin[i].prevout && coin.txout == request.inputs[i].witness_utxo;
-        })};
-        if (found == coins.end()) {
-            return util::Error{Untranslated("Agent spend request spends an output this vault does not hold unspent.")};
-        }
-    }
-
-    FlatSigningProvider public_provider;
-    std::string parse_error;
-    auto parsed{Parse(record->funding_descriptor, public_provider, parse_error, /*require_checksum=*/true)};
-    if (parsed.size() != 1) {
-        return util::Error{Untranslated("Agent allotment funding descriptor could not be parsed.")};
-    }
-    std::shared_ptr<Descriptor> descriptor{std::move(parsed[0])};
-    std::vector<CScript> scripts;
-    if (!descriptor->Expand(0, public_provider, scripts, public_provider) || scripts.size() != 1 ||
-        scripts[0] != request.inputs[0].witness_utxo.scriptPubKey || public_provider.tr_trees.size() != 1) {
-        return util::Error{Untranslated("Agent allotment funding descriptor did not produce its funding script.")};
-    }
-    const auto agent_key{AgentKeyFromFundingDescriptor(record->funding_descriptor)};
-    const auto spend_data{public_provider.tr_trees.begin()->second.GetSpendData()};
-    if (!agent_key || spend_data.scripts.size() != 1) {
-        return util::Error{Untranslated("Agent allotment funding descriptor has no agent key.")};
-    }
-    const auto& leaf{spend_data.scripts.begin()->first};
-    const uint256 leaf_hash{ComputeTapleafHash(leaf.second, leaf.first)};
-    const auto signature_key{std::make_pair(*agent_key, leaf_hash)};
-    PartiallySignedQuicksilverTransaction canonical{*request.tx};
-    for (size_t i = 0; i < canonical.inputs.size(); ++i) canonical.inputs[i].witness_utxo = request.inputs[i].witness_utxo;
-    const auto txdata{PrecomputePSQTData(canonical)};
-    for (size_t i = 0; i < request.inputs.size(); ++i) {
-        const auto& input{request.inputs[i]};
-        const auto signature{input.m_tap_script_sigs.find(signature_key)};
-        // A supplied final/key-path witness or cosigner signature cannot stand in
-        // for A's signature on the canonical stored leaf.
-        if (!input.final_script_sig.empty() || !input.final_script_witness.IsNull() || !input.m_tap_key_sig.empty() ||
-            input.m_tap_script_sigs.size() != 1 || signature == input.m_tap_script_sigs.end()) {
-            return util::Error{Untranslated("Agent spend request is not signed by the agent's key.")};
-        }
-        ScriptExecutionData execdata;
-        execdata.m_annex_init = true;
-        execdata.m_annex_present = false;
-        execdata.m_tapleaf_hash_init = true;
-        execdata.m_tapleaf_hash = leaf_hash;
-        execdata.m_codeseparator_pos_init = true;
-        execdata.m_codeseparator_pos = 0xFFFFFFFF;
-        const MutableTransactionSignatureChecker checker{&*request.tx, static_cast<unsigned int>(i), input.witness_utxo.nValue, txdata, MissingDataBehavior::FAIL};
-        if (!checker.CheckSchnorrSignature(signature->second, *agent_key, SigVersion::TAPSCRIPT, execdata)) {
-            return util::Error{Untranslated("Agent spend request is not signed by the agent's key.")};
-        }
-    }
-
-    // Genesis height and a zero nonce are valid. Only an all-zero cycle is unproved.
-    if (std::all_of(request.tx->nCycle.begin(), request.tx->nCycle.end(), [](uint32_t edge) { return edge == 0; })) {
-        return util::Error{Untranslated("Agent spend request carries no proof of work; the agent proves before it hands the request over.")};
-    }
-    // Resolve an immutable tip hash and its ancestor without an asserting height
-    // lookup: the active chain can retreat between these interface calls.
-    const auto tip{chain().getTipLocator()};
-    int tip_height{-1};
-    const uint32_t anchor{request.tx->nAnchorHeight};
-    bool tip_active{false};
-    bool anchor_active{false};
-    if (tip.vHave.empty() || !chain().findBlock(tip.vHave.front(), FoundBlock{}.height(tip_height).inActiveChain(tip_active)) ||
-        !tip_active || tip_height < 0 || anchor > static_cast<uint32_t>(tip_height) ||
-        static_cast<uint32_t>(tip_height) - anchor > static_cast<uint32_t>(Params().GetConsensus().nMaxAnchorAge) ||
-        !chain().findAncestorByHeight(tip.vHave.front(), static_cast<int>(anchor), FoundBlock{}.inActiveChain(anchor_active)) || !anchor_active) {
-        return util::Error{Untranslated("Agent spend request's proof has expired. Ask the agent for a fresh request.")};
-    }
-
-    // F-661: the vault enforces the allotment's daily limit too, not only the agent. What it has
-    // co-signed is the transactions it committed with this allotment's tag, which vault.dat
-    // already holds, so the count survives a restart without a record of its own. Every one
-    // counts whatever its state: a co-signed transaction is fully signed, and anyone holding it
-    // can still broadcast it.
-    if (record->daily_limit > 0) {
-        const auto amount{AgentSpendAmount(request.tx->vout, scripts[0])};
-        if (!amount) return util::Error{Untranslated("Agent spend request's amounts are out of range.")};
-        const int64_t today{TicksSinceEpoch<std::chrono::seconds>(NodeClock::now()) / SECONDS_PER_UTC_DAY};
-        CAmount cosigned_today{0};
-        for (const auto& [_, wtx] : mapVault) {
-            const auto tag{wtx.mapValue.find("agent_allotment")};
-            if (tag == wtx.mapValue.end() || tag->second != record->id) continue;
-            if (static_cast<int64_t>(wtx.nTimeReceived) / SECONDS_PER_UTC_DAY != today) continue;
-            const auto sent{AgentSpendAmount(wtx.tx->vout, scripts[0])};
-            if (!sent || !MoneyRange(cosigned_today + *sent)) {
-                return util::Error{Untranslated("Agent spend request's amounts are out of range.")};
-            }
-            cosigned_today += *sent;
-        }
-        const CAmount remaining{cosigned_today >= record->daily_limit ? 0 : record->daily_limit - cosigned_today};
-        if (*amount > remaining) {
-            return util::Error{Untranslated("This spend would take the agent allotment over its daily limit. The limit resets at 00:00 UTC.")};
-        }
-    }
-
-    if (IsLocked()) return util::Error{Untranslated("Unlock this vault to co-sign an agent spend request.")};
-    VaultDescriptor stored{descriptor, /*creation_time=*/0, /*range_start=*/0, /*range_end=*/0, /*next_index=*/0};
-    auto* manager{GetDescriptorScriptPubKeyMan(stored)};
-    const auto private_provider{manager ? manager->GetPrivateSigningProvider(scripts[0]) : nullptr};
-    // C is the second key inside multi_a(2,A,C), not the tr() reclaim key V.
-    const size_t agent_begin{record->funding_descriptor.find("multi_a(2,") + std::string("multi_a(2,").size()};
-    const size_t cosigner_begin{record->funding_descriptor.find(',', agent_begin) + 1};
-    const size_t cosigner_end{record->funding_descriptor.find(')', cosigner_begin)};
-    const auto cosigner_bytes{ParseHex(record->funding_descriptor.substr(cosigner_begin, cosigner_end - cosigner_begin))};
-    CKey cosigner;
-    if (cosigner_bytes.size() != 32 || !private_provider || !private_provider->GetKeyByXOnly(XOnlyPubKey{cosigner_bytes}, cosigner)) {
-        return util::Error{Untranslated("Agent allotment cosigner private key is not available.")};
-    }
-    public_provider.keys.clear();
-    public_provider.keys.emplace(cosigner.GetPubKey().GetID(), cosigner);
-
-    // Rebuild from the known outputs and verified A signatures, so caller-supplied
-    // finalization metadata cannot select a different spending path.
-    PartiallySignedQuicksilverTransaction signing{std::move(canonical)};
-    for (size_t i = 0; i < signing.inputs.size(); ++i) {
-        signing.inputs[i].witness_utxo = request.inputs[i].witness_utxo;
-        signing.inputs[i].m_tap_script_sigs.emplace(signature_key, request.inputs[i].m_tap_script_sigs.at(signature_key));
-        if (!SignPSQTInput(public_provider, signing, i, &txdata, SIGHASH_DEFAULT)) {
-            return util::Error{Untranslated("Agent spend request could not be co-signed.")};
-        }
-    }
-    CMutableTransaction extracted;
-    if (!FinalizeAndExtractPSQT(signing, extracted)) {
-        return util::Error{Untranslated("Agent spend request could not be finalized.")};
-    }
-    const CTransactionRef tx{MakeTransactionRef(std::move(extracted))};
-    // Change returned to the allotment stays the agent's: its next request spends it. Lock
-    // it as the export locks the funding outputs, before anything is broadcast.
-    std::vector<COutPoint> change_outpoints;
-    for (uint32_t i = 0; i < tx->vout.size(); ++i) {
-        if (tx->vout[i].scriptPubKey == scripts[0]) change_outpoints.emplace_back(tx->GetHash(), i);
-    }
-    if (!change_outpoints.empty() &&
-        !LockCoinsWithinTxn(*this, change_outpoints, /*process_desc=*/"lock agent change outputs")) {
-        return util::Error{Untranslated("Agent spend request's change could not be reserved for the agent.")};
-    }
-    const auto unlock_change{[&]() EXCLUSIVE_LOCKS_REQUIRED(cs_vault) {
-        VaultBatch batch(GetDatabase());
-        for (const COutPoint& outpoint : change_outpoints) UnlockCoin(outpoint, &batch);
-    }};
-    // CommitTransaction can throw; the change of a transaction that was never
-    // committed must not stay locked, in memory or on disk (S0192-A-02).
-    std::optional<CommitTransactionResult> committed;
-    try {
-        committed.emplace(CommitTransaction(tx, {{"agent_allotment", record->id}}, {}));
-    } catch (...) {
-        unlock_change();
-        throw;
-    }
-    if (!*committed) {
-        unlock_change();
-        return util::Error{Untranslated(committed->reject_reason)};
-    }
-    // A spend the node did not accept yet is still committed: the change stays
-    // reserved for the agent, and the refusal goes back to the caller.
-    return AgentCosignResult{tx, *committed};
 }
 } // namespace vault

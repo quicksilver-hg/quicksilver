@@ -104,6 +104,7 @@ ALLOWED_WHOLE = {
     ("src/test/util_tests.cpp", "utf16_lone_low_surrogate_throws"): "BENIGN: exercises the Win32 UTF-8/UTF-16 conversion API",
     ("src/test/util_tests.cpp", "utf16_embedded_nul_round_trip"): "BENIGN: exercises the Win32 UTF-8/UTF-16 conversion API",
     ("src/test/util_coverage_tests.cpp", "win32_error_string_format"): "BENIGN: Win32ErrorString exists only on Windows",
+    ("src/test/allocator_tests.cpp", "lockedpool_live_locks_on_windows"): "BENIGN: only the Win32 allocator grows its lock quota (the working set) on demand (F-730); POSIX locking stops at RLIMIT_MEMLOCK, which the process cannot raise",
     ("src/test/getarg_tests.cpp", "win_argv_valid_unicode_converts"): "BENIGN: exercises the Win32 command-line UTF-16 conversion, which exists only on Windows",
     ("src/test/getarg_tests.cpp", "win_argv_trailing_lone_high_names_argument_2"): "BENIGN: an unpaired UTF-16 surrogate is refused only on Windows, where the command line is wide",
     ("src/test/getarg_tests.cpp", "win_argv_lone_low_names_argument_1"): "BENIGN: an unpaired UTF-16 surrogate is refused only on Windows, where the command line is wide",

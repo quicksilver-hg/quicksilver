@@ -304,8 +304,8 @@ static RPCHelpMan waitforblock()
                         {RPCResult::Type::NUM, "height", "Block height"},
                     }},
                 RPCExamples{
-                    HelpExampleCli("waitforblock", "\"0000000000079f8ef3d2c688c244eb7a4570b24c9ed7b4a8c619eb02596f8862\" 1000")
-            + HelpExampleRpc("waitforblock", "\"0000000000079f8ef3d2c688c244eb7a4570b24c9ed7b4a8c619eb02596f8862\", 1000")
+                    HelpExampleCli("waitforblock", "\"c9144acae20212e57e9e59f34a681bd25f55d81438001c424ebb95cd4869bcf3\" 1000")
+            + HelpExampleRpc("waitforblock", "\"c9144acae20212e57e9e59f34a681bd25f55d81438001c424ebb95cd4869bcf3\", 1000")
                 },
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
@@ -454,8 +454,8 @@ static RPCHelpMan getblockfrompeer()
         },
         RPCResult{RPCResult::Type::OBJ, "", /*optional=*/false, "", {}},
         RPCExamples{
-            HelpExampleCli("getblockfrompeer", "\"00000000c937983704a73af28acdec37b049d214adbda81d7e2a3dd146f6ed09\" 0")
-            + HelpExampleRpc("getblockfrompeer", "\"00000000c937983704a73af28acdec37b049d214adbda81d7e2a3dd146f6ed09\" 0")
+            HelpExampleCli("getblockfrompeer", "\"c9144acae20212e57e9e59f34a681bd25f55d81438001c424ebb95cd4869bcf3\" 0")
+            + HelpExampleRpc("getblockfrompeer", "\"c9144acae20212e57e9e59f34a681bd25f55d81438001c424ebb95cd4869bcf3\" 0")
         },
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
@@ -560,8 +560,8 @@ static RPCHelpMan getblockheader()
                         RPCResult::Type::STR_HEX, "", "A string that is serialized, hex-encoded data for block 'hash'"},
                 },
                 RPCExamples{
-                    HelpExampleCli("getblockheader", "\"00000000c937983704a73af28acdec37b049d214adbda81d7e2a3dd146f6ed09\"")
-            + HelpExampleRpc("getblockheader", "\"00000000c937983704a73af28acdec37b049d214adbda81d7e2a3dd146f6ed09\"")
+                    HelpExampleCli("getblockheader", "\"c9144acae20212e57e9e59f34a681bd25f55d81438001c424ebb95cd4869bcf3\"")
+            + HelpExampleRpc("getblockheader", "\"c9144acae20212e57e9e59f34a681bd25f55d81438001c424ebb95cd4869bcf3\"")
                 },
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
@@ -762,8 +762,8 @@ static RPCHelpMan getblock()
                 }},
         },
                 RPCExamples{
-                    HelpExampleCli("getblock", "\"00000000c937983704a73af28acdec37b049d214adbda81d7e2a3dd146f6ed09\"")
-            + HelpExampleRpc("getblock", "\"00000000c937983704a73af28acdec37b049d214adbda81d7e2a3dd146f6ed09\"")
+                    HelpExampleCli("getblock", "\"c9144acae20212e57e9e59f34a681bd25f55d81438001c424ebb95cd4869bcf3\"")
+            + HelpExampleRpc("getblock", "\"c9144acae20212e57e9e59f34a681bd25f55d81438001c424ebb95cd4869bcf3\"")
                 },
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
@@ -980,12 +980,12 @@ static RPCHelpMan gettxoutsetinfo()
                     HelpExampleCli("gettxoutsetinfo", "") +
                     HelpExampleCli("gettxoutsetinfo", R"("none")") +
                     HelpExampleCli("gettxoutsetinfo", R"("none" 1000)") +
-                    HelpExampleCli("gettxoutsetinfo", R"("none" '"00000000c937983704a73af28acdec37b049d214adbda81d7e2a3dd146f6ed09"')") +
+                    HelpExampleCli("gettxoutsetinfo", R"("none" '"c9144acae20212e57e9e59f34a681bd25f55d81438001c424ebb95cd4869bcf3"')") +
                     HelpExampleCli("-named gettxoutsetinfo", R"(hash_type='muhash' use_index='false')") +
                     HelpExampleRpc("gettxoutsetinfo", "") +
                     HelpExampleRpc("gettxoutsetinfo", R"("none")") +
                     HelpExampleRpc("gettxoutsetinfo", R"("none", 1000)") +
-                    HelpExampleRpc("gettxoutsetinfo", R"("none", "00000000c937983704a73af28acdec37b049d214adbda81d7e2a3dd146f6ed09")")
+                    HelpExampleRpc("gettxoutsetinfo", R"("none", "c9144acae20212e57e9e59f34a681bd25f55d81438001c424ebb95cd4869bcf3")")
                 },
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
@@ -1840,9 +1840,9 @@ static RPCHelpMan getblockstats()
                 {RPCResult::Type::NUM, "utxo_size_inc_actual", /*optional=*/true, "The increase/decrease in size for the utxo index, not counting unspendables"},
             }},
                 RPCExamples{
-                    HelpExampleCli("getblockstats", R"('"00000000c937983704a73af28acdec37b049d214adbda81d7e2a3dd146f6ed09"' '["mintxsize","avgtxsize"]')") +
+                    HelpExampleCli("getblockstats", R"('"c9144acae20212e57e9e59f34a681bd25f55d81438001c424ebb95cd4869bcf3"' '["mintxsize","avgtxsize"]')") +
                     HelpExampleCli("getblockstats", R"(1000 '["mintxsize","avgtxsize"]')") +
-                    HelpExampleRpc("getblockstats", R"("00000000c937983704a73af28acdec37b049d214adbda81d7e2a3dd146f6ed09", ["mintxsize","avgtxsize"])") +
+                    HelpExampleRpc("getblockstats", R"("c9144acae20212e57e9e59f34a681bd25f55d81438001c424ebb95cd4869bcf3", ["mintxsize","avgtxsize"])") +
                     HelpExampleRpc("getblockstats", R"(1000, ["mintxsize","avgtxsize"])")
                 },
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
@@ -2551,7 +2551,7 @@ static RPCHelpMan getdescriptoractivity()
             },
         },
         RPCExamples{
-            HelpExampleCli("getdescriptoractivity", "'[\"000000000000000000001347062c12fded7c528943c8ce133987e2e2f5a840ee\"]' '[\"addr(hg1qzl6nsgqzu89a66l50cvwapnkw5shh23zumhgem)\"]'")
+            HelpExampleCli("getdescriptoractivity", "'[\"c9144acae20212e57e9e59f34a681bd25f55d81438001c424ebb95cd4869bcf3\"]' '[\"addr(hg1qzl6nsgqzu89a66l50cvwapnkw5shh23zumhgem)\"]'")
         },
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
@@ -2754,8 +2754,8 @@ static RPCHelpMan getblockfilter()
                         {RPCResult::Type::STR_HEX, "header", "the hex-encoded filter header"},
                     }},
                 RPCExamples{
-                    HelpExampleCli("getblockfilter", "\"00000000c937983704a73af28acdec37b049d214adbda81d7e2a3dd146f6ed09\" \"basic\"") +
-                    HelpExampleRpc("getblockfilter", "\"00000000c937983704a73af28acdec37b049d214adbda81d7e2a3dd146f6ed09\", \"basic\"")
+                    HelpExampleCli("getblockfilter", "\"c9144acae20212e57e9e59f34a681bd25f55d81438001c424ebb95cd4869bcf3\" \"basic\"") +
+                    HelpExampleRpc("getblockfilter", "\"c9144acae20212e57e9e59f34a681bd25f55d81438001c424ebb95cd4869bcf3\", \"basic\"")
                 },
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {

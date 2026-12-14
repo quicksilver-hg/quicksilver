@@ -51,6 +51,9 @@ void HandleVaultError(const std::shared_ptr<CVault> vault, DatabaseStatus& statu
 //! Signed 1d (G-01): a transaction the vault kept but this node has not accepted yet.
 bilingual_str NotAcceptedText(const std::string& reason);
 void AppendLastProcessedBlock(UniValue& entry, const CVault& vault) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault);
+//! Throw RPC_IN_WARMUP until the vault has processed a block (during -reindex, before
+//! the first block connects), for calls that need the vault's tip (S0203-B-05).
+void EnsureVaultHasProcessedABlock(const CVault& vault) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault);
 } //  namespace vault
 
 #endif // QUICKSILVER_VAULT_RPC_UTIL_H

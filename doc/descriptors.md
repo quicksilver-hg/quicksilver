@@ -12,7 +12,6 @@ Supporting RPCs are:
 - `generatetodescriptor` takes as input a descriptor and generates coins to it
   (`sandbox` only).
 - `utxoupdatepsqt` takes as input descriptors to add information to the psqt.
-- `createmultisig` returns a descriptor as well.
 - `importdescriptors` takes as input descriptors to import into a vault.
 - `listdescriptors` outputs descriptors imported into a vault.
 - `scanblocks` takes as input descriptors to scan for in blocks and returns the
@@ -26,7 +25,16 @@ documentation for the functions mentioned above.
 
 ## Features
 
+Which outputs a transaction may create is narrower than what descriptors can
+describe. Before the post-quantum fork height (block 27,000 on main), relay
+accepts only P2PKH and P2WPKH outputs and data (`OP_RETURN`) outputs. From the
+fork height a block may create only witness v2 (`slh`) outputs and data
+outputs. The vault makes only the output types it may create. The other forms
+below are still parsed, so coins already at such outputs can be found, imported
+and spent.
+
 Output descriptors currently support:
+- Witness v2 outputs (SLH-DSA, post-quantum), through the `slh` function.
 - Pay-to-pubkey scripts (P2PK), through the `pk` function.
 - Pay-to-pubkey-hash scripts (P2PKH), through the `pkh` function.
 - Pay-to-witness-pubkey-hash scripts (P2WPKH), through the `wpkh` function.
@@ -43,6 +51,9 @@ Output descriptors currently support:
 
 ## Examples
 
+- `slh(qprv.../360h/9556h/0h/0h/*h)` describes the witness v2 receiving
+  addresses a mainnet vault derives (`/1h/*h` for change); the vault writes
+  this descriptor itself. See [SLH-DSA key derivation](design/slhdsa-key-derivation.md).
 - `pk(0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798)` describes a P2PK output with the specified public key.
 - `pkh(02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5)` describes a P2PKH output with the specified public key.
 - `wpkh(02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9)` describes a P2WPKH output with the specified public key.
@@ -59,13 +70,17 @@ Output descriptors currently support:
 - `tr(c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5,{pk(fff97bd5755eeea420453a14355235d382f6472f8568a18b2f057a1460297556),pk(e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13)})` describes a P2TR output with the `c6...` x-only pubkey as internal key, and two script paths.
 - `tr(c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5,sortedmulti_a(2,2f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4,5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc))` describes a P2TR output with the `c6...` x-only pubkey as internal key, and a single `multi_a` script that needs 2 signatures with 2 specified x-only keys, which will be sorted lexicographically.
 - `wsh(sortedmulti(2,[6f53d49c/44h/1h/0h]squb6boa1WNtWN3Sm9jFtjycGECdBhvHmEAWvyztav9CxvVnZTqMDucxbSkBJx11wX8q9md7EpdVdBoQBBv8cpkBWeyYmPMECtrX4yihDnodaTm/0/*,[e6807791/44h/1h/0h]squb6bENjtr4vz13SGzi2wsHhruJCDncDb1pbQcSmwq4Z1eVSSMU3C6zLAn37EYVFPcAxoqzM7au2BERTsWvXGohRF3hSmxNujZMSMgrbggQQQs/0/*,[367c9cfa/44h/1h/0h]squb6bx6bXqzuZB6QmUKyey4f3mpRBy73Y9T2eh5WQWLv7UVW6Hp8JA8oEqzgsJbYrVoN3JAfxRLdrYQ47rA48rsRRNK8bYZf8yEPwsY4Tg51Yj/0/*))#4hf6x5a8` describes a *2-of-3* multisig. For brevity, the internal "change" descriptor accompanying the above external "receiving" descriptor is not included here, but it typically differs only in the qpub derivation steps, ending in `/1/*` for change addresses.
-- `wsh(thresh(4,pk([7258e4f9/44h/1h/0h]squb6adZZVxiprAXGZ9RWmJtzaciCLvEuzhxmbpmRMxNp1k1kPESXoBy1MTXNqdw8BHiPnJDN5i7ZGE3zvq6iZGFWdzKAzavZtBsePER6yqzhPF/0/*),s:pk([c80b1469/44h/1h/0h]squb6b7Bm2THjHHXS2Pp7Fst5rgFNA5gRkFPou1m91AcZHdQwcWQdu5BGwrt6F2kVaQSsutGDiXYptQvEkT5AJnqaDgVBhtenvFKyH2oF4gUsji/0/*),s:pk([4e5024fe/44h/1h/0h]squb6bQZdV9Fk9UfVx6TNGoBCv33ny1eotDquiRDSVjgi7gz39XH8sswh3jCTgMbH3rWgh1Y6Hc4wWD3yuFvY5ytkzQ74WzSUSVCHujYvUj9CYT/0/*),s:pk([3b1d1ee9/44h/1h/0h]squb6apvGFXfsD38Hc2GqsTUvJBVdd2uzQAFWVH4bPnxB1R1WABGcb2146DwurcPyrp3woxSbjHPoW8op4jt5GqPSD4qkxcgvkHXQGFdXthCNXx/0/*),sln:after(840000),sln:after(1050000),sln:after(1260000)))#eksjc05r` describes a Miniscript multisig with spending policy: `thresh(4,pk(key_1),pk(key_2),pk(key_3),pk(key_4),after(t1),after(t2),after(t3))` that starts as 4-of-4 and "decays" to 3-of-4, 2-of-4, and finally 1-of-4 at each future halvening block height. For brevity, the internal "change" descriptor accompanying the above external "receiving" descriptor is not included here, but it typically differs only in the qpub derivation steps, ending in `/1/*` for change addresses.
 
 ## Reference
 
 Descriptors consist of several types of expressions. The top level expression is either a `SCRIPT`, or `SCRIPT#CHECKSUM` where `CHECKSUM` is an 8-character alphanumeric descriptor checksum.
 
 `SCRIPT` expressions:
+- `slh(KEY)` (top level only): witness v2 output locked by an SLH-DSA-SHA2-128s
+  public key. `KEY` is a 32-byte public key in hex (one watch-only output), a
+  48-byte seed in hex (one output with its private key), or an extended key
+  whose every derivation step is hardened and that ends in a hardened range
+  (`/*h`). A range is derived only from the private extended key.
 - `sh(SCRIPT)` (top level only): P2SH embed the argument.
 - `wsh(SCRIPT)` (top level only): P2WSH embed the argument.
 - `pk(KEY)` (anywhere): P2PK output for the given public key.
@@ -107,14 +122,16 @@ Descriptors consist of several types of expressions. The top level expression is
 `ADDR` expressions are any type of supported address:
 - P2PKH addresses (base58, using the prefixes defined by the selected network). Note that P2PKH addresses in descriptors cannot be used for P2PK outputs (use the `pk` function instead).
 - P2SH addresses (base58, using the prefixes defined by the selected network).
-- Bech32 and bech32m addresses (of the form `hg1...` for mainnet, `phg1...` for publictest, or `shg1...` for sandbox).
+- Bech32 and bech32m addresses (of the form `hg1...` for mainnet, `phg1...` for publictest, or `shg1...` for sandbox). A witness v2 (`slh`) address is a bech32m address.
 
 ## Explanation
 
 ### Single-key scripts
 
-Quicksilver supports P2PK, P2PKH, P2WPKH, P2SH scripts, and P2WSH scripts.
-Witness programs are always top-level outputs and cannot be embedded in P2SH.
+Descriptors describe P2PK, P2PKH, P2WPKH, P2SH, P2WSH, P2TR and witness v2
+(`slh`) outputs; see [Features](#features) for which of them a transaction may
+create. Witness programs are always top-level outputs and cannot be embedded in
+P2SH.
 
 To describe these, we model these as functions. The functions `pk`
 (P2PK), `pkh` (P2PKH) and `wpkh` (P2WPKH) take as input a `KEY` expression, and return the
@@ -124,6 +141,9 @@ outputs with the input as embedded script. The names of the functions do
 not contain "p2" for brevity.
 
 ### Multisig
+
+The vault no longer makes multisig outputs, and relay refuses new ones; these
+functions remain so that coins already at such outputs can be found and spent.
 
 Several pieces of software use multi-signature (multisig) scripts based
 on the OP_CHECKMULTISIG opcode. To support these, we introduce the
@@ -144,55 +164,6 @@ combination of child keys from each wildcard path.
 Key order does not matter for `sortedmulti()`. `sortedmulti()` behaves in the same way
 as `multi()` does but the keys are reordered in the resulting script such that they
 are lexicographically ordered.
-
-#### Basic multisig example
-
-For a good example of a basic M-of-N multisig between multiple participants using
-vaults and PSQTs, as well as a signing flow, see [this functional test](../test/functional/vault_multisig_descriptor_psqt.py).
-
-Disclaimers: It is important to note that this example serves as a quick-start and is kept basic for readability. A downside of the approach
-outlined here is that each participant must maintain (and backup) two separate vaults: a signer and the corresponding multisig.
-It should also be noted that privacy best-practices are not "by default" here - participants should take care to only use the signer to sign
-transactions related to the multisig. Lastly, it is not recommended to use anything other than a Quicksilver vault to serve as your
-signer(s). Other vaults, whether hardware or software, likely impose additional checks and safeguards to prevent users from signing transactions that
-could lead to loss of funds, or are deemed security hazards. Conforming to various 3rd-party checks and verifications is not in the scope of this example.
-
-The basic steps are:
-
-  1. Every participant generates a qpub. The most straightforward way is to create a new vault which we will refer to as
-     the participant's signer vault. Avoid reusing this vault for any purpose other than signing transactions from the
-     corresponding multisig we are about to create. Hint: extract the vault's qpubs using `listdescriptors` and pick the one from the
-     `pkh` descriptor since it is least likely to be accidentally reused
-  2. Create a tracking-only vault (blank, private keys disabled). Now the multisig is created by importing the external and internal descriptors:
-     `wsh(sortedmulti(<M>,QPUB1/0/*,QPUB2/0/*,…,QPUBN/0/*))` and `wsh(sortedmulti(<M>,QPUB1/1/*,QPUB2/1/*,…,QPUBN/1/*))`
-     (one descriptor w/ `0` for receiving addresses and another w/ `1` for change). Every participant does this. All key origin information (master key fingerprint and all derivation steps) should be included with qpubs for proper support of hardware devices / external signers
-  3. A receiving address is generated for the multisig. As a check to ensure step 2 was done correctly, every participant
-     should verify they get the same addresses
-  4. Funds are sent to the resulting address
-  5. A sending transaction from the multisig is created using `vaultcreatefundedpsqt` (anyone can initiate this). It is simple to do
-     this in the GUI by going to the Transfer tab in the multisig vault and creating an unsigned transaction (PSQT)
-  6. At least `M` participants check the PSQT with their multisig using `decodepsqt` to verify the transaction is OK before signing it.
-  7. (If OK) the participant signs the PSQT with their signer vault using `vaultprocesspsqt`. It is simple to do this in the GUI by
-     loading the PSQT from file and signing it
-  8. The signed PSQTs are collected with `combinepsqt`, finalized w/ `finalizepsqt`, and then the resulting transaction is broadcasted
-     to the network. Note that any vault (eg one of the signers or multisig) is capable of doing this.
-  9. Checks that balances are correct after the transaction has been included in a block
-
-You may prefer a daisy chained signing flow where each participant signs the PSQT one after another until
-the PSQT has been signed `M` times and is "complete." For the most part, the steps above remain the same, except (6, 7)
-change slightly from signing the original PSQT in parallel to signing it in series. `combinepsqt` is not necessary with
-this signing flow and the last (`m`th) signer can just broadcast the PSQT after signing. Note that a parallel signing flow may be
-preferable in cases where there are more signers. This signing flow is also included in the test / Python example.
-[The test](../test/functional/vault_multisig_descriptor_psqt.py) is meant to be documentation as much as it is a functional test, so
-it is kept as simple and readable as possible.
-
-#### Basic Miniscript-enabled "decaying" multisig example
-
-For an example of a multisig that starts as 4-of-4 and "decays" to 3-of-4, 2-of-4, and finally 1-of-4 at each future halvening block height, see [this functional test](../test/functional/vault_miniscript_decaying_multisig_descriptor_psqt.py).
-
-This has the same "architecture" and signing flow as the above [Basic multisig example](#basic-multisig-example). The basic steps are identical aside from the descriptor that defines this vault, which is of the form: `wsh(thresh(4,pk(QPUB1),s:pk(QPUB2),s:pk(QPUB3),s:pk(QPUB4),sln:after(t1),sln:after(t2),sln:after(t3)))`.
-
-[The test](../test/functional/vault_miniscript_decaying_multisig_descriptor_psqt.py) is meant to be documentation as much as it is a functional test, so it is kept as simple and readable as possible.
 
 ### BIP32 derived keys and chains
 

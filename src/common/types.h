@@ -19,6 +19,8 @@ enum class PSQTError {
     MISSING_INPUTS,
     SIGHASH_MISMATCH,
     UNSUPPORTED,
+    //! A signature to be made covers the proof-of-work, which the transaction does not have yet (F-623).
+    POW_TAIL_MISSING,
 };
 } // namespace common
 

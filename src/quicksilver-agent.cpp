@@ -15,6 +15,7 @@
 #include <chainparamsbase.h>
 #include <clientversion.h>
 #include <common/args.h>
+#include <common/lockedmemory.h>
 #include <common/system.h>
 #include <compat/compat.h>
 #include <consensus/amount.h>
@@ -30,6 +31,7 @@
 #include <protocol.h>
 #include <span.h>
 #include <streams.h>
+#include <support/lockedpool.h>
 #include <tinyformat.h>
 #include <util/exception.h>
 #include <util/fs.h>
@@ -54,8 +56,10 @@
 #include <ios>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -94,17 +98,18 @@ static void SetupAgentArgs(ArgsManager& argsman)
     argsman.AddArg("-scantxoutset=<json>", "JSON result from quicksilver-cli scantxoutset start. Use '-' to read from standard input.", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
     argsman.AddArg("-fundingaddress=<address>", "Agent funding address for importrecovery.", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
     argsman.AddArg("-policyrequest=<json>", "Agent Allotment Gateway policy request JSON. Use '-' to read from standard input.", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
-    argsman.AddArg("-policybundle=<json>", "Agent Allotment Gateway policy, agent key, public descriptor, and funding-output co-sign bundle JSON. Use '-' to read from standard input.", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
+    argsman.AddArg("-policybundle=<json>", "Agent allotment bundle JSON from the vault: the policy, the agent's key, the public descriptor and the funding outputs. Use '-' to read from standard input.", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
     argsman.AddArg("-paymentreceipt=<json>", "Agent payment receipt JSON with a post-handoff funding output. May be specified multiple times; use '-' to read one receipt from standard input.", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
-    argsman.AddArg("-spendamount=<cinnabar>", "Spend amount in cinnabar for checkpolicy/checkbundle/signbundle.", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
-    argsman.AddArg("-spenttoday=<cinnabar>", "Amount already spent today in cinnabar for checkpolicy/checkbundle/signbundle. If omitted, checkbundle and signbundle sum today's SPENT receipt activity; checkpolicy defaults to 0.", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
-    argsman.AddArg("-prevtxid=<hex>", "Optional funding transaction id for signbundle. If omitted, signbundle selects from funding_outputs in the bundle.", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
-    argsman.AddArg("-prevout=<n>", "Optional funding transaction output index for signbundle. If omitted, signbundle selects from funding_outputs in the bundle.", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
-    argsman.AddArg("-prevamount=<cinnabar>", "Optional funding transaction output amount in cinnabar for signbundle. If omitted, signbundle selects from funding_outputs in the bundle.", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
-    argsman.AddArg("-destination=<address>", "Spend destination address for signbundle.", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
+    argsman.AddArg("-spendamount=<cinnabar>", "Spend amount in cinnabar for checkpolicy/spend.", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
+    argsman.AddArg("-spenttoday=<cinnabar>", "Amount already spent today in cinnabar for checkpolicy/spend. If omitted, spend sums today's SPENT receipt activity and today's pending spends; checkpolicy defaults to 0.", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
+    argsman.AddArg("-prevtxid=<hex>", "Optional funding transaction id for spend. If omitted, spend selects from funding_outputs in the bundle.", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
+    argsman.AddArg("-prevout=<n>", "Optional funding transaction output index for spend. If omitted, spend selects from funding_outputs in the bundle.", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
+    argsman.AddArg("-prevamount=<cinnabar>", "Optional funding transaction output amount in cinnabar for spend. If omitted, spend selects from funding_outputs in the bundle.", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
+    argsman.AddArg("-destination=<address>", "Spend destination address for spend.", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
+    argsman.AddArg("-spendtxid=<hex>", "Transaction id of the pending spend for cancelpending.", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
     gpu::AddGpuHelperArgs(argsman);
     argsman.AddArg("-allowcputxpow", "Permit this computer's processor to produce the per-transaction proof when no graphics card is in use (default: false). Proving one spend on a processor takes many minutes and uses every core, and an agent spend can start at any time, including while the computer is in use. A graphics card is strongly preferred.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
-    argsman.AddArg("-prove=<0|1>", "Create per-tx proof-of-work for signbundle. Proving reads the anchor's congestion multiplier from the header store, so -prove=1 works at any synced header, not only at genesis. Set -prove=0 for offline tests only; the transaction will not relay. (default: 1)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
+    argsman.AddArg("-prove=<0|1>", "Create per-tx proof-of-work for spend. Proving reads the anchor's congestion multiplier from the header store, so -prove=1 works at any synced header, not only at genesis. Set -prove=0 for offline tests only; the transaction will not relay. (default: 1)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::OPTIONS);
 
     argsman.AddCommand("status", "Print agent client header state");
     argsman.AddCommand("initheaders", "Create or refresh the local agent header store");
@@ -124,13 +129,14 @@ static void SetupAgentArgs(ArgsManager& argsman)
     argsman.AddCommand("syncheaderspeer", "Connect to configured relay peers, request headers, process returned headers, and save the local header store");
     argsman.AddCommand("sendtxpeer", "Connect to configured relay peers, complete a minimal handshake, and send a hex-encoded tx payload");
     argsman.AddCommand("checkpolicy", "Decode an agent allotment policy request and check a spend against its daily guardrail");
-    argsman.AddCommand("checkbundle", "Decode an agent allotment policy bundle, merge payment receipts, verify its agent key matches the bundle descriptor, and check a spend against its daily guardrail");
-    argsman.AddCommand("signbundle", "Sign the agent half of an allotment PSQT request for the desktop to co-sign and broadcast");
+    argsman.AddCommand("spend", "Build a spend from the allotment, check it against the funding and daily limits, sign it with the allotment's key and prove it. Prints the finished transaction for sendtxpeer. The agent enforces the limits itself; nothing on the chain does");
     argsman.AddCommand("importreceipt", "Import one or more agent payment receipts into the local receipt store");
     argsman.AddCommand("importrecovery", "Import recovered funding outputs from a scantxoutset result into the local receipt store");
     argsman.AddCommand("scanreceipts", "Scan a directory of agent payment receipt JSON files and import newly discovered receipts");
     argsman.AddCommand("listreceipts", "List locally stored agent payment receipts");
     argsman.AddCommand("listreceiptactivity", "List local agent payment receipt activity");
+    argsman.AddCommand("checkpending", strprintf("Connect to relay peers, sync headers, and look for each pending signed spend in the blocks that could hold it. A spend found in a block with %d confirmations is recorded as spent and its change becomes spendable; until then it stays pending, so a reorg that drops its block cannot leave it settled. A spend whose proof has expired unmined is released", agent::PENDING_SPEND_SETTLE_DEPTH));
+    argsman.AddCommand("cancelpending", "Release a pending signed spend that will never be relayed, so its funding outputs can be selected again and it no longer counts against today's limit. If it is relayed and confirms after all, the agent will not know of that spend");
 }
 
 static int AppInitAgent(ArgsManager& args, int argc, char* argv[])
@@ -152,7 +158,7 @@ static int AppInitAgent(ArgsManager& args, int argc, char* argv[])
         } else {
             usage += "\n"
                      "The quicksilver-agent tool is the local command-line consumer of the agent client core.\n\n"
-                     "It manages the thin header store used by software agents, checks desktop-issued agent allotment policy requests and co-sign bundles, scans a local payment receipt inbox, imports scantxoutset recovery output, signs its half of a bundle spend from recorded funding outputs for the desktop to co-sign and broadcast, and can relay a signed tx payload to configured peers. It can import local-node addrman exports, sync headers, and discover peers from explicit, stored, or fixed-seed peers, but does not perform durable coin refresh. Fixed onion seeds require a reachable SOCKS5 proxy configured with -proxy or -onion.\n"
+                     "It manages the thin header store used by software agents, checks agent allotment policy requests and bundles issued by the vault, scans a local payment receipt inbox, imports scantxoutset recovery output, signs and proves spends from the allotment on its own, and can relay a signed tx payload to configured peers. It can import local-node addrman exports, sync headers, and discover peers from explicit, stored, or fixed-seed peers, but does not perform durable coin refresh. Fixed onion seeds require a reachable SOCKS5 proxy configured with -proxy or -onion.\n"
                      "\n"
                      "Usage: quicksilver-agent [options] <command>\n"
                      "or:    quicksilver-agent [options] status\n"
@@ -173,14 +179,15 @@ static int AppInitAgent(ArgsManager& args, int argc, char* argv[])
                      "or:    quicksilver-agent [options] [-peer=<host[:port]>] syncheaderspeer\n"
                      "or:    quicksilver-agent [options] [-peer=<host[:port]>] -message=<hex|-> sendtxpeer\n"
                      "or:    quicksilver-agent [options] -policyrequest=<json|-> -spendamount=<cinnabar> [-spenttoday=<cinnabar>] checkpolicy\n"
-                     "or:    quicksilver-agent [options] -policybundle=<json|-> [-paymentreceipt=<json|->...] -spendamount=<cinnabar> [-spenttoday=<cinnabar>] checkbundle\n"
-                     "or:    quicksilver-agent [options] -policybundle=<json|-> [-paymentreceipt=<json|->...] -destination=<address> -spendamount=<cinnabar> [-spenttoday=<cinnabar>] signbundle (agent half; desktop co-signs and broadcasts)\n"
-                     "or:    quicksilver-agent [options] -policybundle=<json|-> -prevtxid=<hex> -prevout=<n> -prevamount=<cinnabar> -destination=<address> -spendamount=<cinnabar> [-spenttoday=<cinnabar>] signbundle (agent half; desktop co-signs and broadcasts)\n"
+                     "or:    quicksilver-agent [options] -policybundle=<json|-> [-paymentreceipt=<json|->...] -destination=<address> -spendamount=<cinnabar> [-spenttoday=<cinnabar>] spend\n"
+                     "or:    quicksilver-agent [options] -policybundle=<json|-> -prevtxid=<hex> -prevout=<n> -prevamount=<cinnabar> -destination=<address> -spendamount=<cinnabar> [-spenttoday=<cinnabar>] spend\n"
                      "or:    quicksilver-agent [options] -paymentreceipt=<json|->... importreceipt\n"
                      "or:    quicksilver-agent [options] -fundingaddress=<address> -scantxoutset=<json|-> importrecovery\n"
                      "or:    quicksilver-agent [options] [-paymentreceiptdir=<dir>] scanreceipts\n"
                      "or:    quicksilver-agent [options] listreceipts\n"
                      "or:    quicksilver-agent [options] listreceiptactivity\n"
+                     "or:    quicksilver-agent [options] [-peer=<host[:port]>] checkpending\n"
+                     "or:    quicksilver-agent [options] -spendtxid=<hex> cancelpending\n"
                      "\n";
             usage += "\n" + args.GetHelpMessage();
         }
@@ -360,23 +367,6 @@ static std::string AgentPaymentReceiptJson(const std::string& funding_address,
         util::ToString(funding_output.vout),
         util::ToString(funding_output.amount),
         util::ToString(received_time));
-}
-
-static agent::AllotmentPaymentReceiptArtifact MakeAgentPaymentReceipt(const std::string& funding_address,
-                                                                        const agent::AllotmentFundingOutputArtifact& funding_output,
-                                                                        int64_t received_time)
-{
-    return agent::AllotmentPaymentReceiptArtifact{
-        .chain = Params().GetChainTypeString(),
-        .genesis_hash = Params().GenesisBlock().GetHash().ToString(),
-        .funding_address = funding_address,
-        .funding_output = funding_output,
-        .received_time = received_time,
-        .payment_id = {},
-        .label = {},
-        .memo = {},
-        .payer = {},
-    };
 }
 
 static int RequestHeaders(const ArgsManager& args)
@@ -590,13 +580,6 @@ static bool LockReceiptStore(const ArgsManager& args)
     return false;
 }
 
-static util::Result<std::vector<agent::AllotmentPaymentReceiptArtifact>> LoadStoredPaymentReceipts(const ArgsManager& args)
-{
-    auto data{LoadStoredPaymentReceiptStore(args)};
-    if (!data) return util::Error{util::ErrorString(data)};
-    return data->receipts;
-}
-
 static util::Result<void> SaveStoredPaymentReceiptStore(const ArgsManager& args,
                                                         const agent::AllotmentReceiptStoreData& data)
 {
@@ -794,7 +777,7 @@ static std::optional<CAmount> ResolveSpentToday(const ArgsManager& args,
         return ParseCinnabarArg(args, "-spenttoday", 0, /*required=*/false);
     }
     if (store == nullptr) return CAmount{0};
-    auto spent_today{agent::SpentTodayFromActivities(store->activities, funding_address, TicksSinceEpoch<std::chrono::seconds>(NodeClock::now()))};
+    auto spent_today{agent::SpentTodayFromStore(*store, funding_address, TicksSinceEpoch<std::chrono::seconds>(NodeClock::now()))};
     if (!spent_today) {
         tfm::format(std::cerr, "Error: %s\n", util::ErrorString(spent_today).original);
         return std::nullopt;
@@ -834,7 +817,7 @@ static util::Result<agent::AllotmentReceiptStoreData> ApplyStoredReceiptsToBundl
 
     std::vector<agent::AllotmentPaymentReceiptArtifact> receipts{store->receipts};
     receipts.insert(receipts.end(), arg_receipts->begin(), arg_receipts->end());
-    auto applied{agent::ApplyPaymentReceiptsToBundle(bundle, receipts, store->activities)};
+    auto applied{agent::ApplyPaymentReceiptsToBundle(bundle, receipts, store->activities, store->pending)};
     if (!applied) return util::Error{util::ErrorString(applied)};
     return store;
 }
@@ -887,60 +870,6 @@ static int CheckPolicy(const ArgsManager& args)
     }
 
     return CheckPolicyArtifact(*artifact, *spend_amount, *spent_today);
-}
-
-static int CheckBundle(const ArgsManager& args)
-{
-    const std::optional<std::string> policy_bundle{ReadPolicyBundleArg(args)};
-    if (!policy_bundle.has_value() || policy_bundle->empty()) {
-        tfm::format(std::cerr, "Error: checkbundle requires -policybundle=<json> or -policybundle=-\n");
-        return EXIT_FAILURE;
-    }
-
-    const std::optional<CAmount> spend_amount{ParseCinnabarArg(args, "-spendamount", 0, /*required=*/true)};
-    if (!spend_amount.has_value()) return EXIT_FAILURE;
-
-    auto bundle{agent::DecodeAllotmentPolicyBundle(
-        *policy_bundle,
-        Params().GetChainTypeString(),
-        Params().GenesisBlock().GetHash().ToString())};
-    if (!bundle) {
-        tfm::format(std::cerr, "Error: %s\n", util::ErrorString(bundle).original);
-        return EXIT_FAILURE;
-    }
-    auto store{ApplyStoredReceiptsToBundle(*bundle, args)};
-    if (!store) {
-        tfm::format(std::cerr, "Error: %s\n", util::ErrorString(store).original);
-        return EXIT_FAILURE;
-    }
-    const std::optional<CAmount> spent_today{ResolveSpentToday(args, &*store, bundle->funding_address)};
-    if (!spent_today.has_value()) return EXIT_FAILURE;
-
-    auto context{agent::ImportAllotmentBundle(*policy_bundle, Params().GetChainTypeString(), Params().GenesisBlock().GetHash().ToString())};
-    if (!context) {
-        tfm::format(std::cerr, "Error: %s\n", util::ErrorString(context).original);
-        return EXIT_FAILURE;
-    }
-
-    tfm::format(std::cout, "bundle_type=quicksilver.agent_allotment_cosign_bundle\n");
-    tfm::format(std::cout, "agent_secret_valid=true\n");
-    tfm::format(std::cout, "agent_secret_matches_descriptor=true\n");
-    CAmount funding_output_total{0};
-    for (const agent::AllotmentFundingOutputArtifact& output : bundle->funding_outputs) {
-        if (!MoneyRange(funding_output_total + output.amount)) {
-            tfm::format(std::cerr, "Error: bundle funding output total is out of range\n");
-            return EXIT_FAILURE;
-        }
-        funding_output_total += output.amount;
-    }
-    tfm::format(std::cout, "funding_output_count=%s\n", util::ToString(bundle->funding_outputs.size()));
-    tfm::format(std::cout, "funding_output_total_cinnabar=%s\n", util::ToString(funding_output_total));
-    for (size_t i{0}; i < bundle->funding_outputs.size(); ++i) {
-        const agent::AllotmentFundingOutputArtifact& output{bundle->funding_outputs[i]};
-        tfm::format(std::cout, "funding_output_%s=%s:%s\n", util::ToString(i), output.txid, util::ToString(output.vout));
-        tfm::format(std::cout, "funding_output_%s_amount_cinnabar=%s\n", util::ToString(i), util::ToString(output.amount));
-    }
-    return CheckPolicyArtifact(bundle->policy_request, *spend_amount, *spent_today);
 }
 
 static int ImportPaymentReceipts(const ArgsManager& args)
@@ -1054,13 +983,28 @@ static int ScanPaymentReceiptDirectory(const ArgsManager& args)
     return EXIT_SUCCESS;
 }
 
+static void PrintPendingSpend(const std::string& prefix, const agent::AllotmentPendingSpend& spend)
+{
+    tfm::format(std::cout, "%s_txid=%s\n", prefix, spend.txid);
+    tfm::format(std::cout, "%s_funding_address=%s\n", prefix, spend.funding_address);
+    tfm::format(std::cout, "%s_anchor_height=%d\n", prefix, spend.anchor_height);
+    tfm::format(std::cout, "%s_signed_time=%s\n", prefix, util::ToString(spend.signed_time));
+    tfm::format(std::cout, "%s_input_count=%s\n", prefix, util::ToString(spend.inputs.size()));
+    for (size_t i{0}; i < spend.inputs.size(); ++i) {
+        tfm::format(std::cout, "%s_input_%s=%s:%s\n", prefix, util::ToString(i), spend.inputs[i].txid, util::ToString(spend.inputs[i].vout));
+        tfm::format(std::cout, "%s_input_%s_amount_cinnabar=%s\n", prefix, util::ToString(i), util::ToString(spend.inputs[i].amount));
+    }
+    tfm::format(std::cout, "%s_change_amount_cinnabar=%s\n", prefix, util::ToString(spend.change_amount));
+}
+
 static int ListPaymentReceipts(const ArgsManager& args)
 {
-    auto stored_receipts{LoadStoredPaymentReceipts(args)};
-    if (!stored_receipts) {
-        tfm::format(std::cerr, "Error: %s\n", util::ErrorString(stored_receipts).original);
+    auto store{LoadStoredPaymentReceiptStore(args)};
+    if (!store) {
+        tfm::format(std::cerr, "Error: %s\n", util::ErrorString(store).original);
         return EXIT_FAILURE;
     }
+    const std::vector<agent::AllotmentPaymentReceiptArtifact>* stored_receipts{&store->receipts};
 
     tfm::format(std::cout, "receipt_store=%s\n", fs::PathToString(ReceiptStorePath(args)));
     tfm::format(std::cout, "stored_receipt_count=%s\n", util::ToString(stored_receipts->size()));
@@ -1071,6 +1015,10 @@ static int ListPaymentReceipts(const ArgsManager& args)
         tfm::format(std::cout, "receipt_%s_amount_cinnabar=%s\n", util::ToString(i), util::ToString(receipt.funding_output.amount));
         tfm::format(std::cout, "receipt_%s_received_time=%s\n", util::ToString(i), util::ToString(receipt.received_time));
         PrintReceiptMetadata(strprintf("receipt_%s", util::ToString(i)), receipt);
+    }
+    tfm::format(std::cout, "pending_spend_count=%s\n", util::ToString(store->pending.size()));
+    for (size_t i{0}; i < store->pending.size(); ++i) {
+        PrintPendingSpend(strprintf("pending_spend_%s", util::ToString(i)), store->pending[i]);
     }
     return EXIT_SUCCESS;
 }
@@ -1100,11 +1048,11 @@ static int ListPaymentReceiptActivity(const ArgsManager& args)
     return EXIT_SUCCESS;
 }
 
-static int SignBundle(const ArgsManager& args)
+static int SpendFromAllotment(const ArgsManager& args)
 {
     const std::optional<std::string> policy_bundle{ReadPolicyBundleArg(args)};
     if (!policy_bundle.has_value() || policy_bundle->empty()) {
-        tfm::format(std::cerr, "Error: signbundle requires -policybundle=<json> or -policybundle=-\n");
+        tfm::format(std::cerr, "Error: spend requires -policybundle=<json> or -policybundle=-\n");
         return EXIT_FAILURE;
     }
 
@@ -1135,6 +1083,14 @@ static int SignBundle(const ArgsManager& args)
     }
     const std::optional<CAmount> spent_today{ResolveSpentToday(args, &*applied_store, context->bundle.funding_address)};
     if (!spent_today.has_value()) return EXIT_FAILURE;
+    const bool reserved_all{context->bundle.funding_outputs.empty() &&
+                            std::any_of(applied_store->pending.begin(), applied_store->pending.end(), [&](const agent::AllotmentPendingSpend& spend) {
+                                return spend.funding_address == context->bundle.funding_address;
+                            })};
+    if (reserved_all && !args.IsArgSet("-prevtxid")) {
+        tfm::format(std::cerr, "Error: every known funding output is reserved by a pending spend. Run checkpending once it has been relayed, or cancelpending if it never will be.\n");
+        return EXIT_FAILURE;
+    }
 
     const bool prove{args.GetBoolArg("-prove", true)};
     const bool allow_cpu_txpow{args.GetBoolArg("-allowcputxpow", false)};
@@ -1209,48 +1165,42 @@ static int SignBundle(const ArgsManager& args)
         return EXIT_FAILURE;
     }
 
-    std::optional<agent::AllotmentPaymentReceiptArtifact> change_receipt;
-    size_t stored_spent_receipts_removed{0};
-    size_t stored_change_receipts_added{0};
-    bool receipt_store_saved{false};
+    // F-662: nothing is consumed yet. The spend may never be relayed or may not confirm,
+    // so its inputs are only reserved (no later request selects them,
+    // and the spend counts against today's limit at once). checkpending records them
+    // spent, and makes the change spendable, once it finds the spend in a block.
     auto store{LoadStoredPaymentReceiptStore(args)};
     if (!store) {
         tfm::format(std::cerr, "Error: %s\n", util::ErrorString(store).original);
         return EXIT_FAILURE;
     }
-    const int64_t activity_time{TicksSinceEpoch<std::chrono::seconds>(NodeClock::now())};
-    const std::string spend_txid{signed_spend->transaction.GetHash().ToUint256().ToString()};
-    std::vector<agent::AllotmentPaymentReceiptArtifact> spent_receipts;
-    const std::vector<agent::AllotmentFundingOutputArtifact> spent_outputs{FundingOutputsFromSpendInputs(signed_spend->inputs)};
-    stored_spent_receipts_removed = agent::RemoveSpentReceipts(store->receipts, spent_outputs, &spent_receipts);
-    agent::AppendSpentActivities(*store, context->bundle.funding_address, spent_outputs, spent_receipts, activity_time, spend_txid);
-    if (signed_spend->change_amount > 0) {
-        change_receipt = MakeAgentPaymentReceipt(
-            context->bundle.funding_address,
-            agent::AllotmentFundingOutputArtifact{
-                .txid = spend_txid,
-                .vout = 1,
-                .amount = signed_spend->change_amount,
-            },
-            activity_time);
-        std::vector<agent::AllotmentPaymentReceiptArtifact> change_receipts_added;
-        auto added{AddReceiptsToStore(*store, {*change_receipt}, &change_receipts_added)};
-        if (!added) {
-            tfm::format(std::cerr, "Error: %s\n", util::ErrorString(added).original);
-            return EXIT_FAILURE;
-        }
-        stored_change_receipts_added = *added;
-        for (const agent::AllotmentPaymentReceiptArtifact& receipt : change_receipts_added) {
-            store->activities.push_back(MakeReceiptActivity(agent::AllotmentReceiptActivityType::CHANGE, receipt, activity_time, spend_txid));
-        }
+    const CTransaction& spend_tx{signed_spend->transaction};
+    const std::string spend_txid{spend_tx.GetHash().ToUint256().ToString()};
+    if (spend_tx.nAnchorHeight > uint32_t(std::numeric_limits<int32_t>::max())) {
+        tfm::format(std::cerr, "Error: the spend's anchor height is out of range\n");
+        return EXIT_FAILURE;
     }
-    if (!spent_outputs.empty() || stored_change_receipts_added > 0) {
-        auto saved{SaveStoredPaymentReceiptStore(args, *store)};
-        if (!saved) {
-            tfm::format(std::cerr, "Error: %s\n", util::ErrorString(saved).original);
-            return EXIT_FAILURE;
-        }
-        receipt_store_saved = true;
+    agent::AllotmentPendingSpend pending{
+        .txid = spend_txid,
+        .funding_address = context->bundle.funding_address,
+        .anchor_height = static_cast<int32_t>(spend_tx.nAnchorHeight),
+        .signed_time = TicksSinceEpoch<std::chrono::seconds>(NodeClock::now()),
+        .inputs = FundingOutputsFromSpendInputs(signed_spend->inputs),
+        .change_vout = 0,
+        .change_amount = signed_spend->change_amount,
+    };
+    if (signed_spend->change_amount > 0) {
+        // The change is the last output (CreateSignedAllotmentSpendWithInputs).
+        assert(!spend_tx.vout.empty() && spend_tx.vout.back().nValue == signed_spend->change_amount);
+        pending.change_vout = static_cast<uint32_t>(spend_tx.vout.size() - 1);
+    }
+    if (auto reserved{agent::ReserveAllotmentSpend(*store, std::move(pending))}; !reserved) {
+        tfm::format(std::cerr, "Error: %s\n", util::ErrorString(reserved).original);
+        return EXIT_FAILURE;
+    }
+    if (auto saved{SaveStoredPaymentReceiptStore(args, *store)}; !saved) {
+        tfm::format(std::cerr, "Error: %s\n", util::ErrorString(saved).original);
+        return EXIT_FAILURE;
     }
 
     tfm::format(std::cout, "policy_id=%s\n", context->bundle.policy_request.id);
@@ -1268,21 +1218,11 @@ static int SignBundle(const ArgsManager& args)
     tfm::format(std::cout, "proved=%s\n", prove ? "true" : "false");
     tfm::format(std::cout, "anchor_hash=%s\n", client.HeaderTip().GetBlockHash().ToString());
     PrintTransaction(signed_spend->transaction);
-    DataStream psqt_stream;
-    psqt_stream << signed_spend->psqt;
-    tfm::format(std::cout, "psqt=%s\n", EncodeBase64(psqt_stream));
-    tfm::format(std::cout, "next_step=paste the psqt into the desktop's Agent spend request panel\n");
-    if (change_receipt.has_value()) {
-        tfm::format(std::cout,
-                    "change_paymentreceipt=%s\n",
-                    AgentPaymentReceiptJson(
-                        change_receipt->funding_address,
-                        change_receipt->funding_output,
-                        change_receipt->received_time));
-    }
-    tfm::format(std::cout, "receipt_store_saved=%s\n", receipt_store_saved ? "true" : "false");
-    tfm::format(std::cout, "receipt_store_spent_removed=%s\n", util::ToString(stored_spent_receipts_removed));
-    tfm::format(std::cout, "receipt_store_change_added=%s\n", util::ToString(stored_change_receipts_added));
+    tfm::format(std::cout, "transaction_hex=%s\n", EncodeHexTx(signed_spend->transaction));
+    tfm::format(std::cout, "next_step=relay the transaction with sendtxpeer -message=<transaction_hex>, then run checkpending\n");
+    tfm::format(std::cout, "receipt_store_saved=true\n");
+    tfm::format(std::cout, "pending_spend=%s\n", spend_txid);
+    tfm::format(std::cout, "pending_spend_count=%s\n", util::ToString(store->pending.size()));
     tfm::format(std::cout, "receipt_activity_count=%s\n", util::ToString(store->activities.size()));
     tfm::format(std::cout, "receipt_store=%s\n", fs::PathToString(ReceiptStorePath(args)));
     return EXIT_SUCCESS;
@@ -2084,6 +2024,184 @@ static int SyncHeadersFromPeers(const ArgsManager& args)
     return synced ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
+//! Look for every pending spend in the blocks that could hold it, from one peer: sync
+//! headers, then fetch each block from the spend's anchor + 1 up to the last height
+//! the spend can be mined at (or the tip, if lower). Returns the mined height of each
+//! pending txid found, or an error; `tip_height` is the header tip the blocks came from.
+static util::Result<std::map<std::string, int>> FindPendingSpendsFromOnePeer(const ArgsManager& args,
+                                                                            const CService& peer,
+                                                                            std::chrono::milliseconds timeout,
+                                                                            const std::vector<agent::AllotmentPendingSpend>& pending,
+                                                                            size_t index,
+                                                                            int& tip_height)
+{
+    const PeerHeaderSyncResult sync{SyncHeadersFromOnePeer(args, peer, timeout)};
+    PrintPeerHeaderSyncResult(sync, index);
+    if (!sync.peer_synced) {
+        return util::Error{Untranslated(sync.error.empty() ? "headers did not sync" : sync.error)};
+    }
+
+    const fs::path header_store_path{HeaderStorePath(args)};
+    agent::AgentClient client{MakeAgentClient(args, header_store_path)};
+    if (!client.LastLoadResult().ok()) {
+        return util::Error{Untranslated(strprintf("could not load header store %s: %s",
+                                                  fs::PathToString(header_store_path),
+                                                  agent::HeaderStoreResultString(client.LastLoadResult().status)))};
+    }
+    const CBlockIndex& tip{client.HeaderTip()};
+    const int max_anchor_age{Params().GetConsensus().nMaxAnchorAge};
+
+    std::set<int> heights;
+    for (const agent::AllotmentPendingSpend& spend : pending) {
+        const int64_t last{std::min<int64_t>(agent::PendingSpendLastHeight(spend, max_anchor_age), tip.nHeight)};
+        for (int64_t height{agent::PendingSpendFirstHeight(spend)}; height <= last; ++height) {
+            heights.insert(static_cast<int>(height));
+        }
+    }
+    std::vector<uint256> hashes;
+    std::map<uint256, int> height_of;
+    for (const int height : heights) {
+        const CBlockIndex* index_at{tip.GetAncestor(height)};
+        assert(index_at != nullptr);
+        hashes.push_back(index_at->GetBlockHash());
+        height_of.emplace(index_at->GetBlockHash(), height);
+    }
+
+    std::map<std::string, int> mined;
+    if (!hashes.empty()) {
+        nConnectTimeout = static_cast<int>(std::min<int64_t>(timeout.count(), std::numeric_limits<int>::max()));
+        std::unique_ptr<Sock> sock{agent::ConnectToPeer(peer)};
+        if (!sock) return util::Error{Untranslated(strprintf("could not connect to peer %s", peer.ToStringAddrPort()))};
+        const agent::PeerHandshakeResult handshake{agent::CompletePeerHandshake(*sock, peer, timeout)};
+        if (!handshake.error.empty()) return util::Error{Untranslated(handshake.error)};
+
+        std::set<std::string> wanted;
+        for (const agent::AllotmentPendingSpend& spend : pending) wanted.insert(spend.txid);
+        auto fetched{agent::FetchBlocksOnSocket(*sock, hashes, timeout, [&](const CBlock& block) {
+            for (const CTransactionRef& tx : block.vtx) {
+                const std::string txid{tx->GetHash().ToUint256().ToString()};
+                if (wanted.contains(txid)) mined.emplace(txid, height_of.at(block.GetHash()));
+            }
+        })};
+        if (!fetched) return util::Error{util::ErrorString(fetched)};
+    }
+    tfm::format(std::cout, "header_peer_%s_fetched_block_count=%s\n", util::ToString(index), util::ToString(hashes.size()));
+    tip_height = tip.nHeight;
+    return mined;
+}
+
+static int CheckPendingSpends(const ArgsManager& args)
+{
+    auto store{LoadStoredPaymentReceiptStore(args)};
+    if (!store) {
+        tfm::format(std::cerr, "Error: %s\n", util::ErrorString(store).original);
+        return EXIT_FAILURE;
+    }
+    tfm::format(std::cout, "checked_spend_count=%s\n", util::ToString(store->pending.size()));
+    if (store->pending.empty()) {
+        tfm::format(std::cout, "pending_spend_count=0\n");
+        return EXIT_SUCCESS;
+    }
+
+    const std::optional<std::vector<CService>> peers{ConfiguredRelayPeers(args, "checkpending")};
+    if (!peers.has_value()) return EXIT_FAILURE;
+    const std::optional<std::chrono::milliseconds> timeout{ParsePeerTimeoutArg(args)};
+    if (!timeout.has_value()) return EXIT_FAILURE;
+
+    tfm::format(std::cout, "configured_peer_count=%s\n", util::ToString(peers->size()));
+    std::optional<std::map<std::string, int>> mined;
+    int tip_height{-1};
+    for (size_t i{0}; i < peers->size() && !mined.has_value(); ++i) {
+        auto found{FindPendingSpendsFromOnePeer(args, (*peers)[i], *timeout, store->pending, i, tip_height)};
+        if (!found) {
+            tfm::format(std::cout, "header_peer_%s_block_error=%s\n", util::ToString(i), util::ErrorString(found).original);
+            continue;
+        }
+        mined = std::move(*found);
+    }
+    if (!mined.has_value()) {
+        tfm::format(std::cerr, "Error: no peer served the blocks needed to check the pending spends; nothing was changed.\n");
+        return EXIT_FAILURE;
+    }
+
+    const int max_anchor_age{Params().GetConsensus().nMaxAnchorAge};
+    size_t settled{0};
+    size_t released{0};
+    const std::vector<agent::AllotmentPendingSpend> checked{store->pending};
+    for (size_t i{0}; i < checked.size(); ++i) {
+        const agent::AllotmentPendingSpend& spend{checked[i]};
+        const std::string prefix{strprintf("pending_spend_%s", util::ToString(i))};
+        tfm::format(std::cout, "%s_txid=%s\n", prefix, spend.txid);
+        const auto it{mined->find(spend.txid)};
+        if (it != mined->end() && tip_height < agent::PendingSpendSettleHeight(it->second)) {
+            // In a block, but not deep enough to be final: it stays pending, and the
+            // next checkpending looks for it in the then-best chain again (F-662).
+            tfm::format(std::cout, "%s_result=confirming\n", prefix);
+            tfm::format(std::cout, "%s_mined_height=%d\n", prefix, it->second);
+            tfm::format(std::cout, "%s_settle_height=%s\n", prefix, util::ToString(agent::PendingSpendSettleHeight(it->second)));
+        } else if (it != mined->end()) {
+            auto change{agent::SettlePendingSpend(*store, spend.txid, Params().GetChainTypeString(), Params().GenesisBlock().GetHash().ToString())};
+            if (!change) {
+                tfm::format(std::cerr, "Error: %s\n", util::ErrorString(change).original);
+                return EXIT_FAILURE;
+            }
+            ++settled;
+            tfm::format(std::cout, "%s_result=mined\n", prefix);
+            tfm::format(std::cout, "%s_mined_height=%d\n", prefix, it->second);
+            if (change->has_value()) {
+                tfm::format(std::cout, "%s_change_paymentreceipt=%s\n", prefix,
+                            AgentPaymentReceiptJson((*change)->funding_address, (*change)->funding_output, (*change)->received_time));
+            }
+        } else if (agent::PendingSpendExpired(spend, tip_height, max_anchor_age)) {
+            // Every block that could hold it was fetched and none does, and the tip
+            // is past the last of them: its proof has expired, so it can never be mined.
+            agent::ReleasePendingSpend(*store, spend.txid);
+            ++released;
+            tfm::format(std::cout, "%s_result=expired\n", prefix);
+        } else {
+            tfm::format(std::cout, "%s_result=pending\n", prefix);
+            tfm::format(std::cout, "%s_release_height=%s\n", prefix,
+                        util::ToString(agent::PendingSpendLastHeight(spend, max_anchor_age) + agent::PENDING_SPEND_RELEASE_DEPTH));
+        }
+    }
+    if (settled > 0 || released > 0) {
+        if (auto saved{SaveStoredPaymentReceiptStore(args, *store)}; !saved) {
+            tfm::format(std::cerr, "Error: %s\n", util::ErrorString(saved).original);
+            return EXIT_FAILURE;
+        }
+    }
+    tfm::format(std::cout, "header_height=%d\n", tip_height);
+    tfm::format(std::cout, "mined_spend_count=%s\n", util::ToString(settled));
+    tfm::format(std::cout, "expired_spend_count=%s\n", util::ToString(released));
+    tfm::format(std::cout, "pending_spend_count=%s\n", util::ToString(store->pending.size()));
+    tfm::format(std::cout, "receipt_store=%s\n", fs::PathToString(ReceiptStorePath(args)));
+    return EXIT_SUCCESS;
+}
+
+static int CancelPendingSpend(const ArgsManager& args)
+{
+    const std::optional<Txid> txid{ParseTxidArg(args, "-spendtxid")};
+    if (!txid.has_value()) return EXIT_FAILURE;
+    auto store{LoadStoredPaymentReceiptStore(args)};
+    if (!store) {
+        tfm::format(std::cerr, "Error: %s\n", util::ErrorString(store).original);
+        return EXIT_FAILURE;
+    }
+    const std::string spend_txid{txid->ToString()};
+    if (!agent::ReleasePendingSpend(*store, spend_txid)) {
+        tfm::format(std::cerr, "Error: no agent spend %s is pending\n", spend_txid);
+        return EXIT_FAILURE;
+    }
+    if (auto saved{SaveStoredPaymentReceiptStore(args, *store)}; !saved) {
+        tfm::format(std::cerr, "Error: %s\n", util::ErrorString(saved).original);
+        return EXIT_FAILURE;
+    }
+    tfm::format(std::cout, "cancelled_spend=%s\n", spend_txid);
+    tfm::format(std::cout, "pending_spend_count=%s\n", util::ToString(store->pending.size()));
+    tfm::format(std::cout, "receipt_store=%s\n", fs::PathToString(ReceiptStorePath(args)));
+    return EXIT_SUCCESS;
+}
+
 static int SendTransactionToPeer(const ArgsManager& args)
 {
     std::optional<agent::AgentMessageDecodeResult> decoded{DecodePayloadArg(args, "sendtxpeer", NetMsgType::TX)};
@@ -2308,6 +2426,9 @@ MAIN_FUNCTION
         PrintExceptionContinue(nullptr, "AppInitAgent()");
         return EXIT_FAILURE;
     }
+    // F-622: the agent's signing key lives in the locked pool; say so once if the
+    // OS would not lock it.
+    common::PrintLockedMemoryFailure(LockedPoolManager::Instance(), std::cerr);
 
     const auto command{args.GetCommand()};
     if (!command) {
@@ -2344,13 +2465,14 @@ MAIN_FUNCTION
         if (command->command == "syncheaderspeer") return SyncHeadersFromPeers(args);
         if (command->command == "sendtxpeer") return SendTransactionToPeer(args);
         if (command->command == "checkpolicy") return CheckPolicy(args);
-        if (command->command == "checkbundle") return CheckBundle(args);
-        if (command->command == "signbundle") return LockReceiptStore(args) ? SignBundle(args) : EXIT_FAILURE;
+        if (command->command == "spend") return LockReceiptStore(args) ? SpendFromAllotment(args) : EXIT_FAILURE;
         if (command->command == "importreceipt") return LockReceiptStore(args) ? ImportPaymentReceipts(args) : EXIT_FAILURE;
         if (command->command == "importrecovery") return LockReceiptStore(args) ? ImportRecoveredPaymentReceipts(args) : EXIT_FAILURE;
         if (command->command == "scanreceipts") return LockReceiptStore(args) ? ScanPaymentReceiptDirectory(args) : EXIT_FAILURE;
         if (command->command == "listreceipts") return ListPaymentReceipts(args);
         if (command->command == "listreceiptactivity") return ListPaymentReceiptActivity(args);
+        if (command->command == "checkpending") return LockReceiptStore(args) ? CheckPendingSpends(args) : EXIT_FAILURE;
+        if (command->command == "cancelpending") return LockReceiptStore(args) ? CancelPendingSpend(args) : EXIT_FAILURE;
         assert(false);
     } catch (const std::exception& e) {
         tfm::format(std::cerr, "Error: %s\n", e.what());

@@ -237,7 +237,7 @@ public:
     /** Generate a random GenTxid; the txhash follows NewTxHash; the is_wtxid flag is random. */
     GenTxid NewGTxid(const std::vector<std::vector<NodeId>>& orders = {})
     {
-        return m_rng.randbool() ? GenTxid::Wtxid(NewTxHash(orders)) : GenTxid::Txid(NewTxHash(orders));
+        return m_rng.randbool() ? GenTxid::Wtxid(Wtxid::FromUint256(NewTxHash(orders))) : GenTxid::Txid(Txid::FromUint256(NewTxHash(orders)));
     }
 
     /** Generate a new random NodeId to use as peer. The same NodeId is never returned twice
@@ -511,8 +511,8 @@ void TxRequestTest::BuildWtxidTest(Scenario& scenario, int config)
     auto peerT = scenario.NewPeer();
     auto peerW = scenario.NewPeer();
     auto txhash = scenario.NewTxHash();
-    auto txid{GenTxid::Txid(txhash)};
-    auto wtxid{GenTxid::Wtxid(txhash)};
+    auto txid{GenTxid::Txid(Txid::FromUint256(txhash))};
+    auto wtxid{GenTxid::Wtxid(Wtxid::FromUint256(txhash))};
 
     auto reqtimeT = m_rng.randbool() ? MIN_TIME : scenario.Now() + RandomTime8s();
     auto reqtimeW = m_rng.randbool() ? MIN_TIME : scenario.Now() + RandomTime8s();

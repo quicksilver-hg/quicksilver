@@ -25,52 +25,111 @@
 using common::PSQTError;
 
 namespace vault {
-util::Result<CTxDestination> DescriptorScriptPubKeyMan::GetNewDestination(const OutputType type)
+util::Result<CTxDestination> DescriptorScriptPubKeyMan::GetNewDestination(const OutputType type, const NewDestinationWrite& also_write)
 {
     // Returns true if this descriptor supports getting new addresses. Conditions where we may be unable to fetch them (e.g. locked) are caught later
     if (!CanGetAddresses()) {
         return util::Error{_("No addresses available")};
     }
-    {
-        LOCK(cs_desc_man);
-        assert(m_vault_descriptor.descriptor->IsSingleType()); // This is a combo descriptor which should not be an active descriptor
-        std::optional<OutputType> desc_addr_type = m_vault_descriptor.descriptor->GetOutputType();
-        assert(desc_addr_type);
-        if (type != *desc_addr_type) {
-            // Reported, not thrown. This fires when a vault files a descriptor
-            // under one address type and the descriptor produces another, which
-            // is what a renumbered OutputType does to an existing vault file --
-            // see the note on the enum. Throwing took the desktop's whole vault
-            // wiring down at startup with a sentence naming neither type.
-            return util::Error{strprintf(_("Error: This vault files its %s addresses under a descriptor that produces %s. It was written by a build that numbered address types differently, and cannot be read by this one."),
-                                         FormatOutputType(type), FormatOutputType(*desc_addr_type))};
+    LOCK(cs_desc_man);
+    // F-723: the top-up, the new index and the caller's records used to be four separate
+    // commits, each a full set of disk syncs. One transaction holds them now, so a new
+    // address costs one commit and is saved whole or not at all.
+    // What to put back if the transaction does not commit. The per-index cache is not copied:
+    // it grows with the vault (one xpub per index for hardened derivation), and is filtered
+    // by index on failure instead.
+    const int32_t saved_next_index{m_vault_descriptor.next_index};
+    const int32_t saved_range_start{m_vault_descriptor.range_start};
+    const int32_t saved_range_end{m_vault_descriptor.range_end};
+    const int32_t saved_max_cached_index{m_max_cached_index};
+    const ExtPubKeyMap saved_parent_xpubs{m_vault_descriptor.cache.GetCachedParentExtPubKeys()};
+    const ExtPubKeyMap saved_last_hardened_xpubs{m_vault_descriptor.cache.GetCachedLastHardenedExtPubKeys()};
+    std::optional<util::Result<CTxDestination>> result;
+    const bool saved{RunWithinTxn(m_storage.GetDatabase(), /*process_desc=*/"new address", [&](VaultBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man) {
+        result.emplace(GetNewDestinationWithDB(batch, type));
+        if (!*result) return false;
+        return !also_write || also_write(batch, **result);
+    })};
+    if (!saved) {
+        // Nothing of the transaction reached the vault file, so the range it would have saved
+        // is put back: the index is handed out again next time, and a top-up re-derives and
+        // re-writes any cache items the transaction held. Scripts already derived stay known,
+        // as they are this descriptor's.
+        DescriptorCache cache;
+        for (const auto& [pos, xpub] : saved_parent_xpubs) cache.CacheParentExtPubKey(pos, xpub);
+        for (const auto& [pos, xpub] : saved_last_hardened_xpubs) cache.CacheLastHardenedExtPubKey(pos, xpub);
+        for (const auto& [pos, by_index] : m_vault_descriptor.cache.GetCachedDerivedExtPubKeys()) {
+            for (const auto& [index, xpub] : by_index) {
+                if (int64_t{index} <= saved_max_cached_index) cache.CacheDerivedExtPubKey(pos, index, xpub);
+            }
         }
-
-        TopUp();
-
-        // Get the scriptPubKey from the descriptor
-        FlatSigningProvider out_keys;
-        std::vector<CScript> scripts_temp;
-        if (m_vault_descriptor.range_end <= m_max_cached_index && !TopUp(1)) {
-            // We can't generate anymore keys
-            return util::Error{_("Error: Keypool ran out, please call keypoolrefill first")};
+        for (const auto& [pos, by_index] : m_vault_descriptor.cache.GetCachedDerivedSLHDSAPubKeys()) {
+            for (const auto& [index, pubkey] : by_index) {
+                if (int64_t{index} <= saved_max_cached_index) cache.CacheDerivedSLHDSAPubKey(pos, index, pubkey);
+            }
         }
-        if (!m_vault_descriptor.descriptor->ExpandFromCache(m_vault_descriptor.next_index, m_vault_descriptor.cache, scripts_temp, out_keys)) {
-            // We can't generate anymore keys
-            return util::Error{_("Error: Keypool ran out, please call keypoolrefill first")};
-        }
-
-        CTxDestination dest;
-        if (!ExtractDestination(scripts_temp[0], dest)) {
-            return util::Error{_("Error: Cannot extract destination from the generated scriptpubkey")}; // shouldn't happen
-        }
-        m_vault_descriptor.next_index++;
-        if (!VaultBatch(m_storage.GetDatabase()).WriteDescriptor(GetID(), m_vault_descriptor)) {
-            --m_vault_descriptor.next_index;
-            return util::Error{_("Error: Could not save the next vault address index.")};
-        }
-        return dest;
+        m_vault_descriptor.cache = std::move(cache);
+        m_vault_descriptor.next_index = saved_next_index;
+        m_vault_descriptor.range_start = saved_range_start;
+        m_vault_descriptor.range_end = saved_range_end;
+        m_max_cached_index = saved_max_cached_index;
+        // An error from the work itself is kept; a failed save of a found address is reported as such.
+        if (!result || *result) result.emplace(util::Error{_("Error: Could not save the next vault address index.")});
     }
+    return std::move(*result);
+}
+
+util::Result<CTxDestination> DescriptorScriptPubKeyMan::GetNewDestinationWithDB(VaultBatch& batch, const OutputType type)
+{
+    AssertLockHeld(cs_desc_man);
+    assert(m_vault_descriptor.descriptor->IsSingleType()); // This is a combo descriptor which should not be an active descriptor
+    std::optional<OutputType> desc_addr_type = m_vault_descriptor.descriptor->GetOutputType();
+    assert(desc_addr_type);
+    if (type != *desc_addr_type) {
+        // Reported, not thrown. This fires when a vault files a descriptor
+        // under one address type and the descriptor produces another, which
+        // is what a renumbered OutputType does to an existing vault file --
+        // see the note on the enum. Throwing took the desktop's whole vault
+        // wiring down at startup with a sentence naming neither type.
+        return util::Error{strprintf(_("Error: This vault files its %s addresses under a descriptor that produces %s. It was written by a build that numbered address types differently, and cannot be read by this one."),
+                                     FormatOutputType(type), FormatOutputType(*desc_addr_type))};
+    }
+
+    TopUpWithDB(batch);
+
+    // Get the scriptPubKey from the descriptor
+    FlatSigningProvider out_keys;
+    std::vector<CScript> scripts_temp;
+    if (m_vault_descriptor.range_end <= m_max_cached_index && !TopUpWithDB(batch, 1)) {
+        // We can't generate anymore keys
+        return util::Error{_("Error: Keypool ran out, please call keypoolrefill first")};
+    }
+    if (!m_vault_descriptor.descriptor->ExpandFromCache(m_vault_descriptor.next_index, m_vault_descriptor.cache, scripts_temp, out_keys)) {
+        // We can't generate anymore keys
+        return util::Error{_("Error: Keypool ran out, please call keypoolrefill first")};
+    }
+
+    CTxDestination dest;
+    if (!ExtractDestination(scripts_temp[0], dest)) {
+        return util::Error{_("Error: Cannot extract destination from the generated scriptpubkey")}; // shouldn't happen
+    }
+    m_vault_descriptor.next_index++;
+    if (!batch.WriteDescriptor(GetID(), m_vault_descriptor)) {
+        return util::Error{_("Error: Could not save the next vault address index.")};
+    }
+    return dest;
+}
+
+std::optional<CScript> DescriptorScriptPubKeyMan::GetNextScript(const OutputType type) const
+{
+    LOCK(cs_desc_man);
+    if (m_vault_descriptor.descriptor->GetOutputType() != type) return std::nullopt;
+    std::vector<CScript> scripts;
+    FlatSigningProvider out_keys;
+    if (!m_vault_descriptor.descriptor->ExpandFromCache(m_vault_descriptor.next_index, m_vault_descriptor.cache, scripts, out_keys) || scripts.empty()) {
+        return std::nullopt;
+    }
+    return scripts[0];
 }
 
 isminetype DescriptorScriptPubKeyMan::IsMine(const CScript& script) const
@@ -85,13 +144,25 @@ isminetype DescriptorScriptPubKeyMan::IsMine(const CScript& script) const
 bool DescriptorScriptPubKeyMan::CheckDecryptionKey(const CKeyingMaterial& master_key)
 {
     LOCK(cs_desc_man);
-    if (!m_map_keys.empty()) {
+    if (!m_map_keys.empty() || !m_map_slh_keys.empty()) {
         return false;
     }
 
-    bool keyPass = m_map_crypted_keys.empty(); // Always pass when there are no encrypted keys
+    bool keyPass = m_map_crypted_keys.empty() && m_map_crypted_slh_keys.empty(); // Always pass when there are no encrypted keys
     bool keyFail = false;
+    // F-724: a single SLH-DSA key is checked by remaking it from its decrypted seed (about 94 ms).
+    for (const auto& [pubkey, crypted_seed] : m_map_crypted_slh_keys) {
+        CKeyingMaterial seed;
+        if (!DecryptSecret(master_key, crypted_seed, Hash(pubkey), seed) || seed.size() != slhdsa::SEED_SIZE ||
+            SLHDSAKey::FromSeed(std::span<const unsigned char, slhdsa::SEED_SIZE>{seed.data(), slhdsa::SEED_SIZE}).GetPubKey() != pubkey) {
+            keyFail = true;
+            break;
+        }
+        keyPass = true;
+        if (m_decryption_thoroughly_checked) break;
+    }
     for (const auto& mi : m_map_crypted_keys) {
+        if (keyFail) break;
         const CPubKey& pubkey = mi.second.first;
         const std::vector<unsigned char>& crypted_secret = mi.second.second;
         CKey key;
@@ -117,7 +188,7 @@ bool DescriptorScriptPubKeyMan::CheckDecryptionKey(const CKeyingMaterial& master
 bool DescriptorScriptPubKeyMan::Encrypt(const CKeyingMaterial& master_key, VaultBatch* batch)
 {
     LOCK(cs_desc_man);
-    if (!m_map_crypted_keys.empty()) {
+    if (!m_map_crypted_keys.empty() || !m_map_crypted_slh_keys.empty()) {
         return false;
     }
 
@@ -138,8 +209,19 @@ bool DescriptorScriptPubKeyMan::Encrypt(const CKeyingMaterial& master_key, Vault
         crypted_keys[pubkey.GetID()] = make_pair(pubkey, crypted_secret);
         if (!batch->WriteCryptedDescriptorKey(GetID(), pubkey, crypted_secret)) return false;
     }
+    CryptedSLHDSAKeyMap crypted_slh_keys;
+    for (const auto& [pubkey, key] : m_map_slh_keys) {
+        const auto seed{key.GetSeed()};
+        const CKeyingMaterial secret{seed.begin(), seed.end()};
+        std::vector<unsigned char> crypted_seed;
+        if (!EncryptSecret(master_key, secret, Hash(pubkey), crypted_seed)) return false;
+        if (!batch->WriteCryptedSLHDSADescriptorKey(GetID(), pubkey, crypted_seed)) return false;
+        crypted_slh_keys.emplace(pubkey, std::move(crypted_seed));
+    }
     m_map_crypted_keys = std::move(crypted_keys);
     m_map_keys.clear();
+    m_map_crypted_slh_keys = std::move(crypted_slh_keys);
+    m_map_slh_keys.clear();
     return true;
 }
 
@@ -188,6 +270,31 @@ std::map<CKeyID, CKey> DescriptorScriptPubKeyMan::GetKeys() const
     return m_map_keys;
 }
 
+DescriptorScriptPubKeyMan::SLHDSAKeyMap DescriptorScriptPubKeyMan::GetSLHDSAKeys() const
+{
+    AssertLockHeld(cs_desc_man);
+    if (m_storage.HasEncryptionKeys() && !m_storage.IsLocked()) {
+        SLHDSAKeyMap keys;
+        for (const auto& [pubkey, crypted_seed] : m_map_crypted_slh_keys) {
+            CKeyingMaterial seed;
+            if (!m_storage.WithEncryptionKey([&](const CKeyingMaterial& encryption_key) {
+                    return DecryptSecret(encryption_key, crypted_seed, Hash(pubkey), seed);
+                }) || seed.size() != slhdsa::SEED_SIZE) {
+                LogInfo(HgLog::VAULT, "GetSLHDSAKeys: could not decrypt the SLH-DSA key %s\n", pubkey.ToString());
+                continue;
+            }
+            SLHDSAKey key{SLHDSAKey::FromSeed(std::span<const unsigned char, slhdsa::SEED_SIZE>{seed.data(), slhdsa::SEED_SIZE})};
+            if (key.GetPubKey() != pubkey) {
+                LogInfo(HgLog::VAULT, "GetSLHDSAKeys: the SLH-DSA key %s does not match its seed\n", pubkey.ToString());
+                continue;
+            }
+            keys.emplace(pubkey, std::move(key));
+        }
+        return keys;
+    }
+    return m_map_slh_keys;
+}
+
 bool DescriptorScriptPubKeyMan::HasPrivKey(const CKeyID& keyid) const
 {
     AssertLockHeld(cs_desc_man);
@@ -218,6 +325,16 @@ std::optional<CKey> DescriptorScriptPubKeyMan::GetKey(const CKeyID& keyid) const
     return it->second;
 }
 
+int64_t DescriptorScriptPubKeyMan::KeypoolTarget() const
+{
+    AssertLockHeld(cs_desc_man);
+    if (m_vault_descriptor.descriptor && m_vault_descriptor.descriptor->GetOutputType() == OutputType::SLHDSA) {
+        if (!m_storage.IsPQActive()) return 0;
+        return std::min(m_keypool_size, SLHDSA_KEYPOOL_SIZE);
+    }
+    return m_keypool_size;
+}
+
 bool DescriptorScriptPubKeyMan::TopUp(unsigned int size)
 {
     VaultBatch batch(m_storage.GetDatabase());
@@ -232,10 +349,14 @@ bool DescriptorScriptPubKeyMan::TopUpWithDB(VaultBatch& batch, unsigned int size
     LOCK(cs_desc_man);
     std::set<CScript> new_spks;
     unsigned int target_size;
-    if (size > 0) {
+    // F-724: before the post-quantum fork an slh() descriptor derives no key, even when a refill size
+    // is asked for: nothing can be paid to it yet, and each key costs about 94 ms.
+    const bool slhdsa_before_fork{m_vault_descriptor.descriptor && m_vault_descriptor.descriptor->GetOutputType() == OutputType::SLHDSA &&
+                                  !m_storage.IsPQActive()};
+    if (size > 0 && !slhdsa_before_fork) {
         target_size = size;
     } else {
-        target_size = m_keypool_size;
+        target_size = KeypoolTarget();
     }
 
     // Calculate the new range_end
@@ -292,7 +413,7 @@ bool DescriptorScriptPubKeyMan::TopUpWithDB(VaultBatch& batch, unsigned int size
     return true;
 }
 
-std::vector<VaultDestination> DescriptorScriptPubKeyMan::MarkUnusedAddresses(const CScript& script)
+std::vector<VaultDestination> DescriptorScriptPubKeyMan::MarkUnusedAddresses(VaultBatch& batch, const CScript& script)
 {
     LOCK(cs_desc_man);
     std::vector<VaultDestination> result;
@@ -312,7 +433,15 @@ std::vector<VaultDestination> DescriptorScriptPubKeyMan::MarkUnusedAddresses(con
                 m_vault_descriptor.next_index++;
             }
         }
-        if (!TopUp()) {
+        // F-721: top up only when it changes something: the next index moved (it must be
+        // written) or the look-ahead window is short of the keypool size. A payment to an
+        // address handed out earlier changes neither, and rewriting the unchanged descriptor
+        // for each of hundreds of such outputs held block connection for over a minute. The
+        // top-up still follows each output that moves the window, so a later output of the
+        // same transaction that the move brings into the window is found.
+        const bool window_short{m_vault_descriptor.descriptor->IsRange() &&
+                                m_vault_descriptor.range_end < m_vault_descriptor.next_index + KeypoolTarget()};
+        if ((!result.empty() || window_short) && !TopUpWithDB(batch)) {
             VaultLogPrintf("%s: Topping up keypool failed (locked vault)\n", __func__);
         }
     }
@@ -361,6 +490,39 @@ bool DescriptorScriptPubKeyMan::AddDescriptorKeyWithDB(VaultBatch& batch, const 
     }
 }
 
+void DescriptorScriptPubKeyMan::AddSLHDSADescriptorKey(const SLHDSAKey& key)
+{
+    LOCK(cs_desc_man);
+    VaultBatch batch(m_storage.GetDatabase());
+    if (!AddSLHDSAKeyWithDB(batch, key)) {
+        throw std::runtime_error(std::string(__func__) + ": writing SLH-DSA private key failed");
+    }
+}
+
+bool DescriptorScriptPubKeyMan::AddSLHDSAKeyWithDB(VaultBatch& batch, const SLHDSAKey& key)
+{
+    AssertLockHeld(cs_desc_man);
+    assert(!m_storage.IsVaultFlagSet(VAULT_FLAG_DISABLE_PRIVATE_KEYS));
+    const uint256 pubkey{key.GetPubKey()};
+    if (m_map_slh_keys.contains(pubkey) || m_map_crypted_slh_keys.contains(pubkey)) return true;
+
+    const auto seed{key.GetSeed()};
+    const CKeyingMaterial secret{seed.begin(), seed.end()};
+    if (m_storage.HasEncryptionKeys()) {
+        if (m_storage.IsLocked()) return false;
+        std::vector<unsigned char> crypted_seed;
+        if (!m_storage.WithEncryptionKey([&](const CKeyingMaterial& encryption_key) {
+                return EncryptSecret(encryption_key, secret, Hash(pubkey), crypted_seed);
+            })) {
+            return false;
+        }
+        m_map_crypted_slh_keys[pubkey] = crypted_seed;
+        return batch.WriteCryptedSLHDSADescriptorKey(GetID(), pubkey, crypted_seed);
+    }
+    m_map_slh_keys[pubkey] = key;
+    return batch.WriteSLHDSADescriptorKey(GetID(), pubkey, secret);
+}
+
 bool DescriptorScriptPubKeyMan::SetupDescriptorGeneration(VaultBatch& batch, const CExtKey& master_key, OutputType addr_type, bool internal)
 {
     LOCK(cs_desc_man);
@@ -407,7 +569,7 @@ bool DescriptorScriptPubKeyMan::CanGetAddresses(bool internal) const
 bool DescriptorScriptPubKeyMan::HavePrivateKeys() const
 {
     LOCK(cs_desc_man);
-    return m_map_keys.size() > 0 || m_map_crypted_keys.size() > 0;
+    return m_map_keys.size() > 0 || m_map_crypted_keys.size() > 0 || m_map_slh_keys.size() > 0 || m_map_crypted_slh_keys.size() > 0;
 }
 
 
@@ -483,6 +645,7 @@ std::unique_ptr<FlatSigningProvider> DescriptorScriptPubKeyMan::GetSigningProvid
     if (HavePrivateKeys() && include_private) {
         FlatSigningProvider master_provider;
         master_provider.keys = GetKeys();
+        master_provider.slh_keys = GetSLHDSAKeys();
         m_vault_descriptor.descriptor->ExpandPrivate(index, master_provider, *out_keys);
     }
 
@@ -634,8 +797,9 @@ std::unique_ptr<CKeyMetadata> DescriptorScriptPubKeyMan::GetMetadata(const CTxDe
     std::unique_ptr<SigningProvider> provider = GetSigningProvider(GetScriptForDestination(dest));
     if (provider) {
         KeyOriginInfo orig;
+        const auto* slh_dest{std::get_if<WitnessV2SLHDSA>(&dest)};
         CKeyID key_id = GetKeyForDestination(*provider, dest);
-        if (provider->GetKeyOrigin(key_id, orig)) {
+        if (slh_dest ? provider->GetSLHDSAKeyOrigin(slh_dest->GetPubKey(), orig) : provider->GetKeyOrigin(key_id, orig)) {
             LOCK(cs_desc_man);
             std::unique_ptr<CKeyMetadata> meta = std::make_unique<CKeyMetadata>();
             meta->key_origin = orig;
@@ -691,6 +855,21 @@ bool DescriptorScriptPubKeyMan::AddKey(const CKeyID& key_id, const CKey& key)
 {
     LOCK(cs_desc_man);
     m_map_keys[key_id] = key;
+    return true;
+}
+
+bool DescriptorScriptPubKeyMan::AddSLHDSAKey(const SLHDSAKey& key)
+{
+    LOCK(cs_desc_man);
+    m_map_slh_keys[key.GetPubKey()] = key;
+    return true;
+}
+
+bool DescriptorScriptPubKeyMan::AddCryptedSLHDSAKey(const uint256& pubkey, const std::vector<unsigned char>& crypted_seed)
+{
+    LOCK(cs_desc_man);
+    if (!m_map_slh_keys.empty()) return false;
+    m_map_crypted_slh_keys[pubkey] = crypted_seed;
     return true;
 }
 
@@ -755,6 +934,7 @@ bool DescriptorScriptPubKeyMan::GetDescriptorString(std::string& out, const bool
 
     FlatSigningProvider provider;
     provider.keys = GetKeys();
+    provider.slh_keys = GetSLHDSAKeys();
 
     if (priv) {
         // For the private version, always return the master key to avoid

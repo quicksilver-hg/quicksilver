@@ -16,6 +16,7 @@
 #include <QLineEdit>
 #include <QVariant>
 
+#include <algorithm>
 #include <cassert>
 
 namespace {
@@ -23,9 +24,18 @@ namespace {
 constexpr CAmount WIDTH_REFERENCE_AMOUNT{99'999'999 * COIN + 99'999'999};
 
 //! Digits, grouping commas, the three ignored spaces, and at most one dot.
-//! An incomplete group such as `40,0` is still typeable.
-bool AmountTextIsTypeable(const QString& text)
+//! An incomplete group such as `40,0` is still typeable. The text may end in
+//! the unit's short name, or the start of it, so a copied amount
+//! (`1.50000000 Hg`) pastes and its name can be deleted a letter at a time.
+bool AmountTextIsTypeable(QString text, QuicksilverUnit unit)
 {
+    const QString name = QuicksilverUnits::shortName(unit);
+    for (int k = std::min<int>(name.size(), text.size()); k > 0; --k) {
+        if (text.endsWith(name.left(k))) {
+            text.chop(k);
+            break;
+        }
+    }
     int dots = 0;
     for (const QChar ch : text) {
         if (ch == QLatin1Char('.')) {
@@ -65,7 +75,7 @@ public:
         // Intermediate also lets fixup() run on defocus. A group that does
         // not parse is left as typed; value() stays invalid and the field
         // turns red.
-        if (AmountTextIsTypeable(text))
+        if (AmountTextIsTypeable(text, currentUnit))
             return QValidator::Intermediate;
         return QValidator::Invalid;
     }
@@ -170,7 +180,7 @@ private:
     CAmount parse(const QString &text, bool *valid_out=nullptr) const
     {
         CAmount val = 0;
-        bool valid = QuicksilverUnits::parse(currentUnit, text, &val);
+        bool valid = QuicksilverUnits::parseWithUnit(currentUnit, text, &val);
         if(valid)
         {
             if(val < 0 || val > QuicksilverUnits::maxMoney())

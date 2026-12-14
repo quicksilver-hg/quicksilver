@@ -9,6 +9,7 @@
 #include <crypto/ripemd160.h>
 #include <crypto/sha1.h>
 #include <crypto/sha256.h>
+#include <crypto/slhdsa/slhdsa.h>
 #include <pubkey.h>
 #include <script/script.h>
 #include <uint256.h>
@@ -315,9 +316,20 @@ public:
 };
 }
 
+/** secp256k1 sunset (F-724). Under SCRIPT_VERIFY_NO_SECP, every attempt to verify a non-empty
+ *  ECDSA or Schnorr signature fails the script. It is checked at each place the interpreter hands a
+ *  signature to CheckECDSASignature or CheckSchnorrSignature, so no opcode or spend path escapes it.
+ *  An empty signature is never verified and still evaluates to false. */
+static bool SecpSunsetApplies(Span<const unsigned char> sig, unsigned int flags)
+{
+    return (flags & SCRIPT_VERIFY_NO_SECP) != 0 && !sig.empty();
+}
+
 static bool EvalChecksigPreTapscript(const valtype& vchSig, const valtype& vchPubKey, CScript::const_iterator pbegincodehash, CScript::const_iterator pend, unsigned int flags, const BaseSignatureChecker& checker, SigVersion sigversion, ScriptError* serror, bool& fSuccess)
 {
     assert(sigversion == SigVersion::BASE || sigversion == SigVersion::WITNESS_V0);
+
+    if (SecpSunsetApplies(vchSig, flags)) return set_error(serror, SCRIPT_ERR_SECP_SUNSET);
 
     // Subset of script starting at the most recent codeseparator
     CScript scriptCode(pbegincodehash, pend);
@@ -364,6 +376,7 @@ static bool EvalChecksigTapscript(const valtype& sig, const valtype& pubkey, Scr
     if (pubkey.size() == 0) {
         return set_error(serror, SCRIPT_ERR_PUBKEYTYPE);
     } else if (pubkey.size() == 32) {
+        if (success && SecpSunsetApplies(sig, flags)) return set_error(serror, SCRIPT_ERR_SECP_SUNSET);
         if (success && !checker.CheckSchnorrSignature(sig, pubkey, sigversion, execdata, serror)) {
             return false; // serror is set
         }
@@ -396,6 +409,9 @@ static bool EvalChecksig(const valtype& sig, const valtype& pubkey, CScript::con
         return EvalChecksigTapscript(sig, pubkey, execdata, flags, checker, sigversion, serror, success);
     case SigVersion::TAPROOT:
         // Key path spending in Taproot has no script, so this is unreachable.
+        break;
+    case SigVersion::WITNESS_V2_PQ:
+        // Witness v2 spends have no script, so this is unreachable.
         break;
     }
     assert(false);
@@ -1152,6 +1168,8 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                         valtype& vchSig    = stacktop(-isig);
                         valtype& vchPubKey = stacktop(-ikey);
 
+                        if (SecpSunsetApplies(vchSig, flags)) return set_error(serror, SCRIPT_ERR_SECP_SUNSET);
+
                         // Note how this makes the exact order of pubkey/signature evaluation
                         // distinguishable by CHECKMULTISIG NOT if the STRICTENC flag is set.
                         // See the script_(in)valid tests for details.
@@ -1408,7 +1426,13 @@ void PrecomputedTransactionData::Init(const T& txTo, std::vector<CTxOut>&& spent
     bool uses_bip341_taproot = force;
     for (size_t inpos = 0; inpos < txTo.vin.size() && !(uses_bip143_segwit && uses_bip341_taproot); ++inpos) {
         if (!txTo.vin[inpos].scriptWitness.IsNull()) {
-            if (m_spent_outputs_ready && m_spent_outputs[inpos].scriptPubKey.size() == 2 + WITNESS_V1_TAPROOT_SIZE &&
+            if (m_spent_outputs_ready && m_spent_outputs[inpos].scriptPubKey.size() == 2 + WITNESS_V2_SLHDSA_SIZE &&
+                m_spent_outputs[inpos].scriptPubKey[0] == OP_2) {
+                // Witness v2 (SLH-DSA) signs the BIP341 message, so it needs the same precomputed data.
+                // As for Taproot below, a script that is not really a witness program fails validation anyway.
+                static_assert(WITNESS_V2_SLHDSA_SIZE == WITNESS_V1_TAPROOT_SIZE);
+                uses_bip341_taproot = true;
+            } else if (m_spent_outputs_ready && m_spent_outputs[inpos].scriptPubKey.size() == 2 + WITNESS_V1_TAPROOT_SIZE &&
                 m_spent_outputs[inpos].scriptPubKey[0] == OP_1) {
                 // Treat every witness-bearing spend with 34-byte scriptPubKey that starts with OP_1 as a Taproot
                 // spend. This only works if spent_outputs was provided as well, but if it wasn't, actual validation
@@ -1459,6 +1483,7 @@ template PrecomputedTransactionData::PrecomputedTransactionData(const CMutableTr
 const HashWriter HASHER_TAPSIGHASH{TaggedHash("TapSighash")};
 const HashWriter HASHER_TAPLEAF{TaggedHash("TapLeaf")};
 const HashWriter HASHER_TAPBRANCH{TaggedHash("TapBranch")};
+const HashWriter HASHER_PQSIGHASH{TaggedHash("QSPQ/SigHash")};
 
 static bool HandleMissingData(MissingDataBehavior mdb)
 {
@@ -1481,6 +1506,12 @@ bool SignatureHashSchnorr(uint256& hash_out, ScriptExecutionData& execdata, cons
         ext_flag = 0;
         // key_version is not used and left uninitialized.
         break;
+    case SigVersion::WITNESS_V2_PQ:
+        // Witness v2 (F-724) signs BIP341's key-path message under its own tag, so a signature
+        // can never be valid for both a Taproot and a witness v2 spend.
+        ext_flag = 0;
+        // key_version is not used and left uninitialized.
+        break;
     case SigVersion::TAPSCRIPT:
         ext_flag = 1;
         // key_version must be 0 for now, representing the current version of
@@ -1497,7 +1528,7 @@ bool SignatureHashSchnorr(uint256& hash_out, ScriptExecutionData& execdata, cons
         return HandleMissingData(mdb);
     }
 
-    HashWriter ss{HASHER_TAPSIGHASH};
+    HashWriter ss{sigversion == SigVersion::WITNESS_V2_PQ ? HASHER_PQSIGHASH : HASHER_TAPSIGHASH};
 
     // Epoch
     static constexpr uint8_t EPOCH = 0;
@@ -1556,6 +1587,23 @@ bool SignatureHashSchnorr(uint256& hash_out, ScriptExecutionData& execdata, cons
         ss << key_version;
         assert(execdata.m_codeseparator_pos_init);
         ss << execdata.m_codeseparator_pos;
+    }
+
+    // Witness v2 (F-623): a SIGHASH_DEFAULT or SIGHASH_ALL signature (no ANYONECANPAY) ends its message
+    // with sha_powtail, the SHA256 of the per-transaction proof-of-work tail exactly as the txid
+    // serialization ends: nAnchorHeight, nPowNonce, then nCycle[0..41], each a little-endian uint32
+    // (176 bytes). The txid covers the tail, so with the tail signed nobody without the key can re-grind
+    // the transaction into a new txid. It follows the input data, which for these hash types is the
+    // input index (there is no annex and no single-output hash on a v2 key-path ALL spend).
+    // ANYONECANPAY, NONE and SINGLE signatures leave the tail out: inputs or outputs may still be added,
+    // which changes the proof-of-work pre-image and forces a new grind. Taproot and older signatures
+    // never cover it. The pre-image (CTransaction::PowPreimage) leaves out the witness, so a signer
+    // grinds first and then signs.
+    if (sigversion == SigVersion::WITNESS_V2_PQ && PQSighashCommitsPowTail(hash_type)) {
+        HashWriter tail{};
+        tail << tx_to.nAnchorHeight << tx_to.nPowNonce;
+        for (const uint32_t edge : tx_to.nCycle) tail << edge;
+        ss << tail.GetSHA256();
     }
 
     hash_out = ss.GetSHA256();
@@ -1643,6 +1691,16 @@ bool GenericTransactionSignatureChecker<T>::VerifySchnorrSignature(Span<const un
 }
 
 template <class T>
+bool GenericTransactionSignatureChecker<T>::VerifySLHDSASignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, const uint256& sighash) const
+{
+    // Pure FIPS 205 verification with an empty context.
+    return slhdsa::Verify(std::span<const unsigned char>{pubkey.data(), pubkey.size()},
+                          std::span<const unsigned char>{sighash.data(), sighash.size()},
+                          /*ctx=*/{},
+                          std::span<const unsigned char>{sig.data(), sig.size()});
+}
+
+template <class T>
 bool GenericTransactionSignatureChecker<T>::CheckECDSASignature(const std::vector<unsigned char>& vchSigIn, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const
 {
     CPubKey pubkey(vchPubKey);
@@ -1692,6 +1750,28 @@ bool GenericTransactionSignatureChecker<T>::CheckSchnorrSignature(Span<const uns
         return set_error(serror, SCRIPT_ERR_SCHNORR_SIG_HASHTYPE);
     }
     if (!VerifySchnorrSignature(sig, pubkey, sighash)) return set_error(serror, SCRIPT_ERR_SCHNORR_SIG);
+    return true;
+}
+
+template <class T>
+bool GenericTransactionSignatureChecker<T>::CheckSLHDSASignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, ScriptExecutionData& execdata, ScriptError* serror) const
+{
+    // The public key is the 32-byte witness program. The caller is responsible for enforcing this.
+    assert(pubkey.size() == WITNESS_V2_SLHDSA_SIZE);
+    // A bare signature means SIGHASH_DEFAULT; one extra byte is an explicit hash type.
+    if (sig.size() != SLHDSA_SIGNATURE_SIZE && sig.size() != SLHDSA_SIGNATURE_SIZE + 1) return set_error(serror, SCRIPT_ERR_SLHDSA_SIG_SIZE);
+
+    uint8_t hashtype = SIGHASH_DEFAULT;
+    if (sig.size() == SLHDSA_SIGNATURE_SIZE + 1) {
+        hashtype = SpanPopBack(sig);
+        if (hashtype == SIGHASH_DEFAULT) return set_error(serror, SCRIPT_ERR_SLHDSA_SIG_HASHTYPE);
+    }
+    uint256 sighash;
+    if (!this->txdata) return HandleMissingData(m_mdb);
+    if (!SignatureHashSchnorr(sighash, execdata, *txTo, nIn, hashtype, SigVersion::WITNESS_V2_PQ, *this->txdata, m_mdb)) {
+        return set_error(serror, SCRIPT_ERR_SLHDSA_SIG_HASHTYPE);
+    }
+    if (!VerifySLHDSASignature(sig, pubkey, sighash)) return set_error(serror, SCRIPT_ERR_SLHDSA_SIG);
     return true;
 }
 
@@ -1913,6 +1993,7 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
         execdata.m_annex_init = true;
         if (stack.size() == 1) {
             // Key path spending (stack size is 1 after removing optional annex)
+            if (SecpSunsetApplies(stack.front(), flags)) return set_error(serror, SCRIPT_ERR_SECP_SUNSET);
             if (!checker.CheckSchnorrSignature(stack.front(), program, SigVersion::TAPROOT, execdata, serror)) {
                 return false; // serror is set
             }
@@ -1941,8 +2022,17 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
             }
             return set_success(serror);
         }
-    } else if (CScript::IsPayToAnchor(witversion, program)) {
-        return true;
+    } else if (witversion == 2 && program.size() == WITNESS_V2_SLHDSA_SIZE && (flags & SCRIPT_VERIFY_PQ)) {
+        // Witness v2 (F-724): native 32-byte program that is an SLH-DSA-SHA2-128s public key.
+        // The witness is exactly one element, the signature; so there is never an annex.
+        if (stack.size() == 0) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_WITNESS_EMPTY);
+        if (stack.size() != 1) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+        execdata.m_annex_present = false;
+        execdata.m_annex_init = true;
+        if (!checker.CheckSLHDSASignature(stack.front(), program, execdata, serror)) {
+            return false; // serror is set
+        }
+        return set_success(serror);
     } else {
         if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM) {
             return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM);
@@ -2064,8 +2154,14 @@ bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, const C
     return set_success(serror);
 }
 
-size_t static WitnessSigOps(int witversion, const std::vector<unsigned char>& witprogram, const CScriptWitness& witness)
+size_t static WitnessSigOps(int witversion, const std::vector<unsigned char>& witprogram, const CScriptWitness& witness, unsigned int flags)
 {
+    // A witness v2 (SLH-DSA) input is one signature check, counted like P2WPKH. Only once the
+    // rules are active: before that the output is unencumbered and has no signature to count.
+    if (witversion == 2 && witprogram.size() == WITNESS_V2_SLHDSA_SIZE && (flags & SCRIPT_VERIFY_PQ)) {
+        return 1;
+    }
+
     if (witversion == 0) {
         if (witprogram.size() == WITNESS_V0_KEYHASH_SIZE)
             return 1;
@@ -2092,7 +2188,7 @@ size_t CountWitnessSigOps(const CScript& scriptSig, const CScript& scriptPubKey,
     int witnessversion;
     std::vector<unsigned char> witnessprogram;
     if (scriptPubKey.IsWitnessProgram(witnessversion, witnessprogram)) {
-        return WitnessSigOps(witnessversion, witnessprogram, witness ? *witness : witnessEmpty);
+        return WitnessSigOps(witnessversion, witnessprogram, witness ? *witness : witnessEmpty, flags);
     }
 
     return 0;

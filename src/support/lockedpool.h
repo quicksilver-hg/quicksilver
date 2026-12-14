@@ -7,6 +7,7 @@
 #define QUICKSILVER_SUPPORT_LOCKEDPOOL_H
 
 #include <cstddef>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -80,10 +81,6 @@ public:
     /** Get arena usage statistics */
     Stats stats() const;
 
-#ifdef ARENA_DEBUG
-    void walk() const;
-#endif
-
     /** Return whether a pointer points inside this arena.
      * This returns base <= ptr < (base+size) so only use it for (inclusive)
      * chunk starting addresses.
@@ -132,15 +129,17 @@ public:
      * allocation and deallocation overhead. Setting it too high allocates
      * more locked memory from the OS than strictly necessary.
      */
-    static const size_t ARENA_SIZE = 256*1024;
+    static constexpr size_t ARENA_SIZE = 256*1024;
     /** Chunk alignment. Another compromise. Setting this too high will waste
      * memory, setting it too low will facilitate fragmentation.
      */
-    static const size_t ARENA_ALIGN = 16;
+    static constexpr size_t ARENA_ALIGN = 16;
 
-    /** Callback when allocation succeeds but locking fails.
+    /** Told the first time the pool keeps an arena the OS would not lock, so key
+     * material in it may be written to swap. It runs with no pool lock held and may
+     * read stats(), but it must not allocate from this pool.
      */
-    typedef bool (*LockingFailed_Callback)();
+    using LockingFailedNotifier = std::function<void()>;
 
     /** Memory statistics. */
     struct Stats
@@ -153,14 +152,14 @@ public:
         size_t chunks_free;
     };
 
-    /** Create a new LockedPool. This takes ownership of the MemoryPageLocker,
+    /** Create a new LockedPool. This takes ownership of the LockedPageAllocator,
      * you can only instantiate this with LockedPool(std::move(...)).
      *
-     * The second argument is an optional callback when locking a newly allocated arena failed.
-     * If this callback is provided and returns false, the allocation fails (hard fail), if
-     * it returns true the allocation proceeds, but it could warn.
+     * An arena whose pages could not be locked is still used: refusing it would
+     * fail every key operation. The failure is reported through
+     * SetLockingFailedNotifier() instead.
      */
-    explicit LockedPool(std::unique_ptr<LockedPageAllocator> allocator, LockingFailed_Callback lf_cb_in = nullptr);
+    explicit LockedPool(std::unique_ptr<LockedPageAllocator> allocator);
     ~LockedPool();
 
     LockedPool(const LockedPool& other) = delete; // non construction-copyable
@@ -180,6 +179,16 @@ public:
 
     /** Get pool usage statistics */
     Stats stats() const;
+
+    /** Install the notifier for a failure to lock an arena, replacing any earlier
+     * one; nullptr removes it. Each installed notifier is called exactly once if
+     * locking ever fails: at once when it already has, otherwise at the first
+     * failure. src/support/ cannot log, so the application installs one at startup.
+     */
+    void SetLockingFailedNotifier(LockingFailedNotifier notifier);
+
+    /** Whether any arena of this pool has failed to lock. */
+    bool LockingFailed() const;
 private:
     std::unique_ptr<LockedPageAllocator> allocator;
 
@@ -195,14 +204,22 @@ private:
         LockedPageAllocator *allocator;
     };
 
-    bool new_arena(size_t size, size_t align);
+    /** Create an arena; sets locking_failed when the OS would not lock it. */
+    bool new_arena(size_t size, size_t align, bool& locking_failed);
+    /** Record a failure to lock and tell the notifier the first time. Called with
+     * `mutex` released. */
+    void RecordLockingFailure();
 
     std::list<LockedPageArena> arenas;
-    LockingFailed_Callback lf_cb;
     size_t cumulative_bytes_locked{0};
     /** Mutex protects access to this pool's data structures, including arenas.
      */
     mutable std::mutex mutex;
+    /** Guards the locking-failure state below. Never held while calling the
+     * notifier, and never taken together with `mutex`. */
+    mutable std::mutex m_notify_mutex;
+    bool m_locking_failed{false};
+    LockingFailedNotifier m_notifier;
 };
 
 /**
@@ -232,8 +249,6 @@ private:
 
     /** Create a new LockedPoolManager specialized to the OS */
     static void CreateInstance();
-    /** Called when locking fails, warn the user here */
-    static bool LockingFailed();
 
     static LockedPoolManager* _instance;
 };

@@ -55,9 +55,9 @@ class FeatureFrameworkMiniVaultTest(QuicksilverTestFramework):
     def run_test(self):
         node = self.nodes[0]
         self.vaults = [
-            ("ADDRESS_OP_TRUE", MiniVault(node, mode=MiniVaultMode.ADDRESS_OP_TRUE)),
-            ("RAW_OP_TRUE",     MiniVault(node, mode=MiniVaultMode.RAW_OP_TRUE)),
-            ("RAW_P2PK",        MiniVault(node, mode=MiniVaultMode.RAW_P2PK)),
+            ("ADDRESS_P2WPKH", MiniVault(node, mode=MiniVaultMode.ADDRESS_P2WPKH)),
+            ("RAW_OP_TRUE",    MiniVault(node, mode=MiniVaultMode.RAW_OP_TRUE)),
+            ("RAW_P2PKH",      MiniVault(node, mode=MiniVaultMode.RAW_P2PKH)),
         ]
         for _, vault in self.vaults:
             self.generate(vault, 10)

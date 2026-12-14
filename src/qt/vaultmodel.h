@@ -73,6 +73,8 @@ public:
         //! Committed: the vault holds the transfer, but this node did not accept
         //! it yet. The reason is the node's.
         OkNotAcceptedYet,
+        //! D8: from the post-quantum fork height a recipient must be an slhdsa address.
+        AddressNotPostQuantum,
     };
 
     enum EncryptionStatus {
@@ -91,6 +93,9 @@ public:
 
     // Check address for validity
     bool validateAddress(const QString& address) const;
+    //! D8: whether the vault refuses to pay this (valid) address because, from the post-quantum fork
+    //! height, payments can go only to slhdsa addresses.
+    bool addressRefusedFromFork(const QString& address) const;
 
     // Return status record for SendCoins, contains error id + information
     struct SendCoinsReturn {
@@ -185,9 +190,6 @@ public:
     util::Result<vault::AgentAllotmentPolicyRequestMetadata> validateAgentAllotmentPolicyRequest(const QString& request_json) const;
     util::Result<vault::AgentAllotmentPolicyBundle> agentAllotmentPolicyBundle(const QString& request_json) const;
     CAmount agentAllotmentFundingAvailable(const vault::AgentAllotmentRecord& record) const;
-    util::Result<interfaces::CosignOutcome> cosignAgentAllotmentSpend(const QString& psqt);
-    bool stopAgentAllotment(const QString& id);
-    bool canCosignAgentAllotmentSpend() const;
     bool tryListCoins(interfaces::Vault::CoinsList& coins) const;
     bool tryGetCoins(const std::vector<COutPoint>& outputs, std::vector<interfaces::VaultTxOut>& coins) const;
 
@@ -203,8 +205,6 @@ public:
     // Otherwise, uses the vault's cached available balance.
     //! An unavailable vault has no amount to offer. A ready vault may offer zero.
     std::optional<CAmount> tryGetAvailableBalance(const vault::CCoinControl* control);
-    //! Compatibility for the Transfer dialog until it handles an unavailable amount.
-    CAmount getAvailableBalance(const vault::CCoinControl* control);
 
 private:
     bool canCreateTransactionsNow();
@@ -250,7 +250,6 @@ private:
     void checkBalanceChanged(const interfaces::VaultBalances& new_balances);
 
 Q_SIGNALS:
-    void agentAllotmentConsensusChanged();
     // Signal that balance in vault changed
     void balanceChanged(const interfaces::VaultBalances& balances);
 

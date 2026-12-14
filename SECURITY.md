@@ -2,10 +2,9 @@
 
 ## Supported Versions
 
-Quicksilver is pre-1.0. The current public development series is 0.1.x; only
-the most recent published 0.1.x source state receives security fixes. Older
-development snapshots are not supported and are not back-ported. Support is
-best-effort, with no fixed response-time commitment.
+Only the latest Quicksilver release receives security fixes. Earlier releases,
+including the 0.1.x test releases, are not supported and fixes are not
+back-ported. Support is best-effort, with no fixed response-time commitment.
 
 ## Reporting a Vulnerability
 

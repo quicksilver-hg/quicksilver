@@ -473,4 +473,9 @@ inline uint256 GetRandHash() noexcept
  */
 bool Random_SanityCheck();
 
+/** Test only: replace the source of OS randomness that Random_SanityCheck() reads, so a test can
+ * reach its failure branch (and the startup error built on it). nullptr restores the operating
+ * system's source. Every other user of OS randomness is unaffected. */
+void Random_SetSanityCheckSourceForTesting(void (*source)(unsigned char* ent32));
+
 #endif // QUICKSILVER_RANDOM_H

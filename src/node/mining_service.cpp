@@ -22,6 +22,7 @@
 #include <node/types.h>
 #include <pow.h>
 #include <primitives/block.h>
+#include <script/solver.h>
 #include <uint256.h>
 #include <util/chaintype.h>
 #include <util/check.h>
@@ -290,6 +291,14 @@ void MiningService::Run(CScript payout_script)
         }
         m_waiting_for_sync.store(false);
 
+        // D8 (F-724): at the post-quantum fork height a miner whose payout is neither slhdsa nor
+        // OP_RETURN stops: its blocks would be invalid. Restart it with an slhdsa payout.
+        if (PayoutRefusedForNextBlock(payout_script)) {
+            LogWarning(HgLog::FORGE, "stopped reason=payout-not-slhdsa script=%s fix=restart-with-an-slhdsa-payout\n", HexStr(payout_script));
+            m_active.store(false);
+            break;
+        }
+
         // Take a counter on both sides of assembly. If the pool changes while
         // CreateNewBlock is selecting transactions, conservatively rebuild: the
         // completed template may have observed either side of that update.
@@ -516,6 +525,18 @@ interfaces::MiningStatus BuildMiningStatus(const MiningService& svc, ChainstateM
     return out;
 }
 
+bool MiningService::PayoutRefusedForNextBlock(const CScript& payout_script) const
+{
+    if (IsAllowedOutputFromPQFork(payout_script)) return false;
+    const int next_height{WITH_LOCK(::cs_main, return m_chainman.ActiveChain().Height()) + 1};
+    return next_height >= m_chainman.GetConsensus().nPQForkHeight;
+}
+
+static util::Error SecpPayoutRefusal()
+{
+    return util::Error{_("The mining payout must be an slhdsa address.")};
+}
+
 bool ZeroClaimPayoutAllowed(const CScript& payout_script)
 {
     return !payout_script.empty() && payout_script[0] == OP_RETURN;
@@ -535,6 +556,7 @@ util::Result<void> StartMining(MiningService& svc, const std::string& payout_add
     if (svc.ZeroClaim() && !ZeroClaimPayoutAllowed(GetScriptForDestination(dest))) {
         return ZeroClaimRefusal();
     }
+    if (svc.PayoutRefusedForNextBlock(GetScriptForDestination(dest))) return SecpPayoutRefusal();
     const bool started = svc.Start(GetScriptForDestination(dest), payout_address);
     if (!started && svc.GetStatus().address != payout_address) {
         return util::Error{_("Mining already active with a different payout address; stopmining first")};
@@ -548,6 +570,7 @@ util::Result<void> StartMining(MiningService& svc, const CScript& payout_script)
     if (svc.ZeroClaim() && !ZeroClaimPayoutAllowed(payout_script)) {
         return ZeroClaimRefusal();
     }
+    if (svc.PayoutRefusedForNextBlock(payout_script)) return SecpPayoutRefusal();
     const bool started = svc.Start(payout_script, /*payout_address=*/"");
     const MiningStatus status{svc.GetStatus()};
     if (!started && (!status.address.empty() || status.payout_script != script_hex)) {

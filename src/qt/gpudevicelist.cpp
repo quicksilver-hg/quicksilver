@@ -10,7 +10,6 @@
 #include <QCheckBox>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -27,10 +26,8 @@ GpuDeviceList::GpuDeviceList(QWidget* parent) : QWidget(parent), m_layout(new QV
 {
     m_layout->setContentsMargins(0, 0, 0, 0);
     m_layout->addWidget(m_state);
-    auto* refresh = new QTimer(this);
-    refresh->setInterval(1000);
-    connect(refresh, &QTimer::timeout, this, &GpuDeviceList::refreshRows);
-    refresh->start();
+    // No timer of its own: OptionsDialog, the only owner, already refreshes the
+    // rows every second through setMiningActive (S0222-C-02).
 }
 
 void GpuDeviceList::clearRows()
@@ -88,8 +85,13 @@ void GpuDeviceList::setDevices(const cuckatoo::GpuDiscovery& discovery, const QS
         // it cannot widen the dialog (S0222-C-03).
         state->setWordWrap(true);
         state->setObjectName(object + QStringLiteral("_state"));
+        // A wrapped label asks for a narrow golden-ratio box, so with no stretch of its
+        // own the state got that and "Not used: built-in graphics" broke over two
+        // lines beside a mostly empty row (F-722). It shares the row with the name
+        // instead, its text held at the right edge where it sat before.
+        state->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         layout->addWidget(check, 1);
-        layout->addWidget(state);
+        layout->addWidget(state, 1);
         const QString detail{missing ? id : QStringLiteral("%1\n%2").arg(id, QString::fromStdString(device.reason))};
         line->setToolTip(detail.trimmed());
         m_layout->addWidget(line);

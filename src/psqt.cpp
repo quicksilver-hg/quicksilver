@@ -120,6 +120,9 @@ void PSQTInput::FillSignatureData(SignatureData& sigdata) const
     if (!m_tap_key_sig.empty()) {
         sigdata.taproot_key_path_sig = m_tap_key_sig;
     }
+    if (!m_slhdsa_sig.empty()) {
+        sigdata.slhdsa_sig = m_slhdsa_sig;
+    }
     for (const auto& [pubkey_leaf, sig] : m_tap_script_sigs) {
         sigdata.taproot_script_sigs.emplace(pubkey_leaf, sig);
     }
@@ -180,6 +183,9 @@ void PSQTInput::FromSignatureData(const SignatureData& sigdata)
     if (!sigdata.taproot_key_path_sig.empty()) {
         m_tap_key_sig = sigdata.taproot_key_path_sig;
     }
+    if (!sigdata.slhdsa_sig.empty()) {
+        m_slhdsa_sig = sigdata.slhdsa_sig;
+    }
     for (const auto& [pubkey_leaf, sig] : sigdata.taproot_script_sigs) {
         m_tap_script_sigs.emplace(pubkey_leaf, sig);
     }
@@ -221,6 +227,7 @@ void PSQTInput::Merge(const PSQTInput& input)
     if (final_script_sig.empty() && !input.final_script_sig.empty()) final_script_sig = input.final_script_sig;
     if (final_script_witness.IsNull() && !input.final_script_witness.IsNull()) final_script_witness = input.final_script_witness;
     if (m_tap_key_sig.empty() && !input.m_tap_key_sig.empty()) m_tap_key_sig = input.m_tap_key_sig;
+    if (m_slhdsa_sig.empty() && !input.m_slhdsa_sig.empty()) m_slhdsa_sig = input.m_slhdsa_sig;
     if (m_tap_internal_key.IsNull() && !input.m_tap_internal_key.IsNull()) m_tap_internal_key = input.m_tap_internal_key;
     if (m_tap_merkle_root.IsNull() && !input.m_tap_merkle_root.IsNull()) m_tap_merkle_root = input.m_tap_merkle_root;
     // First one set wins, as for every other single-valued field above.
@@ -324,9 +331,9 @@ bool PSQTInputSignedAndVerified(const PartiallySignedQuicksilverTransaction psqt
     }
 
     if (txdata) {
-        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, STANDARD_SCRIPT_VERIFY_FLAGS, MutableTransactionSignatureChecker{&(*psqt.tx), input_index, utxo.nValue, *txdata, MissingDataBehavior::FAIL});
+        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, SignerVerifyFlags(utxo.scriptPubKey), MutableTransactionSignatureChecker{&(*psqt.tx), input_index, utxo.nValue, *txdata, MissingDataBehavior::FAIL});
     } else {
-        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, STANDARD_SCRIPT_VERIFY_FLAGS, MutableTransactionSignatureChecker{&(*psqt.tx), input_index, utxo.nValue, MissingDataBehavior::FAIL});
+        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, SignerVerifyFlags(utxo.scriptPubKey), MutableTransactionSignatureChecker{&(*psqt.tx), input_index, utxo.nValue, MissingDataBehavior::FAIL});
     }
 }
 

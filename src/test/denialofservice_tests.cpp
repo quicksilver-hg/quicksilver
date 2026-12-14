@@ -248,7 +248,7 @@ BOOST_AUTO_TEST_CASE(outbound_slow_chain_eviction)
 
     int64_t nStartTime = GetTime<std::chrono::seconds>().count();
     // Wait 21 minutes
-    SetMockTime(nStartTime+21*60);
+    SetMockTime(std::chrono::seconds{nStartTime+21*60});
     BOOST_CHECK(peerman.SendMessages(&dummyNode1)); // should result in getheaders
     {
         LOCK(dummyNode1.cs_vSend);
@@ -256,7 +256,7 @@ BOOST_AUTO_TEST_CASE(outbound_slow_chain_eviction)
         BOOST_CHECK(!to_send.empty());
     }
     // Wait 3 more minutes
-    SetMockTime(nStartTime+24*60);
+    SetMockTime(std::chrono::seconds{nStartTime+24*60});
     BOOST_CHECK(peerman.SendMessages(&dummyNode1)); // should result in disconnect
     BOOST_CHECK(dummyNode1.fDisconnect == true);
 
@@ -428,7 +428,7 @@ BOOST_FIXTURE_TEST_CASE(block_relay_only_eviction, OutboundTest)
     }
     BOOST_CHECK(vNodes.back()->fDisconnect == false);
 
-    SetMockTime(GetTime<std::chrono::seconds>().count() + MINIMUM_CONNECT_TIME + 1);
+    SetMockTime(std::chrono::seconds{GetTime<std::chrono::seconds>().count() + MINIMUM_CONNECT_TIME + 1});
     peerLogic->CheckForStaleTipAndEvictPeers();
     for (int i = 0; i < max_outbound_block_relay; ++i) {
         BOOST_CHECK(vNodes[i]->fDisconnect == false);
@@ -564,7 +564,7 @@ BOOST_AUTO_TEST_CASE(DoS_discouragement)
 
     banman->ClearBanned();
     int64_t nStartTime = GetTime<std::chrono::seconds>().count();
-    SetMockTime(nStartTime); // Overrides future reads of the mockable clock
+    SetMockTime(std::chrono::seconds{nStartTime}); // Overrides future reads of the mockable clock
 
     CAddress addr(ip(0xa0b0c001), NODE_NONE);
     NodeId id{0};

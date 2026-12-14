@@ -9,11 +9,11 @@
 
 static void BenchTimeMock(benchmark::Bench& bench)
 {
-    SetMockTime(111);
+    SetMockTime(std::chrono::seconds{111});
     bench.run([&] {
         (void)GetTime<std::chrono::seconds>();
     });
-    SetMockTime(0);
+    SetMockTime(std::chrono::seconds{0});
 }
 
 static void BenchTimeMillis(benchmark::Bench& bench)

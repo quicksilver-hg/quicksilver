@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <sstream>
 #include <string>
@@ -414,6 +415,59 @@ BOOST_AUTO_TEST_CASE(a_short_child_reports_eof_while_a_concurrent_child_sleeps)
     BOOST_CHECK(short_child->ReadStdout(buf, sizeof(buf), 750, got) ==
                 util::ContainedChild::ReadStatus::kClosed);
     BOOST_CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(1));
+}
+
+// F-727: data far larger than any pipe buffer reaches the child whole on its
+// stdin, followed by end of stream. The stub reads stdin only for an argv that
+// starts with --device, and records it to QS_SOLVER_STUB_STDIN.
+BOOST_AUTO_TEST_CASE(stdin_data_reaches_the_child_whole_then_end_of_stream)
+{
+    const std::string record = tmp_path("cc_stdin_record");
+    std::remove(record.c_str());
+    set_env("QS_SOLVER_STUB_STDIN", record);
+    const EnvUnsetGuard record_guard{"QS_SOLVER_STUB_STDIN"};
+    const std::string program = write_script("cc_stdin", "echo ready\nexit 0\n");
+    std::string input(size_t{3} << 20, '\0');
+    for (size_t i = 0; i < input.size(); ++i) input[i] = static_cast<char>('a' + i % 23);
+    auto child = util::ContainedChild::Spawn({program, "--device", "x"}, util::ChildStdout::kPipe,
+                                             util::SpawnFault::kNone, input);
+    BOOST_REQUIRE(child);
+    std::string acc;
+    char buf[256];
+    for (;;) {
+        size_t got = 0;
+        const auto st = child->ReadStdout(buf, sizeof(buf), 10000, got);
+        if (st == util::ContainedChild::ReadStatus::kClosed) break;
+        BOOST_REQUIRE(st == util::ContainedChild::ReadStatus::kData);
+        acc.append(buf, got);
+    }
+    // "ready" comes after the stub's read of stdin returned end of stream.
+    BOOST_CHECK(acc.find("ready") != std::string::npos);
+    BOOST_CHECK_EQUAL(child->Wait(), 0);
+    std::ifstream f(record, std::ios::binary);
+    const std::string received{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+    BOOST_CHECK_EQUAL(received.size(), input.size());
+    BOOST_CHECK(received == input);
+    f.close();
+    std::remove(record.c_str());
+}
+
+// A child that never reads its stdin, killed with the writer still blocked on
+// a full pipe: the handle's destructor must not wait on that writer.
+BOOST_AUTO_TEST_CASE(an_unread_stdin_does_not_hold_the_handle_after_a_kill)
+{
+    const std::string program = write_script("cc_stdin_unread", "sleep 30000\nexit 0\n");
+    const auto started = std::chrono::steady_clock::now();
+    {
+        auto child = util::ContainedChild::Spawn({program}, util::ChildStdout::kPipe,
+                                                 util::SpawnFault::kNone, std::string(size_t{4} << 20, 'x'));
+        BOOST_REQUIRE(child);
+        std::this_thread::sleep_for(std::chrono::milliseconds{200});
+        BOOST_CHECK(!child->Exited());
+        child->KillGroup();
+        child->Wait();
+    }
+    BOOST_CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds{10});
 }
 
 BOOST_AUTO_TEST_SUITE_END()

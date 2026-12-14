@@ -44,11 +44,11 @@ public:
 
 void VaultInit::AddVaultOptions(ArgsManager& argsman) const
 {
-    argsman.AddArg("-addresstype", strprintf("What type of addresses to use (\"base58\", \"bech32\", or \"bech32m\", default: \"%s\")", FormatOutputType(DEFAULT_ADDRESS_TYPE)), ArgsManager::ALLOW_ANY, OptionsCategory::VAULT);
+    argsman.AddArg("-addresstype", strprintf("What type of addresses to use (\"base58\", \"bech32\" or \"slhdsa\", default: \"%s\" before the post-quantum fork height, \"slhdsa\" from it)", FormatOutputType(DEFAULT_ADDRESS_TYPE)), ArgsManager::ALLOW_ANY, OptionsCategory::VAULT);
     argsman.AddArg("-avoidpartialspends", strprintf("Group outputs by address, selecting many (possibly all) or none, instead of selecting on a per-output basis. Privacy is improved as addresses are mostly swept with fewer transactions and outputs are aggregated in clean change addresses. It may result in a larger-than-necessary number of inputs being used. Always enabled for vaults with \"avoid_reuse\" enabled, otherwise default: %u.", DEFAULT_AVOIDPARTIALSPENDS), ArgsManager::ALLOW_ANY, OptionsCategory::VAULT);
     argsman.AddArg("-changetype",
-                   "What type of change to use (\"base58\", \"bech32\", or \"bech32m\"). Default is \"base58\" when "
-                   "-addresstype=base58, else it is an implementation detail.",
+                   "What type of change to use (\"base58\", \"bech32\" or \"slhdsa\"). Default is \"base58\" when "
+                   "-addresstype=base58, \"slhdsa\" from the post-quantum fork height, else it is an implementation detail.",
                    ArgsManager::ALLOW_ANY, OptionsCategory::VAULT);
     argsman.AddArg("-disablevault", "Do not load the vault and disable vault RPC calls", ArgsManager::ALLOW_ANY, OptionsCategory::VAULT);
     argsman.AddArg("-keypool=<n>", strprintf("Set key pool size to <n> (default: %u). Warning: Smaller sizes may increase the risk of losing funds when restoring from an old backup, if none of the addresses in the original keypool have been used.", DEFAULT_KEYPOOL_SIZE), ArgsManager::ALLOW_ANY, OptionsCategory::VAULT);

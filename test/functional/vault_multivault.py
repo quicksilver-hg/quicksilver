@@ -249,7 +249,7 @@ class MultiVaultTest(QuicksilverTestFramework):
 
         self.restart_node(0, ['-novault'])
         assert_equal(node.listvaults(), [])
-        assert_raises_rpc_error(-18, "No vault is loaded. Load a vault using loadvault or create a new one with createvault. (Note: A default vault is no longer automatically created)", node.getvaultinfo)
+        assert_raises_rpc_error(-18, "No vault is loaded. Load a vault using loadvault or create a new one with createvault.", node.getvaultinfo)
 
         self.log.info("Load first vault")
         loadvault_name = node.loadvault(vault_names[0])
@@ -354,7 +354,7 @@ class MultiVaultTest(QuicksilverTestFramework):
         for vault_name in self.nodes[0].listvaults():
             self.nodes[0].unloadvault(vault_name)
         assert_equal(self.nodes[0].listvaults(), [])
-        assert_raises_rpc_error(-18, "No vault is loaded. Load a vault using loadvault or create a new one with createvault. (Note: A default vault is no longer automatically created)", self.nodes[0].getvaultinfo)
+        assert_raises_rpc_error(-18, "No vault is loaded. Load a vault using loadvault or create a new one with createvault.", self.nodes[0].getvaultinfo)
 
         # Successfully load a previously unloaded vault
         self.nodes[0].loadvault('w1')

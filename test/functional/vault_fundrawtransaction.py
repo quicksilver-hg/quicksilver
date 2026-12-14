@@ -8,7 +8,11 @@
 
 import re
 from decimal import Decimal
-from test_framework.address import address_to_scriptpubkey
+from test_framework.address import (
+    address_to_scriptpubkey,
+    script_to_p2sh,
+    script_to_p2wsh,
+)
 
 from test_framework.descriptors import descsum_create
 from test_framework.messages import (
@@ -16,6 +20,7 @@ from test_framework.messages import (
     CTransaction,
     CTxOut,
 )
+from test_framework.script_util import keys_to_multisig_script
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.util import (
     assert_equal,
@@ -128,8 +133,6 @@ class RawTransactionsTest(QuicksilverTestFramework):
         self.test_accounting_p2pkh()
         self.test_accounting_p2pkh_multi_out()
         self.test_p2sh_funding()
-        self.test_accounting_4of5()
-        self.test_spend_2of2()
         self.test_locked_vault()
         self.test_many_inputs_accounting()
         self.test_many_inputs_send()
@@ -459,109 +462,16 @@ class RawTransactionsTest(QuicksilverTestFramework):
         self.unlock_utxos(self.nodes[0])
 
     def test_p2sh_funding(self):
-        """Fund a 2-of-2 multisig p2sh transaction."""
-        self.lock_outputs_type(self.nodes[0], "p2pkh")
-        # Create 2-of-2 addr.
-        addr1 = self.nodes[1].getnewaddress()
-        addr2 = self.nodes[1].getnewaddress()
-
-        addr1Obj = self.nodes[1].getaddressinfo(addr1)
-        addr2Obj = self.nodes[1].getaddressinfo(addr2)
-
-        mSigObj = self.nodes[3].createmultisig(2, [addr1Obj['pubkey'], addr2Obj['pubkey']], "base58")['address']
-
-        inputs = []
-        outputs = [{mSigObj:1.1}]
-        rawtx = self.nodes[0].createrawtransaction(inputs, outputs)
-        fundedTx = self.nodes[0].fundrawtransaction(rawtx)
-
-        # Create same transaction over sendtoaddress.
-        txId = self.nodes[0].sendtoaddress(mSigObj, 1.1)
-        assert "fee" not in fundedTx
-        assert "fees" not in self.nodes[0].getrelaypoolentry(txId)
-
-        self.unlock_utxos(self.nodes[0])
-
-    def test_accounting_4of5(self):
-        """Compare zero-fee accounting of a multisig transaction."""
-        self.log.info("Test fundrawtxn feeless accounting with 4-of-5 addresses")
-        self.lock_outputs_type(self.nodes[0], "p2pkh")
-
-        # Create 4-of-5 addr.
-        addr1 = self.nodes[1].getnewaddress()
-        addr2 = self.nodes[1].getnewaddress()
-        addr3 = self.nodes[1].getnewaddress()
-        addr4 = self.nodes[1].getnewaddress()
-        addr5 = self.nodes[1].getnewaddress()
-
-        addr1Obj = self.nodes[1].getaddressinfo(addr1)
-        addr2Obj = self.nodes[1].getaddressinfo(addr2)
-        addr3Obj = self.nodes[1].getaddressinfo(addr3)
-        addr4Obj = self.nodes[1].getaddressinfo(addr4)
-        addr5Obj = self.nodes[1].getaddressinfo(addr5)
-
-        mSigObj = self.nodes[1].createmultisig(
-            4,
-            [
-                addr1Obj['pubkey'],
-                addr2Obj['pubkey'],
-                addr3Obj['pubkey'],
-                addr4Obj['pubkey'],
-                addr5Obj['pubkey'],
-            ]
-        )['address']
-
-        inputs = []
-        outputs = [{mSigObj:1.1}]
-        rawtx = self.nodes[0].createrawtransaction(inputs, outputs)
-        fundedTx = self.nodes[0].fundrawtransaction(rawtx)
-
-        # Create same transaction over sendtoaddress.
-        txId = self.nodes[0].sendtoaddress(mSigObj, 1.1)
-        assert "fee" not in fundedTx
-        assert "fees" not in self.nodes[0].getrelaypoolentry(txId)
-
-        self.unlock_utxos(self.nodes[0])
-
-    def test_spend_2of2(self):
-        """Spend a 2-of-2 multisig transaction over fundraw."""
-        self.log.info("Test fundpsqt spending 2-of-2 multisig")
-
-        # Create 2-of-2 addr.
-        addr1 = self.nodes[2].getnewaddress()
-        addr2 = self.nodes[2].getnewaddress()
-
-        addr1Obj = self.nodes[2].getaddressinfo(addr1)
-        addr2Obj = self.nodes[2].getaddressinfo(addr2)
-
-        self.nodes[2].createvault(vault_name='wmulti', disable_private_keys=True)
-        wmulti = self.nodes[2].get_vault_rpc('wmulti')
-        w2 = self.nodes[2].get_vault_rpc(self.default_vault_name)
-        mSigObj = wmulti.addmultisigaddress(
-            2,
-            [
-                addr1Obj['pubkey'],
-                addr2Obj['pubkey'],
-            ]
-        )['address']
-
-        # Send 1.2 Hg to msig addr.
-        self.nodes[0].sendtoaddress(mSigObj, 1.2)
-        self.generate(self.nodes[0], 1)
-
-        oldBalance = self.nodes[1].getbalance()
-        inputs = []
-        outputs = [{self.nodes[1].getnewaddress():1.1}]
-        funded_psqt = wmulti.vaultcreatefundedpsqt(inputs=inputs, outputs=outputs, change_address=w2.getrawchangeaddress())['psqt']
-
-        signed_psqt = w2.vaultprocesspsqt(funded_psqt)
-        self.nodes[2].sendrawtransaction(signed_psqt['hex'])
-        self.generate(self.nodes[2], 1)
-
-        # Make sure funds are received at node1.
-        assert_equal(oldBalance+Decimal('1.10000000'), self.nodes[1].getbalance())
-
-        wmulti.unloadvault()
+        """F-677: the relay pool takes only P2PKH, P2WPKH and OP_RETURN outputs, so the vault refuses
+        to fund a payment to a P2SH or P2WSH multisig address (once 2-of-2 and 4-of-5 multisig tests)."""
+        self.log.info("Test that funding a payment to a multisig address is refused")
+        pubkeys = [generate_keypair()[1] for _ in range(2)]
+        multisig = keys_to_multisig_script(pubkeys, k=2)
+        for address in [script_to_p2sh(multisig), script_to_p2wsh(multisig)]:
+            refusal = f"Error: Only base58, bech32 and slhdsa addresses are accepted. {address} is not one."
+            rawtx = self.nodes[0].createrawtransaction([], [{address: 1.1}])
+            assert_raises_rpc_error(-4, refusal, self.nodes[0].fundrawtransaction, rawtx)
+            assert_raises_rpc_error(-6, refusal, self.nodes[0].sendtoaddress, address, 1.1)
 
     def test_locked_vault(self):
         self.log.info("Test fundrawtxn with locked vault and hardened derivation")
@@ -826,8 +736,10 @@ class RawTransactionsTest(QuicksilverTestFramework):
         addr = self.nodes[0].deriveaddresses(desc)[0]
         addr_info = self.nodes[0].getaddressinfo(addr)
 
-        self.nodes[0].sendtoaddress(addr, 10)
         self.nodes[0].sendtoaddress(vault.getnewaddress(), 10)
+        # The vault pays no P2SH address (F-677): that coin is mined directly, after the payment
+        # above so that payment cannot spend it.
+        self.mine_outpoints(self.nodes[0], outputs=[{addr: 10}])
         self.generate(self.nodes[0], 6)
         ext_utxo = self.nodes[0].listunspent(addresses=[addr])[0]
 

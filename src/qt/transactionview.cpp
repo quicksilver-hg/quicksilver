@@ -162,10 +162,10 @@ TransactionView::TransactionView(QWidget* parent)
     contextMenu->setObjectName("contextMenu");
     copyAddressAction = contextMenu->addAction(tr("&Copy address"), this, &TransactionView::copyAddress);
     copyLabelAction = contextMenu->addAction(tr("Copy &label"), this, &TransactionView::copyLabel);
-    contextMenu->addAction(tr("Copy &amount"), this, &TransactionView::copyAmount);
+    m_copy_amount_action = contextMenu->addAction(tr("Copy &amount"), this, &TransactionView::copyAmount);
     contextMenu->addAction(tr("Copy transaction &ID"), this, &TransactionView::copyTxID);
     contextMenu->addAction(tr("Copy &raw transaction"), this, &TransactionView::copyTxHex);
-    contextMenu->addAction(tr("Copy full transaction &details"), this, &TransactionView::copyTxPlainText);
+    m_copy_details_action = contextMenu->addAction(tr("Copy full transaction &details"), this, &TransactionView::copyTxPlainText);
     contextMenu->addAction(tr("&Show transaction details"), this, &TransactionView::showDetails);
     contextMenu->addSeparator();
     editLabelAction = contextMenu->addAction(tr("&Edit address label"), this, &TransactionView::editLabel);
@@ -410,6 +410,8 @@ void TransactionView::contextualMenu(const QPoint &point)
     copyAddressAction->setEnabled(GUIUtil::hasEntryData(transactionView, 0, TransactionTableModel::AddressRole));
     copyLabelAction->setEnabled(GUIUtil::hasEntryData(transactionView, 0, TransactionTableModel::LabelRole));
     editLabelAction->setEnabled(copyAddressAction->isEnabled());
+    m_copy_amount_action->setEnabled(!valuesHidden());
+    m_copy_details_action->setEnabled(!valuesHidden());
     GUIUtil::PopupMenu(contextMenu, transactionView->viewport()->mapToGlobal(point));
 }
 
@@ -423,9 +425,18 @@ void TransactionView::copyLabel()
     GUIUtil::copyEntryData(transactionView, 0, TransactionTableModel::LabelRole);
 }
 
+bool TransactionView::valuesHidden() const
+{
+    return model && model->getOptionsModel() && model->getOptionsModel()->getMaskValues();
+}
+
 void TransactionView::copyAmount()
 {
-    GUIUtil::copyEntryData(transactionView, 0, TransactionTableModel::FormattedAmountRole);
+    if (!model || !transactionView->selectionModel() || valuesHidden()) return;
+    const QModelIndexList selection = transactionView->selectionModel()->selectedRows(0);
+    if (selection.isEmpty()) return;
+    const CAmount amount = selection.at(0).data(TransactionTableModel::AmountRole).toLongLong();
+    GUIUtil::setClipboard(QuicksilverUnits::formatForCopy(model->getOptionsModel()->getDisplayUnit(), amount));
 }
 
 void TransactionView::copyTxID()
@@ -440,6 +451,7 @@ void TransactionView::copyTxHex()
 
 void TransactionView::copyTxPlainText()
 {
+    if (valuesHidden()) return;
     GUIUtil::copyEntryData(transactionView, 0, TransactionTableModel::TxPlainTextRole);
 }
 
@@ -560,7 +572,7 @@ void TransactionView::dateRangeChanged()
             GUIUtil::StartOfDay(dateTo->date()).addDays(1));
 }
 
-void TransactionView::focusTransaction(const uint256& txid)
+void TransactionView::focusTransaction(const Txid& txid)
 {
     if (!transactionProxyModel)
         return;
@@ -594,7 +606,7 @@ bool TransactionView::eventFilter(QObject *obj, QEvent *event)
         QKeyEvent *ke = static_cast<QKeyEvent *>(event);
         if (ke->key() == Qt::Key_C && ke->modifiers().testFlag(Qt::ControlModifier))
         {
-             GUIUtil::copyEntryData(transactionView, 0, TransactionTableModel::TxPlainTextRole);
+             if (!valuesHidden()) GUIUtil::copyEntryData(transactionView, 0, TransactionTableModel::TxPlainTextRole);
              return true;
         }
     }

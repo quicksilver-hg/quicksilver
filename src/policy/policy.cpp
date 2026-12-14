@@ -10,6 +10,7 @@
 
 #include <coins.h>
 #include <consensus/consensus.h>
+#include <consensus/params.h>
 #include <consensus/validation.h>
 #include <primitives/transaction.h>
 #include <script/interpreter.h>
@@ -24,13 +25,48 @@
 
 // Quicksilver has no dust threshold; relay policy allows standard outputs with a value of zero.
 
-bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_datacarrier_bytes, TxoutType& whichType)
+unsigned int GetStandardScriptVerifyFlags(int next_height, const Consensus::Params& params)
+{
+    unsigned int flags{STANDARD_SCRIPT_VERIFY_FLAGS};
+    if (next_height >= params.nPQForkHeight) flags |= SCRIPT_VERIFY_PQ;
+    if (next_height >= params.nSecpSunsetHeight) flags |= SCRIPT_VERIFY_NO_SECP;
+    return flags;
+}
+
+bool IsPQActiveAt(int next_height, const Consensus::Params& params)
+{
+    return next_height >= params.nPQForkHeight;
+}
+
+bool OutputsAllowedFromPQFork(const CTransaction& tx)
+{
+    return std::all_of(tx.vout.begin(), tx.vout.end(), [](const CTxOut& txout) { return IsAllowedOutputFromPQFork(txout.scriptPubKey); });
+}
+
+bool IsAllowedOutputBeforePQFork(const CScript& script)
+{
+    if (IsAllowedOutputFromPQFork(script)) return true;
+    std::vector<std::vector<unsigned char>> solutions;
+    const TxoutType type{Solver(script, solutions)};
+    return type == TxoutType::PUBKEYHASH || type == TxoutType::WITNESS_V0_KEYHASH;
+}
+
+bool OutputsAllowedBeforePQFork(const CTransaction& tx)
+{
+    return std::all_of(tx.vout.begin(), tx.vout.end(), [](const CTxOut& txout) { return IsAllowedOutputBeforePQFork(txout.scriptPubKey); });
+}
+
+bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_datacarrier_bytes, TxoutType& whichType, bool pq_active)
 {
     std::vector<std::vector<unsigned char> > vSolutions;
     whichType = Solver(scriptPubKey, vSolutions);
 
     if (whichType == TxoutType::NONSTANDARD) {
         return false;
+    } else if (whichType == TxoutType::WITNESS_V2_SLHDSA) {
+        // Until the witness v2 rules are active the output is anyone-can-spend by consensus,
+        // so relaying one would only help someone lose coins.
+        if (!pq_active) return false;
     } else if (whichType == TxoutType::MULTISIG) {
         unsigned char m = vSolutions.front()[0];
         unsigned char n = vSolutions.back()[0];
@@ -48,7 +84,7 @@ bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_
     return true;
 }
 
-bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, std::string& reason)
+bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool pq_active, std::string& reason)
 {
     if (tx.version > TX_MAX_STANDARD_VERSION || tx.version < 1) {
         reason = "version";
@@ -88,17 +124,13 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
     unsigned int nDataOut = 0;
     TxoutType whichType;
     for (const CTxOut& txout : tx.vout) {
-        if (!::IsStandard(txout.scriptPubKey, max_datacarrier_bytes, whichType)) {
+        if (!::IsStandard(txout.scriptPubKey, max_datacarrier_bytes, whichType, pq_active)) {
             reason = "scriptpubkey";
             return false;
         }
 
         if (whichType == TxoutType::NULL_DATA)
             nDataOut++;
-        else if ((whichType == TxoutType::MULTISIG) && (!permit_bare_multisig)) {
-            reason = "bare-multisig";
-            return false;
-        }
     }
 
     // only one OP_RETURN txout is permitted
@@ -220,10 +252,6 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
         CScript prevScript = prev.scriptPubKey;
 
         // witness stuffing detected
-        if (prevScript.IsPayToAnchor()) {
-            return false;
-        }
-
         if (prevScript.IsPayToScriptHash()) {
             return false;
         }
@@ -274,6 +302,25 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
                 // (no policy rules apply)
             } else {
                 // 0 stack elements; this is already invalid by consensus rules
+                return false;
+            }
+        }
+
+        // Witness v2 (SLH-DSA, F-724): exactly the signature, with an optional defined hash type
+        // that is not SIGHASH_DEFAULT. The same form as consensus requires once active.
+        if (witnessversion == 2 && witnessprogram.size() == WITNESS_V2_SLHDSA_SIZE) {
+            const auto& stack{tx.vin[i].scriptWitness.stack};
+            if (stack.size() != 1) return false;
+            const auto& sig{stack.front()};
+            if (sig.size() == SLHDSA_SIGNATURE_SIZE + 1) {
+                const uint8_t hash_type{sig.back()};
+                if (!(hash_type == SIGHASH_ALL || hash_type == SIGHASH_NONE || hash_type == SIGHASH_SINGLE ||
+                      hash_type == (SIGHASH_ANYONECANPAY | SIGHASH_ALL) ||
+                      hash_type == (SIGHASH_ANYONECANPAY | SIGHASH_NONE) ||
+                      hash_type == (SIGHASH_ANYONECANPAY | SIGHASH_SINGLE))) {
+                    return false;
+                }
+            } else if (sig.size() != SLHDSA_SIGNATURE_SIZE) {
                 return false;
             }
         }

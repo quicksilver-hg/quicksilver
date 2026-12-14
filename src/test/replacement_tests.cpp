@@ -102,7 +102,7 @@ BOOST_FIXTURE_TEST_CASE(replacement_helper_functions, TestChain100Setup)
                                        entry5_low, entry6_low_prioritised, entry7_high, entry8_high};
     CTxRelayPool::setEntries empty_set;
 
-    const auto unused_txid{GetRandHash()};
+    const auto unused_txid{Txid::FromUint256(GetRandHash())};
 
     // Tests for EntriesAndTxidsDisjoint
     BOOST_CHECK(EntriesAndTxidsDisjoint(empty_set, {tx1->GetHash()}, unused_txid) == std::nullopt);
@@ -198,7 +198,7 @@ BOOST_FIXTURE_TEST_CASE(pays_more_work_rate, TestChain100Setup)
     const int64_t vsize_c{entryc->GetTxSize()};
 
     CTxRelayPool::setEntries conflicts{entryc};
-    const auto txid{GetRandHash()};
+    const auto txid{Txid::FromUint256(GetRandHash())};
 
     // Strictly greater rate passes; equal and lower are rejected. (The replacement is now
     // given as surplus and vsize, compared exactly, instead of a pre-rounded double rate.)
@@ -238,14 +238,14 @@ BOOST_FIXTURE_TEST_CASE(pays_more_work_rate_is_exact, TestChain100Setup)
     BOOST_REQUIRE_EQUAL((big + 1).getdouble() / vsize_c, entryc->GetTxWorkRate());
 
     CTxRelayPool::setEntries conflicts{entryc};
-    const auto txid{GetRandHash()};
+    const auto txid{Txid::FromUint256(GetRandHash())};
     BOOST_CHECK(PaysMoreWorkThanConflicts(conflicts, big + 1, vsize_c, txid) == std::nullopt);
     BOOST_CHECK(PaysMoreWorkThanConflicts(conflicts, big, vsize_c, txid).has_value());
 }
 
 BOOST_AUTO_TEST_CASE(pays_more_work_abs)
 {
-    const auto txid{GetRandHash()};
+    const auto txid{Txid::FromUint256(GetRandHash())};
     // Strictly greater absolute surplus passes; equal and lower are rejected.
     BOOST_CHECK(PaysMoreWorkForReplacement(/*original_surplus_sum=*/arith_uint256(50), /*replacement_surplus=*/arith_uint256(51), txid) == std::nullopt);
     BOOST_CHECK(PaysMoreWorkForReplacement(arith_uint256(50), arith_uint256(50), txid).has_value());

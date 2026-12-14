@@ -21,6 +21,7 @@ private Q_SLOTS:
     void restoreApplicationStyleKeepsTheProxy();
     void disabledPrimaryButtonLooksDisabled();
     void redCommandsAreFilledWithCinnabar();
+    void comboBoxShowsItsDropDownArrow();
 };
 
 #endif // QUICKSILVER_QT_TEST_QUICKSILVERSTYLETESTS_H

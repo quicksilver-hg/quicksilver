@@ -26,7 +26,8 @@ class VaultMiniscriptDecayingMultisigDescriptorPSQTTest(QuicksilverTestFramework
         self.num_nodes = 1
         self.setup_clean_chain = True
         self.vault_names = []
-        self.extra_args = [["-keypool=100"]]
+        # The multisig coins are mined directly with the trivial sandbox proof (F-677).
+        self.extra_args = [["-keypool=100", "-txpownocycle=1"]]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_vault()
@@ -87,24 +88,32 @@ class VaultMiniscriptDecayingMultisigDescriptorPSQTTest(QuicksilverTestFramework
         coordinator_vault = self.node.get_vault_rpc(self.node.createvault(vault_name="coordinator")["name"])
         self.generatetoaddress(self.node, 101, coordinator_vault.getnewaddress())
 
-        self.log.info("Send funds to the multisig's receiving address...")
-        deposit_amount = 6.15
-        coordinator_vault.sendtoaddress(multisig.getnewaddress(), deposit_amount)
-        self.generate(self.node, 1)
+        self.log.info("Mine coins to the multisig's receiving address...")
+        # The vault pays no P2WSH address and the relay pool takes no P2WSH output (F-677), so the
+        # coins are mined directly, one per transaction below: each is spent whole, with no change.
+        amount = 1.5
+        # Nor does it hand out an address from a P2WSH descriptor, so the receiving addresses are derived.
+        receive_desc = next(d["desc"] for d in multisig.listdescriptors()["descriptors"] if d["active"] and not d["internal"])
+        multisig_addresses = multisig.deriveaddresses(receive_desc, [0, len(self.locktimes)])
+        multisig_address = multisig_addresses[0]
+        assert_raises_rpc_error(-12, f"Error: Only base58, bech32 and slhdsa addresses are accepted. {multisig_address} is not one.", multisig.getnewaddress)
+        assert_raises_rpc_error(-6, f"Error: Only base58, bech32 and slhdsa addresses are accepted. {multisig_address} is not one.",
+                                coordinator_vault.sendtoaddress, multisig_address, amount)
+        coins = self.mine_outpoints(self.node, vault=coordinator_vault, outputs=[{address: amount} for address in multisig_addresses])
+        deposit_amount = amount * len(coins)
         assert_approx(multisig.getbalance(), deposit_amount, vspan=0.001)
 
         self.log.info("Send transactions from the multisig as required signers decay...")
-        amount = 1.5
         receiver = signers[0]
         sent = 0
-        for locktime in [0] + self.locktimes:
+        for coin, locktime in zip(coins, [0] + self.locktimes):
             self.log.info(f"At block height >= {locktime} this multisig is {self.M}-of-{self.N}")
             current_height = self.node.getblock(self.node.getbestblockhash())['height']
 
             # in this test each signer signs the same psqt "in series" one after the other.
             # Another option is for each signer to sign the original psqt, and then combine
             # and finalize these. In some cases this may be more optimal for coordination.
-            psqt = multisig.vaultcreatefundedpsqt(inputs=[], outputs=[{receiver.getnewaddress(): amount}], locktime=locktime)
+            psqt = multisig.vaultcreatefundedpsqt(inputs=[coin], outputs=[{receiver.getnewaddress(): amount}], locktime=locktime, options={"add_inputs": False})
             # the random sample asserts that any of the signing keys can sign for the 3-of-4,
             # 2-of-4, and 1-of-4. While this is basic behavior of the miniscript thresh primitive,
             # it is a critical property of this vault.

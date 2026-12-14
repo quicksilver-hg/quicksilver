@@ -24,7 +24,7 @@ std::optional<std::string> GetEntriesForConflicts(const CTransaction& tx,
                                                   CTxRelayPool::setEntries& all_conflicts)
 {
     AssertLockHeld(pool.cs);
-    const uint256 txid = tx.GetHash();
+    const Txid& txid = tx.GetHash();
     uint64_t nConflictingCount = 0;
     for (const auto& mi : iters_conflicting) {
         nConflictingCount += mi->GetCountWithDescendants();
@@ -51,7 +51,7 @@ std::optional<std::string> HasNoNewUnconfirmed(const CTransaction& tx,
                                                const CTxRelayPool::setEntries& iters_conflicting)
 {
     AssertLockHeld(pool.cs);
-    std::set<uint256> parents_of_conflicts;
+    std::set<Txid> parents_of_conflicts;
     for (const auto& mi : iters_conflicting) {
         for (const CTxIn& txin : mi->GetTx().vin) {
             parents_of_conflicts.insert(txin.prevout.hash);
@@ -80,7 +80,7 @@ std::optional<std::string> HasNoNewUnconfirmed(const CTransaction& tx,
 
 std::optional<std::string> EntriesAndTxidsDisjoint(const CTxRelayPool::setEntries& ancestors,
                                                    const std::set<Txid>& direct_conflicts,
-                                                   const uint256& txid)
+                                                   const Txid& txid)
 {
     for (CTxRelayPool::txiter ancestorIt : ancestors) {
         const Txid& hashAncestor = ancestorIt->GetTx().GetHash();
@@ -93,10 +93,32 @@ std::optional<std::string> EntriesAndTxidsDisjoint(const CTxRelayPool::setEntrie
     return std::nullopt;
 }
 
+std::optional<std::string> DiffersOnlyInPowTail(const CTxRelayPool::setEntries& iters_conflicting,
+                                                const CTransaction& tx)
+{
+    for (const auto& mi : iters_conflicting) {
+        const CTransaction& old_tx{mi->GetTx()};
+        if (old_tx.version != tx.version || old_tx.nLockTime != tx.nLockTime ||
+            old_tx.vin.size() != tx.vin.size() || old_tx.vout != tx.vout) {
+            continue;
+        }
+        bool same_inputs{true};
+        for (size_t i{0}; i < tx.vin.size() && same_inputs; ++i) {
+            // CTxIn's operator== compares prevout, scriptSig and nSequence; the witness is separate.
+            same_inputs = old_tx.vin[i] == tx.vin[i] && old_tx.vin[i].scriptWitness.stack == tx.vin[i].scriptWitness.stack;
+        }
+        if (same_inputs) {
+            return strprintf("rejecting replacement %s; it differs from %s only in its proof-of-work tail",
+                             tx.GetHash().ToString(), old_tx.GetHash().ToString());
+        }
+    }
+    return std::nullopt;
+}
+
 std::optional<std::string> PaysMoreWorkThanConflicts(const CTxRelayPool::setEntries& iters_conflicting,
                                                      const arith_uint256& replacement_surplus,
                                                      int64_t replacement_vsize,
-                                                     const uint256& txid)
+                                                     const Txid& txid)
 {
     assert(replacement_vsize > 0 && replacement_vsize <= std::numeric_limits<uint32_t>::max());
     for (const auto& mi : iters_conflicting) {
@@ -114,7 +136,7 @@ std::optional<std::string> PaysMoreWorkThanConflicts(const CTxRelayPool::setEntr
 
 std::optional<std::string> PaysMoreWorkForReplacement(const arith_uint256& original_surplus_sum,
                                               const arith_uint256& replacement_surplus,
-                                              const uint256& txid)
+                                              const Txid& txid)
 {
     // Out-work the whole replaced set. Each rarer cycle is a full Cuckatoo solve,
     // so proof-of-work supplies the anti-cycling cost while the conflict cap bounds

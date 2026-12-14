@@ -8,6 +8,10 @@
 
 from decimal import Decimal
 from test_framework.blocktools import COINBASE_MATURITY
+from test_framework.messages import (
+    MAX_MONEY,
+    tx_from_hex,
+)
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.util import (
     assert_approx,
@@ -128,6 +132,19 @@ class SimulateTxTest(QuicksilverTestFramework):
         assert_raises_rpc_error(-8, "One or more transaction inputs are missing or have been spent already", w0.simulaterawtransaction, [tx1, tx2])
         assert_raises_rpc_error(-8, "One or more transaction inputs are missing or have been spent already", w1.simulaterawtransaction, [tx1, tx2])
         assert_raises_rpc_error(-8, "One or more transaction inputs are missing or have been spent already", w2.simulaterawtransaction, [tx1, tx2])
+
+        self.log.info("Output amounts outside the money range are refused, not summed (S0204-A-03)")
+        # Spend a real coin of w0, so the hex has an input and decodes one way only.
+        utxo = w0.listunspent()[0]
+        spend = [{"txid": utxo["txid"], "vout": utxo["vout"]}]
+        out_of_range = tx_from_hex(node.createrawtransaction(spend, [{address1: 1}]))
+        out_of_range.vout[0].nValue = MAX_MONEY + 1
+        assert_raises_rpc_error(-3, "Amount out of range", w1.simulaterawtransaction, [out_of_range.serialize().hex()])
+        # In range one by one, but enough of them to overflow a 64-bit sum.
+        overflow = tx_from_hex(node.createrawtransaction(spend, [{address1: 1}]))
+        overflow.vout[0].nValue = MAX_MONEY
+        overflow.vout = [overflow.vout[0]] * 93
+        assert_raises_rpc_error(-3, "Amount out of range", w1.simulaterawtransaction, [overflow.serialize().hex()])
 
 if __name__ == '__main__':
     SimulateTxTest(__file__).main()

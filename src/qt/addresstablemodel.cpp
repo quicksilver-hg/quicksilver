@@ -246,7 +246,10 @@ bool AddressTableModel::setData(const QModelIndex &index, const QVariant &value,
                 editStatus = NO_CHANGES;
                 return false;
             }
-            vaultModel->vault().setAddressBook(curAddress, value.toString().toStdString(), purpose);
+            if (!vaultModel->vault().setAddressBook(curAddress, value.toString().toStdString(), purpose)) {
+                editStatus = VAULT_WRITE_FAILURE;
+                return false;
+            }
         } else if(index.column() == Address) {
             if (!checkAddressEdit(index, value.toString())) return false;
             // Double-check that we're not overwriting a receiving address
@@ -258,10 +261,13 @@ bool AddressTableModel::setData(const QModelIndex &index, const QVariant &value,
                 // before (S0222-A-01).
                 std::string name;
                 vaultModel->vault().getAddress(curAddress, &name, /* is_mine= */ nullptr, /* purpose= */ nullptr);
-                // Remove old entry
-                vaultModel->vault().delAddressBook(curAddress);
-                // Add new entry with new address
-                vaultModel->vault().setAddressBook(newAddress, name, purpose);
+                // Add the new entry before removing the old one, so a write the vault
+                // refuses cannot leave neither (S0215-A-04).
+                if (!vaultModel->vault().setAddressBook(newAddress, name, purpose) ||
+                    !vaultModel->vault().delAddressBook(curAddress)) {
+                    editStatus = VAULT_WRITE_FAILURE;
+                    return false;
+                }
             }
         }
         return true;
@@ -371,7 +377,10 @@ QString AddressTableModel::addRow(const QString &type, const QString &label, con
         }
 
         // Add entry
-        vaultModel->vault().setAddressBook(DecodeDestination(strAddress), strLabel, vault::AddressPurpose::SEND);
+        if (!vaultModel->vault().setAddressBook(DecodeDestination(strAddress), strLabel, vault::AddressPurpose::SEND)) {
+            editStatus = VAULT_WRITE_FAILURE;
+            return QString();
+        }
     }
     else if(type == Receive)
     {
@@ -403,8 +412,7 @@ bool AddressTableModel::removeRows(int row, int count, const QModelIndex &parent
         // Also refuse to remove receiving addresses.
         return false;
     }
-    vaultModel->vault().delAddressBook(DecodeDestination(rec->address.toStdString()));
-    return true;
+    return vaultModel->vault().delAddressBook(DecodeDestination(rec->address.toStdString()));
 }
 
 QString AddressTableModel::labelForAddress(const QString &address) const

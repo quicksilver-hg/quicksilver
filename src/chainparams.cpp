@@ -42,11 +42,20 @@ void ReadSandboxArgs(const ArgsManager& args, CChainParams::SandboxOptions& opti
         }
 
         const auto deployment_name{arg.substr(0, found)};
-        if (const auto buried_deployment = GetBuriedDeployment(deployment_name)) {
+        if (deployment_name == "pqfork") {
+            options.pq_fork_height = height;
+        } else if (deployment_name == "secpsunset") {
+            options.secp_sunset_height = height;
+        } else if (const auto buried_deployment = GetBuriedDeployment(deployment_name)) {
             options.activation_heights[*buried_deployment] = height;
         } else {
             throw std::runtime_error(strprintf("Invalid name (%s) for -testactivationheight=name@height.", arg));
         }
+    }
+    // The secp256k1 sunset (F-724) only makes sense after the post-quantum fork has activated.
+    if (options.secp_sunset_height &&
+        *options.secp_sunset_height <= options.pq_fork_height.value_or(std::numeric_limits<int>::max())) {
+        throw std::runtime_error(strprintf("Invalid -testactivationheight=secpsunset@%d: the sunset height must be above the pqfork height.", *options.secp_sunset_height));
     }
 
     for (const std::string& strDeployment : args.GetArgs("-vbparams")) {

@@ -33,6 +33,8 @@ public:
     /** Create a singular (non-script) signature. */
     virtual bool CreateSig(const SigningProvider& provider, std::vector<unsigned char>& vchSig, const CKeyID& keyid, const CScript& scriptCode, SigVersion sigversion) const =0;
     virtual bool CreateSchnorrSig(const SigningProvider& provider, std::vector<unsigned char>& sig, const XOnlyPubKey& pubkey, const uint256* leaf_hash, const uint256* merkle_root, SigVersion sigversion) const =0;
+    /** Create a witness v2 (SLH-DSA) signature for the key whose 32-byte public key is pubkey (F-724). */
+    virtual bool CreateSLHDSASig(const SigningProvider& provider, std::vector<unsigned char>& sig, const uint256& pubkey) const { return false; }
 };
 
 /** A signature creator for transactions. */
@@ -51,6 +53,7 @@ public:
     const BaseSignatureChecker& Checker() const override { return checker; }
     bool CreateSig(const SigningProvider& provider, std::vector<unsigned char>& vchSig, const CKeyID& keyid, const CScript& scriptCode, SigVersion sigversion) const override;
     bool CreateSchnorrSig(const SigningProvider& provider, std::vector<unsigned char>& sig, const XOnlyPubKey& pubkey, const uint256* leaf_hash, const uint256* merkle_root, SigVersion sigversion) const override;
+    bool CreateSLHDSASig(const SigningProvider& provider, std::vector<unsigned char>& sig, const uint256& pubkey) const override;
 };
 
 /** A signature checker that accepts all signatures */
@@ -77,6 +80,7 @@ struct SignatureData {
     std::map<CKeyID, SigPair> signatures; ///< BIP 174 style partial signatures for the input. May contain all signatures necessary for producing a final scriptSig or scriptWitness.
     std::map<CKeyID, std::pair<CPubKey, KeyOriginInfo>> misc_pubkeys;
     std::vector<unsigned char> taproot_key_path_sig; /// Schnorr signature for key path spending
+    std::vector<unsigned char> slhdsa_sig; ///< Witness v2 (SLH-DSA) signature, with its hash-type byte if any (F-724)
     std::map<std::pair<XOnlyPubKey, uint256>, std::vector<unsigned char>> taproot_script_sigs; ///< (Partial) schnorr signatures, indexed by XOnlyPubKey and leaf_hash.
     std::map<XOnlyPubKey, std::pair<std::set<uint256>, KeyOriginInfo>> taproot_misc_pubkeys; ///< Miscellaneous Taproot pubkeys involved in this input along with their leaf script hashes and key origin data. Also includes the Taproot internal key (may have no leaf script hashes).
     std::map<CKeyID, XOnlyPubKey> tap_pubkeys; ///< Misc Taproot pubkeys involved in this input, by hash. (Equivalent of misc_pubkeys but for Taproot.)
@@ -96,6 +100,11 @@ struct SignatureData {
 
 /** Produce a script signature using a generic signature creator. */
 bool ProduceSignature(const SigningProvider& provider, const BaseSignatureCreator& creator, const CScript& scriptPubKey, SignatureData& sigdata);
+
+/** The standard flags a signer checks its own result against for scriptPubKey: STANDARD_SCRIPT_VERIFY_FLAGS,
+ *  plus SCRIPT_VERIFY_PQ when scriptPubKey is a witness v2 SLH-DSA output (F-724). A signer has no chain
+ *  height; without the flag a v2 spend would only meet the "upgradable witness program" refusal. */
+unsigned int SignerVerifyFlags(const CScript& scriptPubKey);
 
 /** Extract signature data from a transaction input, and insert it. */
 SignatureData DataFromTransaction(const CMutableTransaction& tx, unsigned int nIn, const CTxOut& txout);

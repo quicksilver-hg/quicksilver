@@ -16,8 +16,42 @@ else:
               - ((initial_subsidy - tail_subsidy) * height) / bootstrap_blocks
 ```
 
-The implementation uses integer arithmetic and a widened intermediate for the
-multiplication so every node computes identical values without overflow.
+The implementation uses integer arithmetic, splitting the multiplication with an
+exact floor identity, so every node computes identical values without overflow.
+
+## Curve I, from the fork height
+
+From the fork height `F` (`nPQForkHeight`) to the end of bootstrap `N`, the
+subsidy is the lower of the ramp above and curve I, which falls geometrically
+from `nForkSubsidy` at `F` to the tail at `N`:
+
+```
+if F <= height < N:
+    I = tail_subsidy * (fork_subsidy / tail_subsidy) ^ ((N - height) / (N - F))
+    subsidy = min(ramp(height), floor(I))
+```
+
+Before `F` the ramp alone applies; from `N` on, the tail. If `F >= N` nothing
+changes. The subsidy is exactly `nForkSubsidy` at `F` (unless the ramp is
+already lower) and exactly the tail at `N`, and it never rises from one height
+to the next.
+
+Because it never exceeds the ramp, curve I is a soft fork: nodes that only know
+the ramp accept every block that follows curve I.
+
+Consensus computes curve I with integers only, identical on every platform: the
+power is written as a power of two, its exponent to 62 fractional bits (a
+binary logarithm by repeated squaring, then a Taylor series for the fractional
+power), and the result rounded down to whole cinnabar. The work per height is
+fixed. Measured against exact arithmetic it is within 1 cinnabar of the exact
+value rounded down; `contrib/devtools/curve-i-vectors.py` produces the
+reference values the unit tests check.
+
+On main and publictest `nForkSubsidy` is 5 COIN, so from `F` the subsidy falls
+from 5 COIN to 1 COIN by height 1,051,920 with no step (about 15 % a year).
+Main's fork height is 27,000. On publictest and sandbox it is never, so curve I
+does not apply there; sandbox tests set it with
+`-testactivationheight=pqfork@<height>`.
 
 ## Parameters
 
@@ -25,7 +59,8 @@ The curve is parameterized by:
 
 - `nInitialSubsidy`;
 - `nTailSubsidy`;
-- `nBootstrapBlocks`.
+- `nBootstrapBlocks`;
+- `nPQForkHeight` and `nForkSubsidy` (curve I).
 
 The finalized public-network values are an initial subsidy of 50 COIN, a
 perpetual tail subsidy of 1 COIN, and a bootstrap window of 1,051,920 blocks

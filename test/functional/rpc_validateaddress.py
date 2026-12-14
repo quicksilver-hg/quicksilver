@@ -87,7 +87,7 @@ VALID_DATA = [
         "hg1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqvl78p6",
         "512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
     ),
-    # PayToAnchor(P2A)
+    # OP_1 <0x4e73>, the inherited pay-to-anchor form: an unknown witness program (F-677)
     (
         "hg1pfeeskrvalv",
         "51024e73",
@@ -120,6 +120,13 @@ class ValidateAddressMainTest(QuicksilverTestFramework):
             self.check_invalid(addr, error, locs)
         for (addr, spk) in VALID_DATA:
             self.check_valid(addr, spk)
+
+        # F-677: pay-to-anchor has no type of its own; its address describes an unknown witness program.
+        info = self.nodes[0].validateaddress("hg1pfeeskrvalv")
+        assert_equal(info["iswitness"], True)
+        assert_equal(info["witness_version"], 1)
+        assert_equal(info["witness_program"], "4e73")
+        assert "isscript" not in info
 
     def run_test(self):
         self.test_validateaddress()

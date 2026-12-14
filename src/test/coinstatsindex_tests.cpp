@@ -3,6 +3,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <addresstype.h>
 #include <chainparams.h>
 #include <common/args.h>
 #include <dbwrapper.h>
@@ -228,7 +229,8 @@ BOOST_FIXTURE_TEST_CASE(coinstatsindex_reports_mint_allowance, TestChain100Setup
     const auto& coinbase = m_coinbase_txns.front();
     const auto& output = coinbase->vout.front();
     const auto tx = CreateValidRelayPoolTransaction(
-        coinbase, 0, 1, coinbaseKey, output.scriptPubKey, output.nValue, /*submit=*/true);
+        // P2PK is no longer relayed (F-677): pay the same key's P2WPKH.
+        coinbase, 0, 1, coinbaseKey, GetScriptForDestination(WitnessV0KeyHash(coinbaseKey.GetPubKey())), output.nValue, /*submit=*/true);
     CreateAndProcessBlock({tx}, output.scriptPubKey);
     m_node.validation_signals->SyncWithValidationInterfaceQueue();
 

@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <uint256.h>
@@ -50,8 +51,15 @@ enum class GpuSolveStatus {
 };
 
 struct GpuDeviceFault {
+    GpuDeviceFault() = default;
+    GpuDeviceFault(std::string device_in, GpuSolveStatus status_in, std::string detail_in = {})
+        : device{std::move(device_in)}, status{status_in}, detail{std::move(detail_in)} {}
     std::string device;
     GpuSolveStatus status{GpuSolveStatus::kNoCycle};
+    //! What the bridge saw, for the debug log: the helper could not be started,
+    //! its exit code, or why it was stopped. The status alone cannot tell a
+    //! helper that never ran from one that ran and failed (F-727).
+    std::string detail;
 };
 
 //! Length of a block pre-pow: the CBlockHeader prefix through nNonce. Kept here so

@@ -122,7 +122,8 @@ struct AgentAllotmentRecord {
     std::string funding_address;
     //! Public descriptor, with checksum. The vault holds the private keys.
     std::string funding_descriptor;
-    //! 0 while the allotment is active. A nonzero value is the time it was stopped.
+    //! Part of the stored record format, which vaults already on the network use. Vaults with the
+    //! removed co-sign flow set it when the user stopped an allotment; nothing sets or reads it now.
     int64_t stopped_time{0};
 
     SERIALIZE_METHODS(AgentAllotmentRecord, obj)
@@ -156,7 +157,7 @@ struct AgentAllotmentFundingOutput {
 struct AgentAllotmentPolicyBundle {
     AgentAllotmentPolicyRequestMetadata metadata;
     std::string policy_request;
-    //! Private key of the agent's key inside the funding descriptor. Not stored on the record.
+    //! The agent's key A as its 48-byte seed in hex, the private form of slh(A). Not stored on the record.
     std::string agent_secret;
     std::string funding_descriptor;
     std::vector<AgentAllotmentFundingOutput> funding_outputs;

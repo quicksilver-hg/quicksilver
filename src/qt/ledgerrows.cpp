@@ -42,8 +42,11 @@ public:
         QStyleOptionViewItem opt = option;
         initStyleOption(&opt, index);
         const QString text = opt.text;
+        // The cinnabar sign takes the accent; "Hg" the secondary text colour (S0239-A-07).
         const QString sign = QuicksilverUnits::displaySuffix(QuicksilverUnit::HGS);
-        const int at = text.lastIndexOf(sign);
+        const QString hg = QuicksilverUnits::displaySuffix(QuicksilverUnit::HG);
+        const bool cinnabar = text.endsWith(sign);
+        const int at = cinnabar ? text.size() - sign.size() : text.endsWith(hg) ? text.size() - hg.size() : -1;
         if (at < 0) {
             QStyledItemDelegate::paint(painter, option, index);
             return;
@@ -57,7 +60,7 @@ public:
         QTextCharFormat plain;
         plain.setForeground(body);
         QTextCharFormat accent;
-        accent.setForeground(Color(Token::Vermilion));
+        accent.setForeground(Color(cinnabar ? Token::Vermilion : Token::SilverMuted));
         QTextLayout layout(text, opt.font);
         QVector<QTextLayout::FormatRange> ranges(2);
         ranges[0].start = 0;
@@ -140,12 +143,14 @@ QString FriendlyDate(const QDateTime& when)
 
 //! The label when there is one; otherwise the address, which still tells
 //! the rows apart. A mining reward has neither worth showing.
-QString Counterparty(const QModelIndex& index)
+//! While balances are hidden the label stays, without the "Received at" that
+//! would name the type the type column masks.
+QString Counterparty(const QModelIndex& index, bool privacy)
 {
     QString label = index.data(TransactionTableModel::LabelRole).toString();
     if (!label.isEmpty()) {
         // An incoming transfer's label names the receiving address, not the sender.
-        if (index.data(TransactionTableModel::TypeRole).toInt() == TransactionRecord::RecvWithAddress) return TransactionDesc::receivedAt(label);
+        if (!privacy && index.data(TransactionTableModel::TypeRole).toInt() == TransactionRecord::RecvWithAddress) return TransactionDesc::receivedAt(label);
         return label;
     }
     if (index.data(TransactionTableModel::TypeRole).toInt() == TransactionRecord::Generated) return QStringLiteral("—");
@@ -192,8 +197,10 @@ QVariant LedgerRows::data(const QModelIndex& index, int role) const
         switch (column) {
         case TransactionTableModel::Status: return TransactionTableModel::stateWord(Status(index));
         case TransactionTableModel::Date: return FriendlyDate(index.data(TransactionTableModel::DateRole).toDateTime());
-        case TransactionTableModel::Type: return TransactionTableModel::typeWord(index.data(TransactionTableModel::TypeRole).toInt());
-        case TransactionTableModel::ToAddress: return Counterparty(index);
+        case TransactionTableModel::Type:
+            if (m_privacy) return TransactionTableModel::maskedTypeWord();
+            return TransactionTableModel::typeWord(index.data(TransactionTableModel::TypeRole).toInt());
+        case TransactionTableModel::ToAddress: return Counterparty(index, m_privacy);
         case TransactionTableModel::Amount: return TransactionTableModel::signedAmount(m_unit, index.data(TransactionTableModel::AmountRole).toLongLong(), m_privacy);
         }
     }
@@ -210,6 +217,8 @@ QVariant LedgerRows::data(const QModelIndex& index, int role) const
         case TransactionTableModel::ToAddress:
             return Color(index.data(TransactionTableModel::LabelRole).toString().isEmpty() ? Token::SilverMuted : Token::Silver);
         case TransactionTableModel::Amount:
+            // Hidden, every amount takes one colour: the outgoing tone would give the sign away.
+            if (m_privacy) return Color(Token::SilverHi);
             return Color(index.data(TransactionTableModel::AmountRole).toLongLong() < 0 ? Token::CinnabarSoft : Token::SilverHi);
         default:
             return Color(Token::Silver);
@@ -226,7 +235,7 @@ QVariant LedgerRows::data(const QModelIndex& index, int role) const
         // The cell elides. The tooltip is the full text the cell is showing
         // (the label, or the address when there is no label), not the
         // transaction-status tooltip the model would otherwise supply.
-        return Counterparty(index);
+        return Counterparty(index, m_privacy);
     }
     return QIdentityProxyModel::data(index, role);
 }

@@ -15,7 +15,6 @@
 #include <QMenu>
 #include <QPoint>
 
-class PlatformStyle;
 class VaultModel;
 
 namespace Ui {
@@ -32,7 +31,7 @@ class ReceiveCoinsDialog : public QDialog
     Q_OBJECT
 
 public:
-    explicit ReceiveCoinsDialog(const PlatformStyle *platformStyle, QWidget *parent = nullptr);
+    explicit ReceiveCoinsDialog(QWidget *parent = nullptr);
     ~ReceiveCoinsDialog();
 
     //! Call once: the connections it makes are not undone by a later call (S0240-A-06).
@@ -47,6 +46,7 @@ private:
     Ui::ReceiveCoinsDialog *ui;
     VaultModel* model{nullptr};
     QMenu *contextMenu;
+    QAction* copyURIAction;
     QAction* copyLabelAction;
     QAction* copyMessageAction;
     QAction* copyAmountAction;
@@ -54,10 +54,19 @@ private:
     //! The row the context menu was opened on.
     QPersistentModelIndex m_menu_row;
     QModelIndex menuRow() const;
+    //! Hide balance is on: no request's URI or amount goes on the clipboard (S0226-A-05).
+    bool valuesHidden() const;
     void copyColumnToClipboard(int column);
     void finishReceiveRequest(const QString& address, const QString& label, OutputType address_type);
     //! Rebuilds the offered address types and the request button from the vault.
     void updateAddressTypes();
+    //! Whether the last rebuild offered slhdsa: when that changes (the post-quantum fork height
+    //! was reached), the vault's default is selected instead of the earlier choice (F-724).
+    bool m_slhdsa_offered{false};
+
+protected:
+    //! The fork height can pass while the page is hidden, so the choice is rebuilt when it is shown (F-724).
+    void showEvent(QShowEvent* event) override;
 
 private Q_SLOTS:
     void on_receiveButton_clicked();

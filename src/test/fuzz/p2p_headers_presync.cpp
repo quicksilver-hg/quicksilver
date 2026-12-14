@@ -155,7 +155,7 @@ CBlock ConsumeBlock(FuzzedDataProvider& fuzzed_data_provider, const uint256& pre
     tx.vout[0].nValue = 0;
     tx.vin[0].scriptSig.resize(2);
     block.vtx.push_back(MakeTransactionRef(tx));
-    block.hashMerkleRoot = block.vtx[0]->GetHash();
+    block.hashMerkleRoot = block.vtx[0]->GetHash().ToUint256();
     return block;
 }
 
@@ -174,13 +174,13 @@ void initialize()
 {
     // The target asserts that the chain it generates has less work than
     // MinimumChainWork(), so presync must hold every header back. Main's default
-    // now comes from its newest trust anchor (0x2a43e at height 21100) and that
+    // now comes from its newest trust anchor (0x320ef at height 24600) and that
     // margin does not hold. The generator sends at most 1600 headers
     // (FUZZ_MAX_HEADERS_RESULTS * 100). At main's genesis nBits (0x203fffff) a
     // header carries 4 work, so 1600 of them carry 6400. But ConsumeHeader may
     // pick a target as low as 0x000000007fff...ff (~2^223), worth ~2^33 work per
     // header, so the most the generator can produce is about
-    // 4 + 1600 * (2^33 + 2^12) ~= 1.37e13, far above 0x2a43e (one input reached
+    // 4 + 1600 * (2^33 + 2^12) ~= 1.37e13, far above 0x320ef (one input reached
     // 0x1a000034ab with 32 headers). Pin minimum work at 2^44 (~1.76e13), above
     // that bound and independent of the anchor that each release re-pins.
     // HeadersSyncSetup applies it; TestingSetup alone would not.
@@ -193,7 +193,7 @@ FUZZ_TARGET(p2p_headers_presync, .init = initialize)
 {
     SeedRandomStateForTest(SeedRand::ZEROS);
     FuzzedDataProvider fuzzed_data_provider{buffer.data(), buffer.size()};
-    SetMockTime(ConsumeTime(fuzzed_data_provider));
+    SetMockTime(std::chrono::seconds{ConsumeTime(fuzzed_data_provider)});
 
     ChainstateManager& chainman = *g_testing_setup->m_node.chainman;
 
@@ -202,7 +202,7 @@ FUZZ_TARGET(p2p_headers_presync, .init = initialize)
     g_testing_setup->ResetAndInitialize();
 
     CBlockHeader base{chainman.GetParams().GenesisBlock()};
-    SetMockTime(base.nTime);
+    SetMockTime(std::chrono::seconds{base.nTime});
 
     // The chain is just a single block, so this is equal to 1
     size_t original_index_size{WITH_LOCK(cs_main, return chainman.m_blockman.m_block_index.size())};

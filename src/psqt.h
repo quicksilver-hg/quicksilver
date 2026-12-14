@@ -45,6 +45,9 @@ static constexpr uint8_t PSQT_IN_TAP_LEAF_SCRIPT = 0x15;
 static constexpr uint8_t PSQT_IN_TAP_BIP32_DERIVATION = 0x16;
 static constexpr uint8_t PSQT_IN_TAP_INTERNAL_KEY = 0x17;
 static constexpr uint8_t PSQT_IN_TAP_MERKLE_ROOT = 0x18;
+//! F-724: the witness v2 (SLH-DSA) signature, with its hash-type byte if any. Quicksilver's own field:
+//! the signer that holds the key writes it, and the finalizer moves it into the witness.
+static constexpr uint8_t PSQT_IN_SLHDSA_SIG = 0x30;
 static constexpr uint8_t PSQT_IN_PROPRIETARY = 0xFC;
 
 // Output types
@@ -212,6 +215,9 @@ struct PSQTInput
     XOnlyPubKey m_tap_internal_key;
     uint256 m_tap_merkle_root;
 
+    //! Witness v2 (SLH-DSA) signature (F-724)
+    std::vector<unsigned char> m_slhdsa_sig;
+
     std::map<std::vector<unsigned char>, std::vector<unsigned char>> unknown;
     std::set<PSQTProprietary> m_proprietary;
     std::optional<int> sighash_type;
@@ -290,6 +296,12 @@ struct PSQTInput
             if (!m_tap_key_sig.empty()) {
                 SerializeToVector(s, PSQT_IN_TAP_KEY_SIG);
                 s << m_tap_key_sig;
+            }
+
+            // Write the witness v2 (SLH-DSA) signature
+            if (!m_slhdsa_sig.empty()) {
+                SerializeToVector(s, PSQT_IN_SLHDSA_SIG);
+                s << m_slhdsa_sig;
             }
 
             // Write taproot script sigs
@@ -579,6 +591,19 @@ struct PSQTInput
                         throw std::ios_base::failure("Input Taproot key path signature is shorter than 64 bytes");
                     } else if (m_tap_key_sig.size() > 65) {
                         throw std::ios_base::failure("Input Taproot key path signature is longer than 65 bytes");
+                    }
+                    break;
+                }
+                case PSQT_IN_SLHDSA_SIG:
+                {
+                    if (!key_lookup.emplace(key).second) {
+                        throw std::ios_base::failure("Duplicate Key, input SLH-DSA signature already provided");
+                    } else if (key.size() != 1) {
+                        throw std::ios_base::failure("Input SLH-DSA signature key is more than one byte type");
+                    }
+                    s >> m_slhdsa_sig;
+                    if (m_slhdsa_sig.size() != SLHDSA_SIGNATURE_SIZE && m_slhdsa_sig.size() != SLHDSA_SIGNATURE_SIZE + 1) {
+                        throw std::ios_base::failure("Input SLH-DSA signature is neither 7856 nor 7857 bytes");
                     }
                     break;
                 }

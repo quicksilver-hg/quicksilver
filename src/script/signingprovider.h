@@ -13,6 +13,7 @@
 #include <pubkey.h>
 #include <script/keyorigin.h>
 #include <script/script.h>
+#include <slhdsakey.h>
 #include <span.h>
 #include <sync.h>
 #include <uint256.h>
@@ -170,6 +171,10 @@ public:
     virtual bool GetKeyOrigin(const CKeyID& keyid, KeyOriginInfo& info) const { return false; }
     virtual bool GetTaprootSpendData(const XOnlyPubKey& output_key, TaprootSpendData& spenddata) const { return false; }
     virtual bool GetTaprootBuilder(const XOnlyPubKey& output_key, TaprootBuilder& builder) const { return false; }
+    /** The SLH-DSA key whose 32-byte public key (witness v2 program) is pubkey (F-724). */
+    virtual bool GetSLHDSAKey(const uint256& pubkey, SLHDSAKey& key) const { return false; }
+    /** Where the SLH-DSA key with this public key was derived from, if known. */
+    virtual bool GetSLHDSAKeyOrigin(const uint256& pubkey, KeyOriginInfo& info) const { return false; }
 
     bool GetKeyByXOnly(const XOnlyPubKey& pubkey, CKey& key) const
     {
@@ -213,6 +218,8 @@ public:
     bool GetKeyOrigin(const CKeyID& keyid, KeyOriginInfo& info) const override;
     bool GetTaprootSpendData(const XOnlyPubKey& output_key, TaprootSpendData& spenddata) const override;
     bool GetTaprootBuilder(const XOnlyPubKey& output_key, TaprootBuilder& builder) const override;
+    bool GetSLHDSAKey(const uint256& pubkey, SLHDSAKey& key) const override;
+    bool GetSLHDSAKeyOrigin(const uint256& pubkey, KeyOriginInfo& info) const override;
 };
 
 struct FlatSigningProvider final : public SigningProvider
@@ -222,6 +229,8 @@ struct FlatSigningProvider final : public SigningProvider
     std::map<CKeyID, std::pair<CPubKey, KeyOriginInfo>> origins;
     std::map<CKeyID, CKey> keys;
     std::map<XOnlyPubKey, TaprootBuilder> tr_trees; /** Map from output key to Taproot tree (which can then make the TaprootSpendData */
+    std::map<uint256, SLHDSAKey> slh_keys; //!< SLH-DSA keys by public key (F-724)
+    std::map<uint256, KeyOriginInfo> slh_origins; //!< Origins of SLH-DSA public keys (F-724)
 
     bool GetCScript(const CScriptID& scriptid, CScript& script) const override;
     bool GetPubKey(const CKeyID& keyid, CPubKey& pubkey) const override;
@@ -230,6 +239,8 @@ struct FlatSigningProvider final : public SigningProvider
     bool GetKey(const CKeyID& keyid, CKey& key) const override;
     bool GetTaprootSpendData(const XOnlyPubKey& output_key, TaprootSpendData& spenddata) const override;
     bool GetTaprootBuilder(const XOnlyPubKey& output_key, TaprootBuilder& builder) const override;
+    bool GetSLHDSAKey(const uint256& pubkey, SLHDSAKey& key) const override;
+    bool GetSLHDSAKeyOrigin(const uint256& pubkey, KeyOriginInfo& info) const override;
 
     FlatSigningProvider& Merge(FlatSigningProvider&& b) LIFETIMEBOUND;
 };
@@ -284,6 +295,8 @@ public:
     bool GetKey(const CKeyID& keyid, CKey& key) const override;
     bool GetTaprootSpendData(const XOnlyPubKey& output_key, TaprootSpendData& spenddata) const override;
     bool GetTaprootBuilder(const XOnlyPubKey& output_key, TaprootBuilder& builder) const override;
+    bool GetSLHDSAKey(const uint256& pubkey, SLHDSAKey& key) const override;
+    bool GetSLHDSAKeyOrigin(const uint256& pubkey, KeyOriginInfo& info) const override;
 };
 
 #endif // QUICKSILVER_SCRIPT_SIGNINGPROVIDER_H

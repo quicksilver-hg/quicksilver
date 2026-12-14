@@ -573,7 +573,7 @@
      <item>
       <widget class="QPushButton" name="sendButton">
        <property name="toolTip">
-        <string>Authorize and broadcast this transfer</string>
+        <string>Solve this transfer's proof-of-work, then review it before anything is sent</string>
        </property>
        <property name="text">
         <string>&amp;Review</string>

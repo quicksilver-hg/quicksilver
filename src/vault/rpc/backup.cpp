@@ -61,7 +61,7 @@ RPCHelpMan importprunedfunds()
     if (!DecodeHexTx(tx, request.params[0].get_str())) {
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "TX decode failed. Make sure the tx has at least one input.");
     }
-    uint256 hashTx = tx.GetHash();
+    const Txid hashTx{tx.GetHash()};
 
     DataStream ssMB{ParseHexV(request.params[1], "proof")};
     CMerkleBlock merkleBlock;
@@ -75,13 +75,14 @@ RPCHelpMan importprunedfunds()
     }
 
     LOCK(pvault->cs_vault);
+    EnsureVaultHasProcessedABlock(*pvault);
     int height;
     if (!pvault->chain().findAncestorByHash(pvault->GetLastBlockHash(), merkleBlock.header.GetHash(), FoundBlock().height(height))) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Block not found in chain");
     }
 
     std::vector<uint256>::const_iterator it;
-    if ((it = std::find(vMatch.begin(), vMatch.end(), hashTx)) == vMatch.end()) {
+    if ((it = std::find(vMatch.begin(), vMatch.end(), hashTx.ToUint256())) == vMatch.end()) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Transaction given doesn't exist in proof");
     }
 
@@ -118,8 +119,8 @@ RPCHelpMan removeprunedfunds()
 
     LOCK(pvault->cs_vault);
 
-    uint256 hash(ParseHashV(request.params[0], "txid"));
-    std::vector<uint256> vHash;
+    const Txid hash{Txid::FromUint256(ParseHashV(request.params[0], "txid"))};
+    std::vector<Txid> vHash;
     vHash.push_back(hash);
     if (auto res = pvault->RemoveTxs(vHash); !res) {
         throw JSONRPCError(RPC_VAULT_ERROR, util::ErrorString(res).original);
@@ -210,7 +211,7 @@ static UniValue ProcessDescriptorImport(CVault& vault, const UniValue& data, con
         if (active && !parsed_descs.at(0)->IsSingleType()) {
             throw JSONRPCError(RPC_VAULT_ERROR, "Combo descriptors cannot be set to active");
         }
-        if (vault.IsVaultFlagSet(VAULT_FLAG_DISABLE_PRIVATE_KEYS) && !keys.keys.empty()) {
+        if (vault.IsVaultFlagSet(VAULT_FLAG_DISABLE_PRIVATE_KEYS) && (!keys.keys.empty() || !keys.slh_keys.empty())) {
             throw JSONRPCError(RPC_VAULT_ERROR, "Cannot import private keys to a vault with private keys disabled");
         }
 
@@ -230,7 +231,7 @@ static UniValue ProcessDescriptorImport(CVault& vault, const UniValue& data, con
             }
             parsed_desc->ExpandPrivate(0, keys, expand_keys);
 
-            bool have_all_privkeys = !expand_keys.keys.empty();
+            bool have_all_privkeys = !expand_keys.keys.empty() || !expand_keys.slh_keys.empty();
             for (const auto& entry : expand_keys.origins) {
                 const CKeyID& key_id = entry.first;
                 CKey key;
@@ -241,7 +242,7 @@ static UniValue ProcessDescriptorImport(CVault& vault, const UniValue& data, con
             }
 
             if (!vault.IsVaultFlagSet(VAULT_FLAG_DISABLE_PRIVATE_KEYS)) {
-               if (keys.keys.empty()) {
+               if (keys.keys.empty() && keys.slh_keys.empty()) {
                     throw JSONRPCError(RPC_VAULT_ERROR, "Cannot import descriptor without private keys to a vault with private keys enabled");
                }
                if (!have_all_privkeys) {
@@ -369,6 +370,7 @@ RPCHelpMan importdescriptors()
     {
         LOCK(pvault->cs_vault);
         EnsureVaultIsUnlocked(*pvault);
+        EnsureVaultHasProcessedABlock(*pvault);
 
         CHECK_NONFATAL(pvault->chain().findBlock(pvault->GetLastBlockHash(), FoundBlock().time(lowest_timestamp).mtpTime(now)));
 
@@ -761,8 +763,8 @@ RPCHelpMan restorevault()
         RPCExamples{
             HelpExampleCli("restorevault", "\"testvault\" \"home\\backups\\backup-file.bak\"")
             + HelpExampleRpc("restorevault", "\"testvault\" \"home\\backups\\backup-file.bak\"")
-            + HelpExampleCliNamed("restorevault", {{"vault_name", "testvault"}, {"backup_file", "home\\backups\\backup-file.bak\""}, {"load_on_startup", true}})
-            + HelpExampleRpcNamed("restorevault", {{"vault_name", "testvault"}, {"backup_file", "home\\backups\\backup-file.bak\""}, {"load_on_startup", true}})
+            + HelpExampleCliNamed("restorevault", {{"vault_name", "testvault"}, {"backup_file", "home\\backups\\backup-file.bak"}, {"load_on_startup", true}})
+            + HelpExampleRpcNamed("restorevault", {{"vault_name", "testvault"}, {"backup_file", "home\\backups\\backup-file.bak"}, {"load_on_startup", true}})
         },
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {

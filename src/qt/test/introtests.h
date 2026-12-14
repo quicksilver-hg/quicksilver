@@ -28,6 +28,8 @@ private Q_SLOTS:
     void pathUnderAnUnsearchableDirectoryIsReportedNotThrown();
     void chainSetOnlyInTheConfigFileSelectsTheProbedNetwork();
     void firstRunQuestionComesFromTheSavedDataDirSetting();
+    void overridesReopenTheDialogOnASetUpDesktop();
+    void acceptSavesTheFolderAndClearsTheResetRequest();
     void pruneArgumentLocksTheChoiceAndNothingIsWritten();
     void consensusChoiceNeededTable();
     void developerNetworkFirstVisitShowsIntro();

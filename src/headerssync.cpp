@@ -15,7 +15,8 @@
 // --minchainwork-headers 17000. Main's minimum chain work comes from its
 // newest trust anchor (F-565 (a)), so re-run the script at every new anchor.
 // Re-checked 2026-11-30 at the height-21000 anchor (1.239x the security
-// target) and 2026-12-01 at the height-21100 anchor (1.245x), so they stay. The model assumes 300-second blocks, 220-byte compact
+// target), 2026-12-01 at the height-21100 anchor (1.245x) and 2026-12-14 at the
+// height-24600 anchor (1.451x), so they stay. The model assumes 300-second blocks, 220-byte compact
 // headers, 253-byte wire headers and a conservative 6 Gbit/s attacker bound.
 // The one-year minimum-chain-work horizon used on 2026-09-25 is superseded.
 
@@ -55,7 +56,7 @@ HeadersSyncState::HeadersSyncState(NodeId id, const Consensus::Params& consensus
 
 /** Free any memory in use, and mark this object as no longer usable. This is
  * required to guarantee that we won't reuse this object with the same
- * SaltedTxidHasher for another sync. */
+ * SaltedUint256Hasher for another sync. */
 void HeadersSyncState::Finalize()
 {
     Assume(m_download_state != State::FINAL);

@@ -218,7 +218,7 @@ RPCHelpMan encryptvault()
             "\nEncrypt your vault\n"
             + HelpExampleCli("encryptvault", "\"my pass phrase\"") +
             "\nNow set the passphrase to use the vault, such as for signing or sending coins\n"
-            + HelpExampleCli("vaultpassphrase", "\"my pass phrase\"") +
+            + HelpExampleCli("vaultpassphrase", "\"my pass phrase\" 60") +
             "\nNow we can do something like sign\n"
             + HelpExampleCli("signmessage", "\"address\" \"test message\"") +
             "\nNow lock the vault again by removing the passphrase\n"

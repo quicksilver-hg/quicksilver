@@ -3,16 +3,22 @@
 # Copyright (c) 2026 The Quicksilver developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""Test generation and spending of P2TR addresses."""
+"""Test spending of P2TR coins (and P2WPKH/P2WSH ones from the same descriptors).
+
+F-677: the vault no longer makes or pays Taproot addresses, and the relay pool takes
+no Taproot or P2WSH output, so the coins here are mined directly, as coins made by an
+earlier release would be, at addresses derived from the descriptors. Spending them
+stays until the post-quantum sunset (F-726)."""
 
 import random
 import uuid
 
 from decimal import Decimal
-from test_framework.address import output_key_to_p2tr, QCKS_BECH32_HRP
+from test_framework.address import address_to_scriptpubkey, output_key_to_p2tr, QCKS_BECH32_HRP
 from test_framework.key import H_POINT
 from test_framework.test_framework import QuicksilverTestFramework
-from test_framework.util import assert_equal
+from test_framework.util import assert_equal, assert_raises_rpc_error
+from test_framework.vault import MiniVault
 from test_framework.descriptors import descsum_create
 from test_framework.script import (
     CScript,
@@ -194,7 +200,8 @@ class VaultTaprootTest(QuicksilverTestFramework):
     def set_test_params(self):
         self.num_nodes = 2
         self.setup_clean_chain = True
-        self.extra_args = [['-keypool=100'], ['-keypool=100']]
+        # MiniVault mines the Taproot and P2WSH coins with the trivial sandbox proof.
+        self.extra_args = [['-keypool=100', '-txpownocycle=1'], ['-keypool=100', '-txpownocycle=1']]
         self.rpc_timeout = 240
         self.supports_cli = False
 
@@ -230,6 +237,28 @@ class VaultTaprootTest(QuicksilverTestFramework):
             return compute_raw_taproot_address(tree)
         assert False
 
+    def new_address(self, vault, address_type, desc_pub, index):
+        """The vault's next receive address, or for Taproot and P2WSH, which the vault no longer hands
+        out (F-677), the one the descriptor derives at index."""
+        derived = self.nodes[0].deriveaddresses(desc_pub, [index, index])[0]
+        if address_type == "bech32m":
+            assert_raises_rpc_error(-12, "Error: bech32m addresses cannot be created.", vault.getnewaddress, address_type=address_type)
+            return derived
+        if len(address_to_scriptpubkey(derived)) == 22:  # P2WPKH: still handed out
+            return vault.getnewaddress(address_type=address_type)
+        # A refusal uses up no index: it names the address at the descriptor's next_index.
+        next_index = next(d["next_index"] for d in vault.listdescriptors()["descriptors"] if d["active"] and not d["internal"] and d["desc"].startswith("wsh("))
+        first = self.nodes[0].deriveaddresses(desc_pub, [next_index, next_index])[0]
+        assert_raises_rpc_error(-12, f"Error: Only base58, bech32 and slhdsa addresses are accepted. {first} is not one.", vault.getnewaddress, address_type=address_type)
+        return derived
+
+    def fund(self, address, amount):
+        """Mine a coin of amount (in cinnabar) at address. The vault pays no Taproot or P2WSH
+        address and the relay pool takes no such output (F-677), so it is mined directly."""
+        tx = self.minivault.create_to(scriptPubKey=address_to_scriptpubkey(address), amount=amount)
+        self.generateblock(self.nodes[0], self.boring.getnewaddress(), [tx["hex"]], sync_fun=self.no_op)
+        self.minivault.scan_tx(self.nodes[0].decoderawtransaction(tx["hex"]))
+
     def do_test_addr(self, comment, pattern, privmap, treefn, keys):
         self.log.info("Testing %s address derivation" % comment)
 
@@ -249,7 +278,7 @@ class VaultTaprootTest(QuicksilverTestFramework):
         assert result[0]['success']
         address_type = "bech32m" if "tr" in pattern else "bech32"
         for i in range(4):
-            addr_g = addr_gen.getnewaddress(address_type=address_type)
+            addr_g = self.new_address(addr_gen, address_type, desc_pub, i)
             if treefn is not None:
                 addr_r = self.make_addr(treefn, keys, i)
                 assert_equal(addr_g, addr_r)
@@ -291,17 +320,17 @@ class VaultTaprootTest(QuicksilverTestFramework):
         assert result[0]['success']
         address_type = "bech32m" if "tr" in pattern else "bech32"
         for i in range(4):
-            addr_g = rpc_online.getnewaddress(address_type=address_type)
+            addr_g = self.new_address(rpc_online, address_type, desc_pay_pub, i)
             if treefn is not None:
                 addr_r = self.make_addr(treefn, keys_pay, i)
                 assert_equal(addr_g, addr_r)
-            boring_balance = int(self.boring.getbalance() * 100000000)
-            to_amnt = random.randrange(1000000, boring_balance)
-            self.boring.sendtoaddress(address=addr_g, amount=Decimal(to_amnt) / 100000000)
-            self.generatetoaddress(self.nodes[0], 1, self.boring.getnewaddress(), sync_fun=self.no_op)
+            to_amnt = random.randrange(1000000, 10 * 100000000)
+            self.fund(addr_g, to_amnt)
             test_balance = int(rpc_online.getbalance() * 100000000)
             ret_amnt = random.randrange(100000, test_balance)
-            res = rpc_online.sendtoaddress(address=self.boring.getnewaddress(), amount=Decimal(ret_amnt) / 100000000)
+            # The change goes to a P2WPKH address: the vault makes no Taproot change (F-677).
+            res = rpc_online.send(outputs=[{self.boring.getnewaddress(): Decimal(ret_amnt) / 100000000}],
+                                  options={"change_address": self.boring.getrawchangeaddress()})["txid"]
             self.generatetoaddress(self.nodes[0], 1, self.boring.getnewaddress(), sync_fun=self.no_op)
             assert rpc_online.gettransaction(res)["confirmations"] > 0
 
@@ -342,17 +371,17 @@ class VaultTaprootTest(QuicksilverTestFramework):
             assert result[0]["success"]
         address_type = "bech32m" if "tr" in pattern else "bech32"
         for i in range(4):
-            addr_g = psqt_online.getnewaddress(address_type=address_type)
+            addr_g = self.new_address(psqt_online, address_type, desc_pay_pub, i)
             if treefn is not None:
                 addr_r = self.make_addr(treefn, keys_pay, i)
                 assert_equal(addr_g, addr_r)
-            boring_balance = int(self.boring.getbalance() * 100000000)
-            to_amnt = random.randrange(1000000, boring_balance)
-            self.boring.sendtoaddress(address=addr_g, amount=Decimal(to_amnt) / 100000000)
-            self.generatetoaddress(self.nodes[0], 1, self.boring.getnewaddress(), sync_fun=self.no_op)
+            to_amnt = random.randrange(1000000, 10 * 100000000)
+            self.fund(addr_g, to_amnt)
             test_balance = int(psqt_online.getbalance() * 100000000)
             ret_amnt = random.randrange(100000, test_balance)
-            psqt = psqt_online.vaultcreatefundedpsqt([], [{self.boring.getnewaddress(): Decimal(ret_amnt) / 100000000}], None, {"change_type": address_type})['psqt']
+            # The change goes to a P2WPKH address: the vault makes no Taproot change (F-677).
+            psqt = psqt_online.vaultcreatefundedpsqt([], [{self.boring.getnewaddress(): Decimal(ret_amnt) / 100000000}], None,
+                                                     {"change_address": self.boring.getrawchangeaddress()})['psqt']
             res = psqt_offline.vaultprocesspsqt(psqt=psqt, finalize=False)
             for vault in [psqt_offline, key_only_vault]:
                 res = vault.vaultprocesspsqt(psqt=psqt, finalize=False)
@@ -393,8 +422,8 @@ class VaultTaprootTest(QuicksilverTestFramework):
         self.boring = self.nodes[0].get_vault_rpc("boring")
 
         self.log.info("Mining blocks...")
-        gen_addr = self.boring.getnewaddress()
-        self.generatetoaddress(self.nodes[0], 101, gen_addr, sync_fun=self.no_op)
+        self.minivault = MiniVault(self.nodes[0])
+        self.generate(self.minivault, 101, sync_fun=self.no_op)
 
         self.do_test(
             "tr(XPRV)",

@@ -6,9 +6,12 @@
 #ifndef QUICKSILVER_SUPPORT_ALLOCATORS_POOL_H
 #define QUICKSILVER_SUPPORT_ALLOCATORS_POOL_H
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstddef>
+#include <iterator>
+#include <limits>
 #include <list>
 #include <memory>
 #include <new>
@@ -63,7 +66,7 @@
  *
  * Here m_free_lists[1] holds the 2 blocks of size 8 bytes, and m_free_lists[2]
  * holds the 3 blocks of size 16. The blocks came from the data stored in the
- * m_allocated_chunks list. Each chunk has bytes 262144. The last chunk has still
+ * m_allocated_chunks list. Each chunk has m_chunk_size_bytes bytes. The last chunk has still
  * some memory available for the blocks, and when m_available_memory_it is at the
  * end, a new chunk will be allocated and added to the list.
  */
@@ -84,11 +87,11 @@ class PoolResource final
     static_assert(std::is_trivially_destructible_v<ListNode>, "Make sure we don't need to manually call a destructor");
 
     /**
-     * Internal alignment value. The larger of the requested ALIGN_BYTES and alignof(FreeList).
+     * Internal alignment value. The larger of the requested ALIGN_BYTES and alignof(ListNode).
      */
     static constexpr std::size_t ELEM_ALIGN_BYTES = std::max(alignof(ListNode), ALIGN_BYTES);
     static_assert((ELEM_ALIGN_BYTES & (ELEM_ALIGN_BYTES - 1)) == 0, "ELEM_ALIGN_BYTES must be a power of two");
-    static_assert(sizeof(ListNode) <= ELEM_ALIGN_BYTES, "Units of size ELEM_SIZE_ALIGN need to be able to store a ListNode");
+    static_assert(sizeof(ListNode) <= ELEM_ALIGN_BYTES, "Units of size ELEM_ALIGN_BYTES need to be able to store a ListNode");
     static_assert((MAX_BLOCK_SIZE_BYTES & (ELEM_ALIGN_BYTES - 1)) == 0, "MAX_BLOCK_SIZE_BYTES needs to be a multiple of the alignment.");
 
     /**
@@ -153,16 +156,25 @@ class PoolResource final
      */
     void AllocateChunk()
     {
+        // Everything that can throw comes first, so a failed allocation leaves the
+        // resource unchanged (S0082-A-01, S0082-A-02): the leftover bytes were once
+        // queued before this could throw, and then also stayed the bump region.
+        auto* chunk = static_cast<std::byte*>(::operator new (m_chunk_size_bytes, std::align_val_t{ELEM_ALIGN_BYTES}));
+        try {
+            m_allocated_chunks.emplace_back(chunk);
+        } catch (...) {
+            ::operator delete (chunk, std::align_val_t{ELEM_ALIGN_BYTES});
+            throw;
+        }
+
         // if there is still any available memory left, put it into the freelist.
         size_t remaining_available_bytes = std::distance(m_available_memory_it, m_available_memory_end);
         if (0 != remaining_available_bytes) {
             PlacementAddToList(m_available_memory_it, m_free_lists[remaining_available_bytes / ELEM_ALIGN_BYTES]);
         }
 
-        void* storage = ::operator new (m_chunk_size_bytes, std::align_val_t{ELEM_ALIGN_BYTES});
-        m_available_memory_it = new (storage) std::byte[m_chunk_size_bytes];
+        m_available_memory_it = chunk;
         m_available_memory_end = m_available_memory_it + m_chunk_size_bytes;
-        m_allocated_chunks.emplace_back(m_available_memory_it);
     }
 
     /**
@@ -261,7 +273,7 @@ public:
     }
 
     /**
-     * Size in bytes to allocate per chunk, currently hardcoded to a fixed size.
+     * Size in bytes to allocate per chunk, set at construction.
      */
     [[nodiscard]] size_t ChunkSizeBytes() const
     {
@@ -316,6 +328,10 @@ public:
      */
     T* allocate(size_t n)
     {
+        // As std::allocator: a byte count that would wrap is refused (S0082-A-06).
+        if (n > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw std::bad_array_new_length();
+        }
         return static_cast<T*>(m_resource->Allocate(n * sizeof(T), alignof(T)));
     }
 

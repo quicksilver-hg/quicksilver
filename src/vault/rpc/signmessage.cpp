@@ -58,9 +58,8 @@ RPCHelpMan signmessage()
 
             std::string signature;
             SigningResult err = pvault->SignMessage(strMessage, *pkhash, signature);
-            if (err == SigningResult::SIGNING_FAILED) {
-                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, SigningResultString(err));
-            } else if (err != SigningResult::OK) {
+            // A failed signature is the vault's problem, not a bad address or key (S0201-C-04).
+            if (err != SigningResult::OK) {
                 throw JSONRPCError(RPC_VAULT_ERROR, SigningResultString(err));
             }
 

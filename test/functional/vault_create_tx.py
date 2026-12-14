@@ -86,6 +86,16 @@ class CreateTxVaultTest(QuicksilverTestFramework):
         assert_raises_rpc_error(-4, "Unconfirmed UTXOs are available, but spending them creates a chain of transactions that will be rejected by the relay pool",
                                 test_vault.send, outputs=[{test_vault.getnewaddress(): 0.3}], options=options)
 
+        # S0192-A-03 (F-681): the long-chain message has to be chosen from the real
+        # balance. Add 30 Hg outside the long chain: 30.5 Hg is more than those 30 Hg and
+        # more than the long chain alone (at most 25 Hg), but less than both together, so
+        # the long chain is what stops this transfer. Comparing the long chain against a
+        # boolean instead of the balance reports plain insufficient funds here.
+        df_vault.send(outputs=[{test_vault.getnewaddress(): 30}], options={"minconf": 1})
+        self.nodes[0].syncwithvalidationinterfacequeue()
+        assert_raises_rpc_error(-4, "Unconfirmed UTXOs are available, but spending them creates a chain of transactions that will be rejected by the relay pool",
+                                test_vault.send, outputs=[{test_vault.getnewaddress(): 30.5}], options=options)
+
         test_vault.unloadvault()
 
     def test_version3(self):

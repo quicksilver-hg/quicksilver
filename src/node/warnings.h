@@ -14,6 +14,7 @@
 #include <variant>
 #include <vector>
 
+class LockedPool;
 class UniValue;
 
 namespace kernel {
@@ -27,6 +28,7 @@ enum class Warning {
     FATAL_INTERNAL_ERROR,
     HANDSHAKE_FAILURES,
     BUNDLED_TOR_STOPPED,
+    LOCKED_MEMORY_UNAVAILABLE,
 };
 
 /**
@@ -87,6 +89,15 @@ public:
  * Returns all warnings as a UniValue::VARR.
  */
 UniValue GetWarningsForRpc(const Warnings& warnings);
+
+/**
+ * Install on `pool` the notifier for a failure to lock its memory (F-622): one
+ * warning line in the log and Warning::LOCKED_MEMORY_UNAVAILABLE, which
+ * getnetworkinfo, getblockchaininfo and the GUI show. A failure that came before
+ * the call is reported at once. Remove it with pool.SetLockingFailedNotifier(nullptr)
+ * before `warnings` is destroyed.
+ */
+void WarnOnLockedMemoryFailure(LockedPool& pool, Warnings& warnings);
 } // namespace node
 
 #endif // QUICKSILVER_NODE_WARNINGS_H
