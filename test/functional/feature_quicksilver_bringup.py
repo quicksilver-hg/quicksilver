@@ -5,7 +5,7 @@
 """Quicksilver chain bring-up acceptance test.
 
 Verifies the forked sandbox chain end to end: identity (sandbox, fresh genesis),
-a Quicksilver (shg) bech32 address, mineable blocks, coinbase maturity under the
+a Quicksilver (shg) slhdsa (bech32m) address, mineable blocks, coinbase maturity under the
 tail-emission ramp, and a spendable transaction.
 """
 from test_framework.test_framework import QuicksilverTestFramework
@@ -38,8 +38,8 @@ class QuicksilverBringupTest(QuicksilverTestFramework):
         assert_equal(info["chain"], "sandbox")
         assert_equal(info["blocks"], 0)
 
-        # 2. Address format: a freshly-created bech32 address uses the shg HRP.
-        addr = node.getnewaddress(address_type="bech32")
+        # 2. Address format: a freshly-created (slhdsa, bech32m) address uses the shg HRP.
+        addr = node.getnewaddress()
         assert addr.startswith("shg1"), f"address {addr} does not use the shg HRP"
 
         # 3. Mine past coinbase maturity (COINBASE_MATURITY=100) so block 1's
@@ -60,7 +60,7 @@ class QuicksilverBringupTest(QuicksilverTestFramework):
         assert balance > 0, "no spendable balance after coinbase maturity"
 
         # 5. Spend: send to a second address and confirm it in a block.
-        dest = node.getnewaddress(address_type="bech32")
+        dest = node.getnewaddress()
         txid = node.sendtoaddress(dest, 1)
         self.generatetoaddress(node, 1, addr)
         assert_equal(node.gettransaction(txid)["confirmations"], 1)

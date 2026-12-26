@@ -10,7 +10,9 @@
 #include <key_io.h>
 #include <streams.h>
 #include <tinyformat.h>
+#include <test/util/pq.h>
 #include <test/util/setup_common.h>
+#include <util/strencodings.h>
 #include <validationinterface.h>
 #include <vault/context.h>
 #include <vault/vault.h>
@@ -20,7 +22,8 @@
 #include <stdexcept>
 
 namespace vault {
-std::unique_ptr<CVault> CreateSyncedVault(interfaces::Chain& chain, CChain& cchain, const CKey& key)
+namespace {
+std::unique_ptr<CVault> CreateSyncedVault(interfaces::Chain& chain, CChain& cchain, const CKey& key, const pq_test::PQKey* pq_key)
 {
     auto vault = std::make_unique<CVault>(&chain, "", CreateMockableVaultDatabase());
     {
@@ -32,13 +35,24 @@ std::unique_ptr<CVault> CreateSyncedVault(interfaces::Chain& chain, CChain& ccha
         vault->SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
         vault->SetupDescriptorScriptPubKeyMans();
 
-        FlatSigningProvider provider;
         std::string error;
-        auto descs = Parse("combo(" + EncodeSecret(key) + ")", provider, error, /* require_checksum=*/ false);
-        assert(descs.size() == 1);
-        auto& desc = descs.at(0);
-        VaultDescriptor w_desc(std::move(desc), 0, 0, 1, 1);
-        if (!vault->AddVaultDescriptor(w_desc, provider, "", false)) assert(false);
+        // F-726: the key's P2PKH and P2WPKH outputs (combo() is gone; P2PK pays no vault).
+        for (const std::string func : {"pkh", "wpkh"}) {
+            FlatSigningProvider provider;
+            auto descs = Parse(func + "(" + EncodeSecret(key) + ")", provider, error, /* require_checksum=*/ false);
+            assert(descs.size() == 1);
+            VaultDescriptor w_desc(std::move(descs.at(0)), 0, 0, 1, 1);
+            if (!vault->AddVaultDescriptor(w_desc, provider, "", false)) assert(false);
+        }
+        if (pq_key) {
+            // The private single-key form is the key's 48-byte seed, the first bytes of its secret key.
+            FlatSigningProvider pq_provider;
+            const std::span<const unsigned char> seed{pq_key->sk.data(), slhdsa::SEED_SIZE};
+            auto pq_descs = Parse("slh(" + HexStr(seed) + ")", pq_provider, error, /*require_checksum=*/false);
+            assert(pq_descs.size() == 1);
+            VaultDescriptor pq_desc(std::move(pq_descs.at(0)), 0, 0, 1, 1);
+            if (!vault->AddVaultDescriptor(pq_desc, pq_provider, "", false)) assert(false);
+        }
     }
     VaultRescanReserver reserver(*vault);
     reserver.reserve();
@@ -48,6 +62,17 @@ std::unique_ptr<CVault> CreateSyncedVault(interfaces::Chain& chain, CChain& ccha
     assert(*result.last_scanned_height == cchain.Height());
     assert(result.last_failed_block.IsNull());
     return vault;
+}
+} // namespace
+
+std::unique_ptr<CVault> CreateSyncedVault(interfaces::Chain& chain, CChain& cchain, const CKey& key)
+{
+    return CreateSyncedVault(chain, cchain, key, /*pq_key=*/nullptr);
+}
+
+std::unique_ptr<CVault> CreateSyncedVault(interfaces::Chain& chain, CChain& cchain, const CKey& key, const pq_test::PQKey& pq_key)
+{
+    return CreateSyncedVault(chain, cchain, key, &pq_key);
 }
 
 std::shared_ptr<CVault> TestLoadVault(std::unique_ptr<VaultDatabase> database, VaultContext& context, uint64_t create_flags)

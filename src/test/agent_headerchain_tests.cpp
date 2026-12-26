@@ -22,6 +22,7 @@
 #include <addresstype.h>
 #include <chainparams.h>
 #include <consensus/amount.h>
+#include <consensus/consensus.h>
 #include <crypto/cuckatoo/gpu_devices.h>
 #include <key.h>
 #include <key_io.h>
@@ -59,7 +60,6 @@
 #include <util/result.h>
 #include <util/string.h>
 #include <util/time.h>
-#include <versionbits.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -122,7 +122,7 @@ struct AgentHeaderChainTestingSetup : public BasicTestingSetup, public GpuCardTa
                                 uint32_t congestion = static_cast<uint32_t>(CONGESTION_ONE))
     {
         CBlockHeader header;
-        header.nVersion = VERSIONBITS_LAST_OLD_BLOCK_VERSION;
+        header.nVersion = MIN_BLOCK_VERSION;
         header.hashPrevBlock = prev.GetBlockHash();
         header.hashMerkleRoot = merkle_root;
         header.nTime = time == 0 ? prev.GetMedianTimePast() + 1 : time;
@@ -237,6 +237,13 @@ std::string AgentAllotmentAddress(const SLHDSAKey& agent_key)
     return EncodeDestination(destination);
 }
 
+//! A payee for an allotment spend. From the post-quantum fork (height 1 on the test chain) the agent
+//! pays only slhdsa (witness v2) addresses (D4), so it is a fresh SLH-DSA key's address (F-726).
+CTxDestination PayeeDestination()
+{
+    return WitnessV2SLHDSA{GenerateAgentKey().GetPubKey()};
+}
+
 //! The agent signed alone: each input carries one SLH-DSA signature by A, and it verifies
 //! under the post-quantum rules against the allotment's script and the input's amount.
 void CheckAgentSigned(const agent::AllotmentSignedSpend& spend, const SLHDSAKey& agent_key)
@@ -255,7 +262,7 @@ void CheckAgentSigned(const agent::AllotmentSignedSpend& spend, const SLHDSAKey&
         BOOST_CHECK_EQUAL(tx.vin[i].scriptWitness.stack[0].size(), SLHDSA_SIGNATURE_SIZE);
         ScriptError serror;
         BOOST_CHECK(VerifyScript(tx.vin[i].scriptSig, funding_script, &tx.vin[i].scriptWitness,
-                                 STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_PQ,
+                                 STANDARD_SCRIPT_VERIFY_FLAGS,
                                  TransactionSignatureChecker{&tx, static_cast<unsigned int>(i), spent[i].nValue, txdata, MissingDataBehavior::FAIL},
                                  &serror));
         BOOST_CHECK_EQUAL(serror, SCRIPT_ERR_OK);
@@ -2565,16 +2572,18 @@ BOOST_AUTO_TEST_CASE(agent_allotment_policy_refuses_pre_0_1_2_key_bundle)
         "This bundle was exported before 0.1.2. Its key can spend the funding outputs alone and cannot be revoked; this agent no longer uses that format. See \"Bundles exported before 0.1.2\" in doc/design/agent-client.md.");
 }
 
-// F-724 (D7): a bundle from the co-sign flow holds key A of tr(V,multi_a(2,A,C)), which cannot
-// spend without the vault's co-signature, and nothing co-signs any more.
-BOOST_AUTO_TEST_CASE(agent_allotment_policy_refuses_cosign_bundle)
+// F-724 (D7), F-726 (owner ruling 2026-12-24): a bundle from the removed co-sign flow, funded by
+// tr(V,multi_a(2,A,C)), is still refused, now as a bundle of unknown type: its type names a format
+// this agent does not have.
+BOOST_AUTO_TEST_CASE(agent_allotment_policy_refuses_cosign_bundle_as_unknown_type)
 {
-    auto artifact{agent::DecodeAllotmentPolicyBundle(
-        R"({"type":"quicksilver.agent_allotment_cosign_bundle","version":1})",
-        Params().GetChainTypeString(), Params().GenesisBlock().GetHash().ToString())};
+    const std::string xonly(64, '1');
+    const std::string bundle{strprintf(
+        R"j({"type":"quicksilver.agent_allotment_cosign_bundle","version":1,"funding_descriptor":"tr(%s,multi_a(2,%s,%s))"})j",
+        xonly, xonly, xonly)};
+    auto artifact{agent::DecodeAllotmentPolicyBundle(bundle, Params().GetChainTypeString(), Params().GenesisBlock().GetHash().ToString())};
     BOOST_REQUIRE(!artifact);
-    BOOST_CHECK_EQUAL(util::ErrorString(artifact).original,
-        "This bundle was made for the co-sign flow, which is gone: its key cannot spend alone. Create a new allotment in the vault and use its bundle.");
+    BOOST_CHECK_EQUAL(util::ErrorString(artifact).original, "Agent allotment policy bundle has an unknown type.");
 }
 
 BOOST_AUTO_TEST_CASE(agent_allotment_policy_decodes_bundle_funding_outputs)
@@ -2975,13 +2984,12 @@ BOOST_AUTO_TEST_CASE(agent_allotment_imports_bundle_and_signs_known_output_spend
         Params().GenesisBlock().GetHash().ToString())};
     BOOST_REQUIRE_MESSAGE(context, util::ErrorString(context).original);
 
-    const CKey destination_key{GenerateRandomKey()};
     const CAmount prevout_value{COIN};
     const CAmount spend_amount{COIN / 4};
     const agent::AllotmentSpendRequest request{
         .prevout = COutPoint{Txid::FromUint256(ArithToUint256(11)), 0},
         .prevout_value = prevout_value,
-        .destination = PKHash(destination_key.GetPubKey()),
+        .destination = PayeeDestination(),
         .spend_amount = spend_amount,
         .spent_today = COIN / 8,
         .prove = true,
@@ -3075,14 +3083,13 @@ BOOST_AUTO_TEST_CASE(agent_allotment_proof_stops_when_cancelled)
         Params().GenesisBlock().GetHash().ToString())};
     BOOST_REQUIRE_MESSAGE(context, util::ErrorString(context).original);
 
-    const CKey destination_key{GenerateRandomKey()};
     std::atomic<int> polls{0};
     auto signed_spend{agent::CreateSignedAllotmentSpend(
         *context,
         agent::AllotmentSpendRequest{
             .prevout = COutPoint{Txid::FromUint256(ArithToUint256(73)), 0},
             .prevout_value = COIN,
-            .destination = PKHash(destination_key.GetPubKey()),
+            .destination = PayeeDestination(),
             .spend_amount = COIN / 4,
             .spent_today = 0,
             .prove = true,
@@ -3122,13 +3129,12 @@ BOOST_AUTO_TEST_CASE(agent_allotment_proof_matches_anchor_derived_target)
         Params().GenesisBlock().GetHash().ToString())};
     BOOST_REQUIRE_MESSAGE(context, util::ErrorString(context).original);
 
-    const CKey destination_key{GenerateRandomKey()};
     auto signed_spend{agent::CreateSignedAllotmentSpend(
         *context,
         agent::AllotmentSpendRequest{
             .prevout = COutPoint{Txid::FromUint256(ArithToUint256(71)), 0},
             .prevout_value = COIN,
-            .destination = PKHash(destination_key.GetPubKey()),
+            .destination = PayeeDestination(),
             .spend_amount = COIN / 4,
             .spent_today = 0,
             .prove = true,
@@ -3167,13 +3173,12 @@ BOOST_AUTO_TEST_CASE(agent_allotment_proof_uses_header_sourced_congestion_at_thi
         Params().GenesisBlock().GetHash().ToString())};
     BOOST_REQUIRE_MESSAGE(context, util::ErrorString(context).original);
 
-    const CKey destination_key{GenerateRandomKey()};
     auto signed_spend{agent::CreateSignedAllotmentSpend(
         *context,
         agent::AllotmentSpendRequest{
             .prevout = COutPoint{Txid::FromUint256(ArithToUint256(72)), 0},
             .prevout_value = COIN,
-            .destination = PKHash(destination_key.GetPubKey()),
+            .destination = PayeeDestination(),
             .spend_amount = COIN / 4,
             .spent_today = 0,
             .prove = true,
@@ -3215,10 +3220,9 @@ BOOST_AUTO_TEST_CASE(agent_allotment_selects_bundle_outputs_and_signs_spend)
         Params().GenesisBlock().GetHash().ToString())};
     BOOST_REQUIRE_MESSAGE(context, util::ErrorString(context).original);
 
-    const CKey destination_key{GenerateRandomKey()};
     const CAmount spend_amount{COIN / 2};
     const agent::AllotmentBundleSpendRequest request{
-        .destination = PKHash(destination_key.GetPubKey()),
+        .destination = PayeeDestination(),
         .spend_amount = spend_amount,
         .spent_today = 0,
         .prove = true,
@@ -3267,9 +3271,8 @@ BOOST_AUTO_TEST_CASE(agent_allotment_refuses_a_spend_too_large_to_relay)
         Params().GenesisBlock().GetHash().ToString())};
     BOOST_REQUIRE_MESSAGE(context, util::ErrorString(context).original);
 
-    const CKey destination_key{GenerateRandomKey()};
     const agent::AllotmentBundleSpendRequest request{
-        .destination = PKHash(destination_key.GetPubKey()),
+        .destination = PayeeDestination(),
         .spend_amount = 60 * (COIN / 100),
         .spent_today = 0,
         .prove = false,
@@ -3297,11 +3300,10 @@ BOOST_AUTO_TEST_CASE(agent_allotment_rejects_insufficient_bundle_outputs)
         Params().GenesisBlock().GetHash().ToString())};
     BOOST_REQUIRE_MESSAGE(context, util::ErrorString(context).original);
 
-    const CKey destination_key{GenerateRandomKey()};
     auto signed_spend{agent::CreateSignedAllotmentSpendFromBundleOutputs(
         *context,
         agent::AllotmentBundleSpendRequest{
-            .destination = PKHash(destination_key.GetPubKey()),
+            .destination = PayeeDestination(),
             .spend_amount = COIN / 2,
             .spent_today = 0,
             .prove = false,
@@ -3321,11 +3323,10 @@ BOOST_AUTO_TEST_CASE(agent_allotment_signing_rejects_policy_denied_spend)
         Params().GenesisBlock().GetHash().ToString())};
     BOOST_REQUIRE_MESSAGE(context, util::ErrorString(context).original);
 
-    const CKey destination_key{GenerateRandomKey()};
     const agent::AllotmentSpendRequest request{
         .prevout = COutPoint{Txid::FromUint256(ArithToUint256(12)), 0},
         .prevout_value = COIN,
-        .destination = PKHash(destination_key.GetPubKey()),
+        .destination = PayeeDestination(),
         .spend_amount = COIN / 2,
         .spent_today = 0,
         .prove = false,
@@ -3339,12 +3340,12 @@ BOOST_AUTO_TEST_CASE(agent_allotment_signing_rejects_policy_denied_spend)
 BOOST_AUTO_TEST_CASE(agent_allotment_import_rejects_non_slh_descriptor)
 {
     const SLHDSAKey key{GenerateAgentKey()};
-    const auto xonly{HexStr(XOnlyPubKey(GenerateRandomKey().GetPubKey()))};
+    const auto xonly{HexStr(Span{GenerateRandomKey().GetPubKey()}.subspan(1, 32))};
     // Anything but the public slh(A) form: Taproot, the retired co-sign shape, and slh() with A's
     // private seed in it.
     for (const auto& body : {strprintf("tr(%s)", xonly),
-                             strprintf("tr(%s,multi_a(2,%s,%s))", xonly, HexStr(XOnlyPubKey(GenerateRandomKey().GetPubKey())),
-                                       HexStr(XOnlyPubKey(GenerateRandomKey().GetPubKey()))),
+                             strprintf("tr(%s,multi_a(2,%s,%s))", xonly, HexStr(Span{GenerateRandomKey().GetPubKey()}.subspan(1, 32)),
+                                       HexStr(Span{GenerateRandomKey().GetPubKey()}.subspan(1, 32))),
                              strprintf("slh(%s)", AgentSecret(key))}) {
         UniValue bundle;
         BOOST_REQUIRE(bundle.read(AgentAllotmentBundleJson(key)));
@@ -3369,7 +3370,7 @@ BOOST_AUTO_TEST_CASE(agent_allotment_proof_prices_the_signed_size)
     BOOST_REQUIRE_MESSAGE(context, util::ErrorString(context).original);
     auto spend{agent::CreateSignedAllotmentSpend(*context, {
         .prevout = COutPoint{Txid::FromUint256(ArithToUint256(74)), 0},
-        .prevout_value = COIN, .destination = PKHash(GenerateRandomKey().GetPubKey()),
+        .prevout_value = COIN, .destination = PayeeDestination(),
         .spend_amount = COIN / 4, .prove = true, .anchor = &chain.Tip()}, consensus)};
     BOOST_REQUIRE_MESSAGE(spend, util::ErrorString(spend).original);
     CheckAgentSigned(*spend, key);
@@ -3555,11 +3556,10 @@ BOOST_AUTO_TEST_CASE(apply_payment_receipts_drops_spent_bundle_outputs)
     BOOST_CHECK_EQUAL(context->bundle.funding_outputs[0].vout, 1U);
     BOOST_CHECK_EQUAL(context->bundle.policy_request.funding_available, change.amount);
 
-    const CKey destination_key{GenerateRandomKey()};
     auto signed_spend{agent::CreateSignedAllotmentSpendFromBundleOutputs(
         *context,
         agent::AllotmentBundleSpendRequest{
-            .destination = PKHash(destination_key.GetPubKey()),
+            .destination = PayeeDestination(),
             .spend_amount = COIN / 4,
             .spent_today = 0,
             .prove = false,
@@ -3606,11 +3606,10 @@ BOOST_AUTO_TEST_CASE(apply_payment_receipts_without_spent_filter_keeps_dead_outp
     BOOST_REQUIRE(agent::ApplyPaymentReceiptsToBundle(context->bundle, {change_receipt}, {}));
     BOOST_REQUIRE_EQUAL(context->bundle.funding_outputs.size(), 2U);
 
-    const CKey destination_key{GenerateRandomKey()};
     auto signed_spend{agent::CreateSignedAllotmentSpendFromBundleOutputs(
         *context,
         agent::AllotmentBundleSpendRequest{
-            .destination = PKHash(destination_key.GetPubKey()),
+            .destination = PayeeDestination(),
             .spend_amount = COIN / 4,
             .spent_today = 0,
             .prove = false,
@@ -4000,7 +3999,7 @@ BOOST_AUTO_TEST_CASE(agent_allotment_passes_the_target_as_the_accept_predicate)
     const agent::AllotmentSpendRequest request{
         .prevout = COutPoint{Txid::FromUint256(ArithToUint256(92)), 0},
         .prevout_value = COIN,
-        .destination = PKHash(GenerateRandomKey().GetPubKey()),
+        .destination = PayeeDestination(),
         .spend_amount = COIN / 4,
         .spent_today = 0,
         .prove = true,
@@ -4143,13 +4142,12 @@ BOOST_AUTO_TEST_CASE(agent_allotment_e28_spend_without_opt_in_names_the_missing_
         Params().GenesisBlock().GetHash().ToString())};
     BOOST_REQUIRE_MESSAGE(context, util::ErrorString(context).original);
 
-    const CKey destination_key{GenerateRandomKey()};
     auto signed_spend{agent::CreateSignedAllotmentSpend(
         *context,
         agent::AllotmentSpendRequest{
             .prevout = COutPoint{Txid::FromUint256(ArithToUint256(91)), 0},
             .prevout_value = COIN,
-            .destination = PKHash(destination_key.GetPubKey()),
+            .destination = PayeeDestination(),
             .spend_amount = COIN / 4,
             .spent_today = 0,
             .prove = true,

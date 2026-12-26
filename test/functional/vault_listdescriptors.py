@@ -45,20 +45,17 @@ class ListDescriptorsTest(QuicksilverTestFramework):
         node.createvault(vault_name='w3')
         result = node.get_vault_rpc('w3').listdescriptors()
         assert_equal("w3", result['vault_name'])
-        # pkh(), wpkh() and slh() (F-724), external and internal; no tr() in a new vault (D5)
-        assert_equal(6, len(result['descriptors']))
-        assert_equal(6, len([d for d in result['descriptors'] if d['active']]))
-        assert_equal(3, len([d for d in result['descriptors'] if d['internal']]))
+        # slh() only (F-726), external and internal; no tr() in a new vault (D5)
+        assert_equal(2, len(result['descriptors']))
+        assert_equal(2, len([d for d in result['descriptors'] if d['active']]))
+        assert_equal(1, len([d for d in result['descriptors'] if d['internal']]))
         assert_equal(2, len([d for d in result['descriptors'] if d['desc'].startswith('slh(')]))
         assert not any(d['desc'].startswith('tr(') for d in result['descriptors'])
         for item in result['descriptors']:
             assert item['desc'] != ''
             assert item['next_index'] == 0
-            if item['desc'].startswith('slh('):
-                # Before the post-quantum fork an slh() descriptor derives no key: an empty range.
-                assert_equal(item['range'], [0, -1])
-            else:
-                assert_equal(item['range'], [0, 0])
+            # An slh() descriptor derives its look-ahead: min(-keypool, 20) = 1 key with the harness's keypool=1.
+            assert_equal(item['range'], [0, 0])
             assert item['timestamp'] is not None
 
         self.log.info('Test that descriptor strings are returned in lexicographically sorted order.')
@@ -118,18 +115,18 @@ class ListDescriptorsTest(QuicksilverTestFramework):
         }])
         assert_raises_rpc_error(-4, 'Can\'t get descriptor string', tracking_vault.listdescriptors, True)
 
-        self.log.info('Test non-active non-range combo descriptor')
+        self.log.info('Test non-active non-range pkh descriptor')  # F-726: was combo(), which is gone
         node.createvault(vault_name='w4', blank=True)
         vault = node.get_vault_rpc('w4')
         vault.importdescriptors([{
-            'desc': descsum_create('combo(' + node.get_deterministic_priv_key().key + ')'),
+            'desc': descsum_create('pkh(' + node.get_deterministic_priv_key().key + ')'),
             'timestamp': TIME_GENESIS_BLOCK,
         }])
         expected = {
             'vault_name': 'w4',
             'descriptors': [
                 {'active': False,
-                 'desc': 'combo(0227d85ba011276cf25b51df6a188b75e604b38770a462b2d0e9fb2fc839ef5d3f)#np574htj',
+                 'desc': 'pkh(0227d85ba011276cf25b51df6a188b75e604b38770a462b2d0e9fb2fc839ef5d3f)#pqkvfxdn',
                  'timestamp': TIME_GENESIS_BLOCK},
             ]
         }

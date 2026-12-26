@@ -8,7 +8,6 @@
 #include <consensus/tx_verify.h>
 #include <node/psqt.h>
 #include <policy/policy.h>
-#include <policy/settings.h>
 #include <tinyformat.h>
 
 #include <numeric>
@@ -70,12 +69,11 @@ PSQTAnalysis AnalyzePSQT(PartiallySignedQuicksilverTransaction psqtx)
             // Things are missing
             if (!complete) {
                 input_analysis.missing_pubkeys = outdata.missing_pubkeys;
-                input_analysis.missing_redeem_script = outdata.missing_redeem_script;
-                input_analysis.missing_witness_script = outdata.missing_witness_script;
                 input_analysis.missing_sigs = outdata.missing_sigs;
+                input_analysis.missing_slhdsa_sigs = outdata.missing_slhdsa_sigs;
 
                 // If we are only missing signatures and nothing else, then next is signer
-                if (outdata.missing_pubkeys.empty() && outdata.missing_redeem_script.IsNull() && outdata.missing_witness_script.IsNull() && !outdata.missing_sigs.empty()) {
+                if (outdata.missing_pubkeys.empty() && (!outdata.missing_sigs.empty() || !outdata.missing_slhdsa_sigs.empty())) {
                     input_analysis.next = PSQTRole::SIGNER;
                 } else {
                     input_analysis.next = PSQTRole::UPDATER;
@@ -121,8 +119,6 @@ PSQTAnalysis AnalyzePSQT(PartiallySignedQuicksilverTransaction psqtx)
 
         // Estimate the size
         CMutableTransaction mtx(*psqtx.tx);
-        CCoinsView view_dummy;
-        CCoinsViewCache view(&view_dummy);
         bool success = true;
 
         for (unsigned int i = 0; i < psqtx.tx->vin.size(); ++i) {
@@ -135,16 +131,12 @@ PSQTAnalysis AnalyzePSQT(PartiallySignedQuicksilverTransaction psqtx)
             } else {
                 mtx.vin[i].scriptSig = input.final_script_sig;
                 mtx.vin[i].scriptWitness = input.final_script_witness;
-                newcoin.nHeight = 1;
-                view.AddCoin(psqtx.tx->vin[i].prevout, std::move(newcoin), true);
             }
         }
 
         if (success) {
             CTransaction ctx = CTransaction(mtx);
-            // F-724: a witness v2 input counts one sigop once SCRIPT_VERIFY_PQ applies. The estimate has no
-            // height, so it counts as if the rules apply: an upper bound, and exact once they do.
-            size_t size(GetVirtualTransactionSize(ctx, GetTransactionSigOpCost(ctx, view, STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_PQ), ::nBytesPerSigOp));
+            size_t size(GetVirtualTransactionSize(ctx));
             result.estimated_vsize = size;
         }
 

@@ -9,25 +9,19 @@ import unittest
 from test_framework.script import (
     CScript,
     OP_0,
-    OP_1,
     OP_15,
     OP_16,
     OP_CHECKMULTISIG,
     OP_CHECKSIG,
     OP_DUP,
-    OP_EQUAL,
     OP_EQUALVERIFY,
     OP_HASH160,
     OP_RETURN,
     hash160,
-    sha256,
 )
 
 # Maximum number of potentially executed legacy signature operations in validating a transaction.
 MAX_STD_LEGACY_SIGOPS = 2_500
-
-# Maximum number of sigops per standard P2SH redeemScript.
-MAX_STD_P2SH_SIGOPS = 15
 
 # To prevent a "tx-size-small" policy rule error, a transaction has to have a
 # non-witness size of at least 65 bytes (MIN_STANDARD_TX_NONWITNESS_SIZE in
@@ -50,7 +44,6 @@ assert MIN_PADDING == 5
 DUMMY_MIN_OP_RETURN_SCRIPT = CScript([OP_RETURN] + ([OP_0] * (MIN_PADDING - 1)))
 assert len(DUMMY_MIN_OP_RETURN_SCRIPT) == MIN_PADDING
 
-PAY_TO_ANCHOR = CScript([OP_1, bytes.fromhex("4e73")])
 
 def key_to_p2pk_script(key):
     key = check_key(key)
@@ -71,19 +64,9 @@ def keyhash_to_p2pkh_script(hash):
     return CScript([OP_DUP, OP_HASH160, hash, OP_EQUALVERIFY, OP_CHECKSIG])
 
 
-def scripthash_to_p2sh_script(hash):
-    assert len(hash) == 20
-    return CScript([OP_HASH160, hash, OP_EQUAL])
-
-
 def key_to_p2pkh_script(key):
     key = check_key(key)
     return keyhash_to_p2pkh_script(hash160(key))
-
-
-def script_to_p2sh_script(script):
-    script = check_script(script)
-    return scripthash_to_p2sh_script(hash160(script))
 
 
 def program_to_witness_script(version, program):
@@ -95,19 +78,9 @@ def program_to_witness_script(version, program):
     return CScript([version, program])
 
 
-def script_to_p2wsh_script(script):
-    script = check_script(script)
-    return program_to_witness_script(0, sha256(script))
-
-
 def key_to_p2wpkh_script(key):
     key = check_key(key)
     return program_to_witness_script(0, hash160(key))
-
-
-def output_key_to_p2tr_script(key):
-    assert len(key) == 32
-    return program_to_witness_script(1, key)
 
 
 def check_key(key):
@@ -115,14 +88,6 @@ def check_key(key):
         key = bytes.fromhex(key)  # Assuming this is hex string
     if isinstance(key, bytes) and (len(key) == 33 or len(key) == 65):
         return key
-    assert False
-
-
-def check_script(script):
-    if isinstance(script, str):
-        script = bytes.fromhex(script)  # Assuming this is hex string
-    if isinstance(script, bytes) or isinstance(script, CScript):
-        return script
     assert False
 
 

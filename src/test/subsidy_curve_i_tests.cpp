@@ -8,6 +8,8 @@
 // cinnabar) from contrib/devtools/curve-i-vectors.py.
 
 #include <chainparams.h>
+#include <chainparamsbase.h>
+#include <common/args.h>
 #include <consensus/amount.h>
 #include <consensus/params.h>
 #include <test/util/setup_common.h>
@@ -20,6 +22,7 @@
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <string>
 
 namespace {
 struct SubsidyVector {
@@ -175,13 +178,22 @@ BOOST_FIXTURE_TEST_SUITE(subsidy_curve_i_tests, BasicTestingSetup)
 
 BOOST_AUTO_TEST_CASE(fork_off_by_default)
 {
-    // Main's fork height is set (main_vectors); publictest and sandbox never fork unless a test sets it.
+    // Main's fork height is set (main_vectors); publictest and sandbox fork at block 1 (F-726).
+    // Sandbox's fork is off only when -testactivationheight=pqfork@never asks for it.
     for (const auto chain : {ChainType::PUBLIC_TEST, ChainType::SANDBOX}) {
         const auto params{CreateChainParams(*m_node.args, chain)};
         const auto& c{params->GetConsensus()};
-        BOOST_CHECK_EQUAL(c.nPQForkHeight, std::numeric_limits<int>::max());
+        BOOST_CHECK_EQUAL(c.nPQForkHeight, 1);
         BOOST_CHECK_EQUAL(c.nForkSubsidy, 5 * COIN);
     }
+    ArgsManager args;
+    SetupChainParamsBaseOptions(args);
+    const char* argv[]{"test", "-testactivationheight=pqfork@never"};
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(args.ParseParameters(std::size(argv), argv, error), error);
+    const auto off{CreateChainParams(args, ChainType::SANDBOX)};
+    BOOST_CHECK_EQUAL(off->GetConsensus().nPQForkHeight, std::numeric_limits<int>::max());
+    BOOST_CHECK_EQUAL(off->GetConsensus().nForkSubsidy, 5 * COIN);
 }
 
 BOOST_AUTO_TEST_CASE(main_vectors)

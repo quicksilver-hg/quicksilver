@@ -11,4 +11,3 @@ This documentation is not an exhaustive list of all policy rules.
 
 - [Relay Pool Limits](relaypool-limits.md)
 - [Relay Pool Replacements](relaypool-replacements.md)
-- [Packages](packages.md)

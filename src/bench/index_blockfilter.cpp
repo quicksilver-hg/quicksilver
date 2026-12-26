@@ -3,7 +3,6 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or https://www.opensource.org/licenses/mit-license.php.
 
-#include <addresstype.h>
 #include <bench/bench.h>
 #include <blockfilter.h>
 #include <chain.h>
@@ -12,13 +11,12 @@
 #include <interfaces/chain.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
-#include <pubkey.h>
 #include <script/script.h>
 #include <span.h>
 #include <sync.h>
+#include <test/util/pq.h>
 #include <test/util/setup_common.h>
 #include <uint256.h>
-#include <util/strencodings.h>
 #include <util/time.h>
 #include <validation.h>
 
@@ -26,7 +24,6 @@
 #include <memory>
 #include <vector>
 
-using namespace util::hex_literals;
 
 // Very simple block filter index sync benchmark, only using coinbase outputs.
 static void BlockFilterIndexSync(benchmark::Bench& bench)
@@ -35,8 +32,8 @@ static void BlockFilterIndexSync(benchmark::Bench& bench)
 
     // Create more blocks
     int CHAIN_SIZE = 600;
-    CPubKey pubkey{"02ed26169896db86ced4cbb7b3ecef9859b5952825adbeab998fb5b307e54949c9"_hex_u8};
-    CScript script = GetScriptForDestination(WitnessV0KeyHash(pubkey));
+    // Outputs are witness v2 or OP_RETURN from the post-quantum fork (D8): the coinbases pay witness v2.
+    CScript script = pq_test::V2Script(test_setup->coinbasePQKey);
     std::vector<CMutableTransaction> noTxns;
     for (int i = 0; i < CHAIN_SIZE - 100; i++) {
         test_setup->CreateAndProcessBlock(noTxns, script);

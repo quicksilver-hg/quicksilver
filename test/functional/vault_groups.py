@@ -5,7 +5,12 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Test vault group functionality."""
 
-from test_framework.blocktools import COINBASE_MATURITY
+from decimal import Decimal
+
+from test_framework.blocktools import (
+    COINBASE_MATURITY,
+    MAX_STANDARD_TX_WEIGHT,
+)
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.messages import (
     tx_from_hex,
@@ -13,7 +18,9 @@ from test_framework.messages import (
 from test_framework.util import (
     assert_approx,
     assert_equal,
+    assert_greater_than_or_equal,
 )
+from test_framework.vault_util import aps_group_max_slhdsa_coins
 
 
 class VaultGroupTest(QuicksilverTestFramework):
@@ -25,10 +32,13 @@ class VaultGroupTest(QuicksilverTestFramework):
         self.num_nodes = 3
         # whitelist peers to speed up tx relay / relaypool sync
         self.noban_tx_relay = True
+        # F-726: witness v2 spends of tens of inputs are ~100 kvB, and the 2,000-output fills are
+        # large too; the transaction work they owe grows with size, so skip the real Cuckatoo
+        # cycles (the proof-hash target is still checked).
         self.extra_args = [
-            [],
-            [],
-            ["-avoidpartialspends"],
+            ["-txpownocycle=1"],
+            ["-txpownocycle=1"],
+            ["-txpownocycle=1", "-avoidpartialspends"],
         ]
 
         self.rpc_timeout = 480
@@ -38,8 +48,9 @@ class VaultGroupTest(QuicksilverTestFramework):
 
     def run_test(self):
         self.log.info("Setting up")
-        # Mine some coins
-        self.generate(self.nodes[0], COINBASE_MATURITY + 1)
+        # Mine some coins: twenty mature coinbases, as a Curve I coinbase is at most 5 Hg and the
+        # test sends about 50 Hg (9 Hg here, then 5 x 8 Hg for the 10,000 outputs below).
+        self.generate(self.nodes[0], COINBASE_MATURITY + 20)
 
         # Get some addresses from the two nodes
         addr1 = [self.nodes[1].getnewaddress() for _ in range(3)]
@@ -111,11 +122,18 @@ class VaultGroupTest(QuicksilverTestFramework):
             self.nodes[0].sendrawtransaction(signed_tx['hex'])
             self.generate(self.nodes[0], 1)
 
-        # Check that we can create a transaction that only requires ~100 of our
+        # Check that we can create a transaction that only requires one group of our
         # utxos, without pulling in all outputs and creating a transaction that
         # is way too big.
-        self.log.info("Test creating txn that only requires ~100 of our UTXOs without pulling in all outputs")
-        assert self.nodes[2].sendtoaddress(address=addr2[0], amount=0.4)
+        # Changed by F-735: group closes on weight. A group of these witness v2 coins holds the
+        # coins one transaction with change has room for (49), not OUTPUT_GROUP_MAX_ENTRIES (100),
+        # so the send is one full group's value, 49 x 0.004, where it was 100 x 0.004 = 0.4.
+        group_coins = aps_group_max_slhdsa_coins()
+        self.log.info(f"Test creating txn that only requires {group_coins} of our UTXOs without pulling in all outputs")
+        txid = self.nodes[2].sendtoaddress(address=addr2[0], amount=group_coins * Decimal("0.004"))
+        tx = self.nodes[2].gettransaction(txid=txid, verbose=True)["decoded"]
+        assert_equal(len(tx["vin"]), group_coins)
+        assert_greater_than_or_equal(MAX_STANDARD_TX_WEIGHT, tx["weight"])
 
 
 if __name__ == '__main__':

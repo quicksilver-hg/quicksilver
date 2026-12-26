@@ -34,7 +34,6 @@ from test_framework.messages import (
 from test_framework.blocktools import create_tx_with_script, MAX_BLOCK_SIGOPS
 from test_framework.script import (
     CScript,
-    OP_0,
     OP_2DIV,
     OP_2MUL,
     OP_AND,
@@ -47,13 +46,18 @@ from test_framework.script import (
     OP_MOD,
     OP_MUL,
     OP_OR,
+    OP_RETURN,
     OP_RIGHT,
     OP_RSHIFT,
     OP_SUBSTR,
     OP_XOR,
 )
-from test_framework.script_util import script_to_p2sh_script
-basic_p2sh = script_to_p2sh_script(CScript([OP_0]))
+from test_framework.address import ADDRESS_SHG1_V2_UNSPENDABLE, address_to_scriptpubkey
+# The output the templates pay: a witness v2 script, as from the post-quantum fork a block and
+# the relay pool take only witness v2 and OP_RETURN outputs (D8, F-726). It was a P2SH script,
+# which ConnectBlock now refuses (bad-txns-output-not-pq) before the input checks the
+# templates are about.
+basic_v2 = address_to_scriptpubkey(ADDRESS_SHG1_V2_UNSPENDABLE)
 
 class BadTxTemplate:
     """Allows simple construction of a certain kind of invalid tx. Base class to be subclassed."""
@@ -121,7 +125,7 @@ class BadInputOutpointIndex(BadTxTemplate):
 
         tx = CTransaction()
         tx.vin.append(CTxIn(COutPoint(self.spend_tx.sha256, bad_idx), b"", SEQUENCE_FINAL))
-        tx.vout.append(CTxOut(0, basic_p2sh))
+        tx.vout.append(CTxOut(0, basic_v2))
         tx.calc_sha256()
         return tx
 
@@ -134,7 +138,7 @@ class DuplicateInput(BadTxTemplate):
         tx = CTransaction()
         tx.vin.append(self.valid_txin)
         tx.vin.append(self.valid_txin)
-        tx.vout.append(CTxOut(1, basic_p2sh))
+        tx.vout.append(CTxOut(1, basic_v2))
         tx.calc_sha256()
         return tx
 
@@ -147,7 +151,7 @@ class PrevoutNullInput(BadTxTemplate):
         tx = CTransaction()
         tx.vin.append(self.valid_txin)
         tx.vin.append(CTxIn(COutPoint(hash=0, n=0xffffffff)))
-        tx.vout.append(CTxOut(1, basic_p2sh))
+        tx.vout.append(CTxOut(1, basic_v2))
         tx.calc_sha256()
         return tx
 
@@ -160,7 +164,7 @@ class NonexistentInput(BadTxTemplate):
         tx = CTransaction()
         tx.vin.append(CTxIn(COutPoint(self.spend_tx.sha256 + 1, 0), b"", SEQUENCE_FINAL))
         tx.vin.append(self.valid_txin)
-        tx.vout.append(CTxOut(1, basic_p2sh))
+        tx.vout.append(CTxOut(1, basic_v2))
         tx.calc_sha256()
         return tx
 
@@ -171,7 +175,7 @@ class SpendTooMuch(BadTxTemplate):
 
     def get_tx(self):
         return create_tx_with_script(
-            self.spend_tx, 0, output_script=basic_p2sh, amount=(self.spend_avail + 1))
+            self.spend_tx, 0, output_script=basic_v2, amount=(self.spend_avail + 1))
 
 
 class CreateNegative(BadTxTemplate):
@@ -209,7 +213,7 @@ class InvalidOPIFConstruction(BadTxTemplate):
     def get_tx(self):
         return create_tx_with_script(
             self.spend_tx, 0, script_sig=b'\x64' * 35,
-            amount=self.spend_avail)
+            amount=self.spend_avail, output_script=basic_v2)
 
 
 class TooManySigops(BadTxTemplate):
@@ -218,7 +222,10 @@ class TooManySigops(BadTxTemplate):
     expect_disconnect = False
 
     def get_tx(self):
-        lotsa_checksigs = CScript([OP_CHECKSIG] * (MAX_BLOCK_SIGOPS))
+        # The checksigs follow an OP_RETURN (they were a bare output script): from the post-quantum
+        # fork an output is witness v2 or begins with OP_RETURN (D8, F-726), and the legacy sigop
+        # count still counts every OP_CHECKSIG of an output script.
+        lotsa_checksigs = CScript([OP_RETURN] + [OP_CHECKSIG] * (MAX_BLOCK_SIGOPS))
         return create_tx_with_script(
             self.spend_tx, 0,
             output_script=lotsa_checksigs,
@@ -231,7 +238,7 @@ def getDisabledOpcodeTemplate(opcode):
         vin = self.valid_txin
         vin.scriptSig = CScript([opcode])
         tx.vin.append(vin)
-        tx.vout.append(CTxOut(self.spend_avail, basic_p2sh))
+        tx.vout.append(CTxOut(self.spend_avail, basic_v2))
         tx.calc_sha256()
         return tx
 
@@ -251,7 +258,7 @@ class NonStandardAndInvalid(BadTxTemplate):
     def get_tx(self):
         return create_tx_with_script(
             self.spend_tx, 0, script_sig=b'\x00' * 3 + b'\xab\x6a',
-            amount=self.spend_avail)
+            amount=self.spend_avail, output_script=basic_v2)
 
 # Disabled opcode tx templates (CVE-2010-5137)
 DisabledOpcodeTemplates = [getDisabledOpcodeTemplate(opcode) for opcode in [

@@ -52,18 +52,12 @@ from test_framework.p2p import (
     P2PInterface,
     p2p_lock,
 )
-from test_framework.script import (
-    CScript,
-    OP_DROP,
-    OP_TRUE,
-)
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.txpow import prove_tx_pow
 from test_framework.util import (
     assert_equal,
-    softfork_active,
 )
-from test_framework.vault import MiniVault
+from test_framework.vault import MiniVault, MiniVaultMode
 
 
 # TestP2PConn: A peer we use to send messages to quicksilver-daemon, and store responses.
@@ -154,17 +148,24 @@ class CompactBlocksTest(QuicksilverTestFramework):
         ]]
         self.utxos = []
 
-    def build_block_on_tip(self, node):
+    def build_block_on_tip(self, node, coinbase_spk=None):
         block = create_block(tmpl=node.getblocktemplate(NORMAL_GBT_REQUEST_PARAMS))
+        if coinbase_spk is not None:
+            block.vtx[0].vout[0].scriptPubKey = coinbase_spk
+            block.vtx[0].rehash()
+            block.hashMerkleRoot = block.calc_merkle_root()
         # The template's own "congestion" describes the template's transaction set; this
         # block carries only a coinbase, so derive from the parent instead.
         rederive_block_congestion(block, node)
         block.solve()
         return block
 
-    # Create 10 more anyone-can-spend utxo's for testing.
+    # Create 10 more utxo's for testing. F-726: they pay the test's witness v2 key (they were
+    # anyone-can-spend): from block 1 every output is witness v2 or OP_RETURN (D8). Every spend of
+    # one is signed by the node for that key (SIGHASH NONE|ANYONECANPAY, which leaves the outputs
+    # and the PoW tail out) and so carries a witness.
     def make_utxos(self):
-        block = self.build_block_on_tip(self.nodes[0])
+        block = self.build_block_on_tip(self.nodes[0], coinbase_spk=self.v2_spk)
         self.segwit_node.send_and_ping(msg_no_witness_block(block))
         assert int(self.nodes[0].getbestblockhash(), 16) == block.sha256
         self.generate(self.vault, COINBASE_MATURITY)
@@ -175,15 +176,16 @@ class CompactBlocksTest(QuicksilverTestFramework):
         tx.vin.append(CTxIn(COutPoint(block.vtx[0].sha256, 0), b''))
         for i in range(10):
             value = out_value if i < 9 else total_value - out_value * 9
-            tx.vout.append(CTxOut(value, CScript([OP_TRUE])))
+            tx.vout.append(CTxOut(value, self.v2_spk))
+        self.signer.sign_tx(tx, spend_values=[total_value])
         prove_tx_pow(tx, anchor_height=self.nodes[0].getblockcount())
 
         block2 = self.build_block_on_tip(self.nodes[0])
         block2.vtx.append(tx)
-        block2.hashMerkleRoot = block2.calc_merkle_root()
+        add_witness_commitment(block2)
         rederive_block_congestion(block2, self.nodes[0])
         block2.solve()
-        self.segwit_node.send_and_ping(msg_no_witness_block(block2))
+        self.segwit_node.send_and_ping(msg_block(block2))
         assert_equal(int(self.nodes[0].getbestblockhash(), 16), block2.sha256)
         self.utxos.extend([[tx.sha256, i, tx.vout[i].nValue] for i in range(10)])
 
@@ -432,12 +434,14 @@ class CompactBlocksTest(QuicksilverTestFramework):
         for _ in range(num_transactions):
             tx = CTransaction()
             tx.vin.append(CTxIn(COutPoint(utxo[0], utxo[1]), b''))
-            tx.vout.append(CTxOut(utxo[2], CScript([OP_TRUE, OP_DROP] * 15 + [OP_TRUE])))
+            tx.vout.append(CTxOut(utxo[2], self.v2_spk))
+            self.signer.sign_tx(tx, spend_values=[utxo[2]])
             prove_tx_pow(tx, anchor_height=node.getblockcount())
             utxo = [tx.sha256, 0, tx.vout[0].nValue]
             block.vtx.append(tx)
 
-        block.hashMerkleRoot = block.calc_merkle_root()
+        # F-726: the spends carry a witness, so the block commits to it
+        add_witness_commitment(block)
         rederive_block_congestion(block, node)
         block.solve()
         return block
@@ -716,8 +720,7 @@ class CompactBlocksTest(QuicksilverTestFramework):
 
         [l.clear_block_announcement() for l in listeners]
 
-        # serialize without witness (this block has no witnesses anyway).
-        # TODO: repeat this test with witness tx's to a segwit node.
+        # F-726: serialized with its witnesses (its spends carry one; they had none)
         node.submitblock(block.serialize().hex())
 
         for l in listeners:
@@ -771,7 +774,8 @@ class CompactBlocksTest(QuicksilverTestFramework):
             block = self.build_block_with_transactions(node, utxo, 5)
 
             cmpct_block = HeaderAndShortIDs()
-            cmpct_block.initialize_from_block(block)
+            # F-726: with witnesses (the block's spends carry one, and its coinbase the witness nonce)
+            cmpct_block.initialize_from_block(block, use_witness=True)
             msg = msg_cmpctblock(cmpct_block.to_p2p())
             peer.send_and_ping(msg)
             with p2p_lock:
@@ -799,14 +803,16 @@ class CompactBlocksTest(QuicksilverTestFramework):
             delivery_peer.send_message(msg_tx(tx))
         delivery_peer.sync_with_ping()
 
+        # F-726: a wrong witness nonce (the coinbase had no witness, and a nonce made it invalid; it now
+        # carries the nonce 0 of its witness commitment)
         cmpct_block.prefilled_txn[0].tx.wit.vtxinwit = [CTxInWitness()]
-        cmpct_block.prefilled_txn[0].tx.wit.vtxinwit[0].scriptWitness.stack = [ser_uint256(0)]
+        cmpct_block.prefilled_txn[0].tx.wit.vtxinwit[0].scriptWitness.stack = [ser_uint256(1)]
 
         cmpct_block.use_witness = True
         delivery_peer.send_and_ping(msg_cmpctblock(cmpct_block.to_p2p()))
         assert int(node.getbestblockhash(), 16) != block.sha256
 
-        msg = msg_no_witness_blocktxn()
+        msg = msg_blocktxn()  # F-726: with witnesses (was without: the spends had none)
         msg.block_transactions.blockhash = block.sha256
         msg.block_transactions.transactions = block.vtx[1:]
         stalling_peer.send_and_ping(msg)
@@ -852,7 +858,8 @@ class CompactBlocksTest(QuicksilverTestFramework):
             block = self.build_block_with_transactions(node, utxo, txn_count)
 
             cmpct_block = HeaderAndShortIDs()
-            cmpct_block.initialize_from_block(block)
+            # F-726: with witnesses (the block's spends carry one, and its coinbase the witness nonce)
+            cmpct_block.initialize_from_block(block, use_witness=True)
             msg = msg_cmpctblock(cmpct_block.to_p2p())
             peer.send_and_ping(msg)
             with p2p_lock:
@@ -913,6 +920,9 @@ class CompactBlocksTest(QuicksilverTestFramework):
 
     def run_test(self):
         self.vault = MiniVault(self.nodes[0])
+        # The key of the test's own coins (make_utxos), apart from the MiniVault's self-transfers
+        self.signer = MiniVault(self.nodes[0], mode=MiniVaultMode.ADDRESS_SLHDSA, tag_name="p2p_compactblocks")
+        self.v2_spk = self.signer.get_output_script()
 
         # Setup the p2p connections
         self.segwit_node = self.nodes[0].add_p2p_connection(TestP2PConn())
@@ -922,8 +932,6 @@ class CompactBlocksTest(QuicksilverTestFramework):
 
         # We will need UTXOs to construct transactions in later tests.
         self.make_utxos()
-
-        assert softfork_active(self.nodes[0], "segwit")
 
         self.log.info("Testing SENDCMPCT p2p message... ")
         self.test_sendcmpct(self.segwit_node)

@@ -16,7 +16,6 @@
 #include <common/args.h>
 #include <common/messages.h>
 #include <common/settings.h>
-#include <common/signmessage.h>
 #include <common/system.h>
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
@@ -1409,10 +1408,6 @@ void CVault::blockConnected(const interfaces::BlockInfo& block)
     m_last_block_processed = block.hash;
     m_last_block_processed_time = block.data->GetBlockTime();
 
-    // F-724: the slh() descriptors keep no look-ahead before the post-quantum fork height. Make it
-    // when the next block is the first at that height, so payments to them are seen from the start.
-    if (block.height + 1 == Params().GetConsensus().nPQForkHeight) TopUpKeyPool();
-
     // No need to scan block if it was created before the vault birthday.
     // Uses chain max time and twice the grace period to adjust time for block time variability.
     if (block.chain_time_max < m_birth_time.load() - (TIMESTAMP_WINDOW * 2)) return;
@@ -1629,14 +1624,9 @@ bool CVault::IsHDEnabled() const
 bool CVault::CanGetAddresses(bool internal) const
 {
     LOCK(cs_vault);
-    if (m_spk_managers.empty()) return false;
-    for (OutputType t : OUTPUT_TYPES) {
-        auto spk_man = GetScriptPubKeyMan(t, internal);
-        if (spk_man && spk_man->CanGetAddresses(internal)) {
-            return true;
-        }
-    }
-    return false;
+    // Only slhdsa addresses are handed out (D8), so an active descriptor of another type does not count.
+    auto spk_man = GetScriptPubKeyMan(OutputType::SLHDSA, internal);
+    return spk_man && spk_man->CanGetAddresses(internal);
 }
 
 void CVault::SetVaultFlag(uint64_t flags)
@@ -2230,7 +2220,7 @@ bool CVault::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, 
     return false;
 }
 
-std::optional<PSQTError> CVault::FillPSQT(PartiallySignedQuicksilverTransaction& psqtx, bool& complete, int sighash_type, bool sign, bool bip32derivs, size_t* n_signed, bool finalize) const
+std::optional<PSQTError> CVault::FillPSQT(PartiallySignedQuicksilverTransaction& psqtx, bool& complete, int sighash_type, bool sign, size_t* n_signed, bool finalize) const
 {
     if (n_signed) {
         *n_signed = 0;
@@ -2273,7 +2263,7 @@ std::optional<PSQTError> CVault::FillPSQT(PartiallySignedQuicksilverTransaction&
     // Fill in information from ScriptPubKeyMans
     for (ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
         int n_signed_this_spkm = 0;
-        const auto error{spk_man->FillPSQT(psqtx, txdata, sighash_type, sign, bip32derivs, &n_signed_this_spkm, finalize)};
+        const auto error{spk_man->FillPSQT(psqtx, txdata, sighash_type, sign, &n_signed_this_spkm, finalize)};
         if (error) {
             return error;
         }
@@ -2294,71 +2284,29 @@ std::optional<PSQTError> CVault::FillPSQT(PartiallySignedQuicksilverTransaction&
     return {};
 }
 
-SigningResult CVault::SignMessage(const std::string& message, const PKHash& pkhash, std::string& str_sig) const
-{
-    SignatureData sigdata;
-    CScript script_pub_key = GetScriptForDestination(pkhash);
-    for (const auto& spk_man_pair : m_spk_managers) {
-        if (spk_man_pair.second->CanProvide(script_pub_key, sigdata)) {
-            LOCK(cs_vault); // DescriptorScriptPubKeyMan calls IsLocked which can lock cs_vault in a deadlocking order
-            return spk_man_pair.second->SignMessage(message, pkhash, str_sig);
-        }
-    }
-    return SigningResult::PRIVATE_KEY_NOT_AVAILABLE;
-}
-
 OutputType CVault::GetDefaultAddressType() const
 {
-    // D8: from the fork height slhdsa is the only type. The node may have started before the fork with
-    // another -addresstype, so the setting is ignored from then on rather than refused at startup.
-    if (IsPQActive()) {
-        if (m_address_type_explicit && m_default_address_type != OutputType::SLHDSA && !m_warned_address_type_ignored.exchange(true)) {
-            VaultLogPrintf("Warning: -addresstype=%s is ignored: only slhdsa addresses are used.", FormatOutputType(m_default_address_type));
-        }
-        return OutputType::SLHDSA;
-    }
-    return m_default_address_type;
+    // D8: slhdsa is the only type the vault makes, at every height (F-726).
+    return OutputType::SLHDSA;
 }
 
-bool CVault::IsPQActive() const
+bilingual_str OnlySLHDSAError()
 {
-    // A vault not yet attached to a chain (height -1) judges by the genesis block's successor.
-    LOCK(cs_vault);
-    return IsPQActiveAt(std::max(m_last_block_processed_height, -1) + 1, Params().GetConsensus());
-}
-
-bool CVault::IsSecpSunsetActive() const
-{
-    LOCK(cs_vault);
-    return std::max(m_last_block_processed_height, -1) + 1 >= Params().GetConsensus().nSecpSunsetHeight;
-}
-
-std::optional<bilingual_str> CVault::RefuseSLHDSABeforeFork() const
-{
-    if (IsPQActive()) return std::nullopt;
-    return strprintf(_("Error: slhdsa addresses cannot be used before the post-quantum fork height (%d)."), Params().GetConsensus().nPQForkHeight);
-}
-
-std::optional<bilingual_str> CVault::RefuseTypeFromFork(OutputType type) const
-{
-    if (type == OutputType::SLHDSA || !IsPQActive()) return std::nullopt;
     return _("Error: Only slhdsa addresses are accepted.");
 }
 
-std::optional<bilingual_str> CVault::RefuseBech32m(OutputType type) const
+std::optional<bilingual_str> CVault::RefuseType(OutputType type) const
 {
-    if (type != OutputType::BECH32M) return std::nullopt;
-    return _("Error: bech32m addresses cannot be created.");
+    if (type == OutputType::SLHDSA) return std::nullopt;
+    return OnlySLHDSAError();
 }
 
 std::optional<bilingual_str> CVault::RefuseOutput(const CScript& script) const
 {
-    const bool pq_active{IsPQActive()};
-    if (pq_active ? IsAllowedOutputFromPQFork(script) : IsAllowedOutputBeforePQFork(script)) return std::nullopt;
+    if (IsAllowedOutputFromPQFork(script)) return std::nullopt;
     CTxDestination dest;
     const std::string named{ExtractDestination(script, dest) ? EncodeDestination(dest) : "script " + HexStr(script)};
-    if (pq_active) return strprintf(_("Error: Only slhdsa addresses are accepted. %s is not one."), named);
-    return strprintf(_("Error: Only base58, bech32 and slhdsa addresses are accepted. %s is not one."), named);
+    return strprintf(_("Error: Only slhdsa addresses are accepted. %s is not one."), named);
 }
 
 std::optional<bilingual_str> CVault::RefuseDescriptorOutputs(ScriptPubKeyMan& spk_man, const OutputType type) const
@@ -2417,69 +2365,6 @@ bool CVault::MaybeAddSLHDSADescriptors()
     }
     VaultLogPrintf("slhdsa-upgrade added slh() descriptors elapsed_ms=%d", Ticks<std::chrono::milliseconds>(SteadyClock::now() - start));
     return true;
-}
-
-OutputType CVault::TransactionChangeType(const std::optional<OutputType>& change_type, const std::vector<CRecipient>& vecSend) const
-{
-    // D8: from the post-quantum fork height change is always slhdsa. A -changetype of another type,
-    // possibly set before the fork, is ignored with one warning in the log. A change type asked for
-    // in a single call is refused instead (BuildTransactionForProof).
-    if (IsPQActive()) {
-        if (m_default_change_type && *m_default_change_type != OutputType::SLHDSA && !m_warned_change_type_ignored.exchange(true)) {
-            VaultLogPrintf("Warning: -changetype=%s is ignored: change is always slhdsa.", FormatOutputType(*m_default_change_type));
-        }
-        return OutputType::SLHDSA;
-    }
-    // If -changetype is specified, always use that change type.
-    if (change_type) {
-        return *change_type;
-    }
-
-    // If the default address type is PKH, use PKH change.
-    if (GetDefaultAddressType() == OutputType::BASE58) {
-        return OutputType::BASE58;
-    }
-
-    // F-724: from the post-quantum fork height change goes to witness v2. After the secp256k1
-    // sunset nothing else can be spent, and an SLH-DSA key is safe to show on the chain.
-    if (IsPQActive() && GetScriptPubKeyMan(OutputType::SLHDSA, /*internal=*/true)) {
-        return OutputType::SLHDSA;
-    }
-
-    // Change never defaults to Taproot (D5): a Taproot output shows its key on the
-    // chain. A Taproot recipient is matched by P2WPKH change, which keeps the key
-    // behind a hash; only an explicit change type above can ask for Taproot.
-    bool any_wpkh_or_tr{false};
-    bool any_sh{false};
-    bool any_pkh{false};
-
-    for (const auto& recipient : vecSend) {
-        if (std::get_if<WitnessV1Taproot>(&recipient.dest) || std::get_if<WitnessV0KeyHash>(&recipient.dest)) {
-            any_wpkh_or_tr = true;
-        } else if (std::get_if<ScriptHash>(&recipient.dest)) {
-            any_sh = true;
-        } else if (std::get_if<PKHash>(&recipient.dest)) {
-            any_pkh = true;
-        }
-    }
-
-    const bool has_bech32_spkman(GetScriptPubKeyMan(OutputType::BECH32, /*internal=*/true));
-    if (has_bech32_spkman && any_wpkh_or_tr) {
-        // Currently wpkh is the only type supported by the BECH32 spkman
-        return OutputType::BECH32;
-    }
-    const bool has_legacy_spkman(GetScriptPubKeyMan(OutputType::BASE58, /*internal=*/true));
-    if (has_legacy_spkman && (any_pkh || any_sh)) {
-        // Base58 covers both key-hash and script-hash destinations.
-        return OutputType::BASE58;
-    }
-
-    if (has_bech32_spkman) {
-        return OutputType::BECH32;
-    }
-    // Never Taproot (F-677), even in a vault that holds a Taproot change descriptor.
-    // else use the default address type for change
-    return GetDefaultAddressType();
 }
 
 CommitTransactionResult CVault::CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::vector<std::pair<std::string, std::string>> orderForm)
@@ -2763,11 +2648,7 @@ bool CVault::TopUpKeyPool(unsigned int kpSize)
 util::Result<CTxDestination> CVault::GetNewDestination(const OutputType type, const std::string label)
 {
     LOCK(cs_vault);
-    if (type == OutputType::SLHDSA) {
-        if (auto refusal{RefuseSLHDSABeforeFork()}) return util::Error{*refusal};
-    }
-    if (auto refusal{RefuseTypeFromFork(type)}) return util::Error{*refusal};
-    if (auto refusal{RefuseBech32m(type)}) return util::Error{*refusal};
+    if (auto refusal{RefuseType(type)}) return util::Error{*refusal};
     auto spk_man = GetScriptPubKeyMan(type, /*internal=*/false);
     if (!spk_man) {
         return util::Error{strprintf(_("Error: No %s addresses available."), FormatOutputType(type))};
@@ -2801,11 +2682,7 @@ util::Result<CTxDestination> CVault::GetNewDestination(const OutputType type, co
 util::Result<CTxDestination> CVault::GetNewChangeDestination(const OutputType type)
 {
     LOCK(cs_vault);
-    if (type == OutputType::SLHDSA) {
-        if (auto refusal{RefuseSLHDSABeforeFork()}) return util::Error{*refusal};
-    }
-    if (auto refusal{RefuseTypeFromFork(type)}) return util::Error{*refusal};
-    if (auto refusal{RefuseBech32m(type)}) return util::Error{*refusal};
+    if (auto refusal{RefuseType(type)}) return util::Error{*refusal};
 
     ReserveDestination reservedest(this, type);
     auto op_dest = reservedest.GetReservedDestination(true);
@@ -3196,36 +3073,6 @@ std::shared_ptr<CVault> CVault::Create(VaultContext& context, const std::string&
         }
     }
 
-    if (!args.GetArg("-addresstype", "").empty()) {
-        std::optional<OutputType> parsed = ParseOutputType(args.GetArg("-addresstype", ""));
-        if (!parsed) {
-            error = strprintf(_("Unknown address type '%s'"), args.GetArg("-addresstype", ""));
-            return nullptr;
-        }
-        // F-677: the vault makes no bech32m addresses. The setting is ignored with a warning in the log
-        // rather than refused, like the post-quantum fork's own ignored settings (D8).
-        if (parsed == OutputType::BECH32M) {
-            vaultInstance->VaultLogPrintf("Warning: -addresstype=bech32m is ignored: bech32m addresses cannot be created.");
-        } else {
-            vaultInstance->m_default_address_type = parsed.value();
-            vaultInstance->m_address_type_explicit = true;
-        }
-    }
-
-    if (!args.GetArg("-changetype", "").empty()) {
-        std::optional<OutputType> parsed = ParseOutputType(args.GetArg("-changetype", ""));
-        if (!parsed) {
-            error = strprintf(_("Unknown change type '%s'"), args.GetArg("-changetype", ""));
-            return nullptr;
-        }
-        // F-677: no bech32m change; ignored with a warning in the log, as -addresstype=bech32m is.
-        if (parsed == OutputType::BECH32M) {
-            vaultInstance->VaultLogPrintf("Warning: -changetype=bech32m is ignored: bech32m addresses cannot be created.");
-        } else {
-            vaultInstance->m_default_change_type = parsed.value();
-        }
-    }
-
     vaultInstance->m_spend_zero_conf_change = args.GetBoolArg("-spendzeroconfchange", DEFAULT_SPEND_ZEROCONF_CHANGE);
 
     vaultInstance->VaultLogPrintf("loaded elapsed_ms=%d", Ticks<std::chrono::milliseconds>(SteadyClock::now() - start));
@@ -3337,9 +3184,9 @@ bool CVault::AttachChain(const std::shared_ptr<CVault>& vaultInstance, interface
         vaultInstance->m_last_block_processed_time = -1;
     }
 
-    // F-724: the slh() look-ahead is made only from the post-quantum fork height, and the vault learns
-    // the height only here. Make it before the startup rescan, so that rescan sees v2 payments.
-    if (vaultInstance->IsPQActive()) vaultInstance->TopUpKeyPool();
+    // A vault made by an earlier release may hold slh() descriptors with no look-ahead (it kept none
+    // below the post-quantum fork height). Make it before the startup rescan, so that rescan sees v2 payments.
+    vaultInstance->TopUpKeyPool();
 
     if (tip_height && *tip_height != rescan_height) {
         // No need to read and scan block if block was created before
@@ -3683,10 +3530,6 @@ util::Result<AgentAllotmentRecord> CVault::RecordAgentAllotmentSetup(const std::
     }
     if (!IsVaultFlagSet(VAULT_FLAG_DESCRIPTORS)) {
         return util::Error{_("This vault does not support agent allotment setup.")};
-    }
-    // Witness v2 outputs are non-standard until the post-quantum fork, and anyone could take them.
-    if (!IsPQActive()) {
-        return util::Error{strprintf(_("Agent allotments cannot be created before the post-quantum fork height (%d)."), Params().GetConsensus().nPQForkHeight)};
     }
 
     VaultBatch batch(GetDatabase());

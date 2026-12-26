@@ -512,9 +512,8 @@ RPCHelpMan listunspent()
                             {RPCResult::Type::STR_AMOUNT, "amount", "the transaction output amount in " + CURRENCY_UNIT},
                             {RPCResult::Type::NUM, "confirmations", "The number of confirmations"},
                             {RPCResult::Type::NUM, "ancestorcount", /*optional=*/true, "The number of in-relay-pool ancestor transactions, counting this one (only while the transaction is in the relay pool)"},
-                            {RPCResult::Type::NUM, "ancestorsize", /*optional=*/true, "The sum of the sigops-adjusted virtual sizes (vsize) of this transaction and its in-relay-pool ancestors (only while the transaction is in the relay pool)"},
-                            {RPCResult::Type::STR_HEX, "redeem_script", /*optional=*/true, "The redeem script, if the output script is P2SH and the vault knows the script"},
-                            {RPCResult::Type::STR, "witness_script", /*optional=*/true, "The witness script, if the output script is P2WSH and the vault knows the script"},
+                            {RPCResult::Type::NUM, "ancestorsize", /*optional=*/true, "The sum of the virtual sizes (vsize) of this transaction and its in-relay-pool ancestors (only while the transaction is in the relay pool)"},
+                            {RPCResult::Type::BOOL, "spendable", "Whether this output can be spent: only slhdsa coins can be spent"},
                             {RPCResult::Type::BOOL, "solvable", "Whether we know how to spend this output, ignoring the lack of keys"},
                             {RPCResult::Type::BOOL, "reused", /*optional=*/true, "(only present if avoid_reuse is set) Whether this output is reused/dirty (sent to an address that was previously spent from)"},
                             {RPCResult::Type::STR, "desc", /*optional=*/true, "(only when solvable) A descriptor for spending this output"},
@@ -628,6 +627,8 @@ RPCHelpMan listunspent()
         cctl.m_min_depth = nMinDepth;
         cctl.m_max_depth = nMaxDepth;
         cctl.m_include_unsafe_inputs = include_unsafe;
+        // A secp256k1 coin is listed, marked as not spendable (D8).
+        filter_coins.include_unspendable = true;
         LOCK(pvault->cs_vault);
         vecOutputs = AvailableCoins(*pvault, &cctl, filter_coins).All();
     }
@@ -656,24 +657,6 @@ RPCHelpMan listunspent()
             if (address_book_entry) {
                 entry.pushKV("label", address_book_entry->GetLabel());
             }
-
-            std::unique_ptr<SigningProvider> provider = pvault->GetSolvingProvider(scriptPubKey);
-            if (provider) {
-                if (scriptPubKey.IsPayToScriptHash()) {
-                    const CScriptID hash = ToScriptID(std::get<ScriptHash>(address));
-                    CScript redeemScript;
-                    if (provider->GetCScript(hash, redeemScript)) {
-                        entry.pushKV("redeem_script", HexStr(redeemScript));
-                    }
-                } else if (scriptPubKey.IsPayToWitnessScriptHash()) {
-                    const WitnessV0ScriptHash& whash = std::get<WitnessV0ScriptHash>(address);
-                    CScriptID id{RIPEMD160(whash)};
-                    CScript witnessScript;
-                    if (provider->GetCScript(id, witnessScript)) {
-                        entry.pushKV("witness_script", HexStr(witnessScript));
-                    }
-                }
-            }
         }
 
         entry.pushKV("output_script", HexStr(scriptPubKey));
@@ -687,6 +670,7 @@ RPCHelpMan listunspent()
                 entry.pushKV("ancestorsize", uint64_t(ancestor_size));
             }
         }
+        entry.pushKV("spendable", IsSpendableAfterSecpSunset(scriptPubKey));
         entry.pushKV("solvable", out.solvable);
         if (out.solvable) {
             std::unique_ptr<SigningProvider> provider = pvault->GetSolvingProvider(scriptPubKey);

@@ -46,13 +46,13 @@ using util::SplitString;
 using util::TrimString;
 
 const std::string UNIX_EPOCH_TIME = "UNIX epoch time";
-const std::string EXAMPLE_ADDRESS[2] = {"hg1q2czedrf6jcuqzy445y8n5y08prw9gy5rycevh6", "hg1q83r6klpk3gsmnmlpj2fhj0kg088xsvqcrz5xuknvd9mamwsd4jns5ajxf0"};
+const std::string EXAMPLE_ADDRESS[2] = {"hg1z35yvjel7srp783ztf8v6jdra7dhfzk5jaun8xz2qp6ws7z80n4tq2jku9f", "hg1z83r6klpk3gsmnmlpj2fhj0kg088xsvqcrz5xuknvd9mamwsd4jns5ajxf0"};
 
 std::string GetAllOutputTypes()
 {
     std::vector<std::string> ret;
     using U = std::underlying_type<TxoutType>::type;
-    for (U i = (U)TxoutType::NONSTANDARD; i <= (U)TxoutType::WITNESS_UNKNOWN; ++i) {
+    for (U i = (U)TxoutType::NONSTANDARD; i <= (U)TxoutType::WITNESS_V2_SLHDSA; ++i) {
         ret.emplace_back(GetTxnOutputType(static_cast<TxoutType>(i)));
     }
     return Join(ret, ", ");
@@ -240,23 +240,9 @@ public:
         return UniValue(UniValue::VOBJ);
     }
 
-    UniValue operator()(const PubKeyDestination& dest) const
-    {
-        return UniValue(UniValue::VOBJ);
-    }
-
     UniValue operator()(const PKHash& keyID) const
     {
         UniValue obj(UniValue::VOBJ);
-        obj.pushKV("isscript", false);
-        obj.pushKV("iswitness", false);
-        return obj;
-    }
-
-    UniValue operator()(const ScriptHash& scriptID) const
-    {
-        UniValue obj(UniValue::VOBJ);
-        obj.pushKV("isscript", true);
         obj.pushKV("iswitness", false);
         return obj;
     }
@@ -264,49 +250,18 @@ public:
     UniValue operator()(const WitnessV0KeyHash& id) const
     {
         UniValue obj(UniValue::VOBJ);
-        obj.pushKV("isscript", false);
         obj.pushKV("iswitness", true);
         obj.pushKV("witness_version", 0);
         obj.pushKV("witness_program", HexStr(id));
-        return obj;
-    }
-
-    UniValue operator()(const WitnessV0ScriptHash& id) const
-    {
-        UniValue obj(UniValue::VOBJ);
-        obj.pushKV("isscript", true);
-        obj.pushKV("iswitness", true);
-        obj.pushKV("witness_version", 0);
-        obj.pushKV("witness_program", HexStr(id));
-        return obj;
-    }
-
-    UniValue operator()(const WitnessV1Taproot& tap) const
-    {
-        UniValue obj(UniValue::VOBJ);
-        obj.pushKV("isscript", true);
-        obj.pushKV("iswitness", true);
-        obj.pushKV("witness_version", 1);
-        obj.pushKV("witness_program", HexStr(tap));
         return obj;
     }
 
     UniValue operator()(const WitnessV2SLHDSA& pq) const
     {
         UniValue obj(UniValue::VOBJ);
-        obj.pushKV("isscript", false);
         obj.pushKV("iswitness", true);
         obj.pushKV("witness_version", 2);
         obj.pushKV("witness_program", HexStr(pq));
-        return obj;
-    }
-
-    UniValue operator()(const WitnessUnknown& id) const
-    {
-        UniValue obj(UniValue::VOBJ);
-        obj.pushKV("iswitness", true);
-        obj.pushKV("witness_version", id.GetWitnessVersion());
-        obj.pushKV("witness_program", HexStr(id.GetWitnessProgram()));
         return obj;
     }
 };

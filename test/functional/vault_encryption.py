@@ -10,6 +10,7 @@ import subprocess
 
 from test_framework.messages import hash256
 from test_framework.test_framework import QuicksilverTestFramework
+from test_framework.txpow import prove_then_sign
 from test_framework.util import (
     assert_raises_rpc_error,
     assert_equal,
@@ -33,7 +34,7 @@ class VaultEncryptionTest(QuicksilverTestFramework):
         passphrase2 = "SecondVaultPassphrase"
 
         # Make sure the vault isn't encrypted first
-        address = self.nodes[0].getnewaddress(address_type='bech32')
+        address = self.nodes[0].getnewaddress()
         prev_txid = "00" * 32
         raw_tx = self.nodes[0].createrawtransaction(
             [{"txid": prev_txid, "vout": 0}],
@@ -47,7 +48,8 @@ class VaultEncryptionTest(QuicksilverTestFramework):
         }]
 
         def assert_can_sign():
-            signed = self.nodes[0].signrawtransactionwithvault(raw_tx, prevtxs)
+            # The input is witness v2 (slhdsa-only outputs from block 1): prove, then sign (F-623).
+            signed = prove_then_sign(self.nodes[0], raw_tx, node=self.nodes[0], prevtxs=prevtxs)
             assert_equal(signed["complete"], True)
 
         def assert_locked():

@@ -65,7 +65,7 @@ Note that if the passphrase is lost, all the coins in the vault will also be los
 If the vault is encrypted and the user tries any operation related to private keys, such as sending coins, an error message will be displayed.
 
 ```
-$ quicksilver-cli -rpcvault="vault-01" sendtoaddress "hg1qw508d6qejxtdg4y5r3zarvary0c5xw7kdl70ut" 0.01
+$ quicksilver-cli -rpcvault="vault-01" sendtoaddress "hg1z35yvjel7srp783ztf8v6jdra7dhfzk5jaun8xz2qp6ws7z80n4tq2jku9f" 0.01
 error code: -13
 error message:
 Error: Please enter the vault passphrase with vaultpassphrase first.

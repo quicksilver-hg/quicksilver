@@ -42,7 +42,7 @@ class FeelessReplaceTest(QuicksilverTestFramework):
         candidates conflict) but pay a distinct fresh address — that changes the proof
         preimage (which covers outputs but not scriptSig/witness), yielding distinct work
         while preserving both the conflict and the shared anchor."""
-        dest = node.getnewaddress(address_type="bech32")
+        dest = node.getnewaddress()
         raw = node.createrawtransaction(
             [{"txid": utxo["txid"], "vout": utxo["vout"]}], [{dest: utxo["amount"]}])
         # add_inputs=False: keep exactly the one pinned input. fundrawtransaction grinds
@@ -68,7 +68,7 @@ class FeelessReplaceTest(QuicksilverTestFramework):
     def run_test(self):
         node = self.nodes[0]
         node.createvault(vault_name="replace")
-        addr = node.getnewaddress(address_type="bech32")
+        addr = node.getnewaddress()
         self.generatetoaddress(node, 110, addr)  # mature a coinbase to spend
 
         utxo = node.listunspent(100)[0]

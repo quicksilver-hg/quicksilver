@@ -102,19 +102,20 @@ QFont fixedPitchFont()
     return WithUnitGlyph(font);
 }
 
-// Return a pre-generated dummy bech32m address (P2TR) with invalid checksum.
-static std::string DummyAddress(const CChainParams &params)
+// A pre-generated witness v2 (bech32m, 32-byte program) address on this chain whose
+// checksum fails, so the example in an address field can never receive coins.
+std::string DummyAddress(const CChainParams& params)
 {
     std::string addr;
     switch (params.GetChainType()) {
     case ChainType::MAIN:
-        addr = "hg1p35yvjel7srp783ztf8v6jdra7dhfzk5jaun8xz2qp6ws7z80n4tq2jku9f";
+        addr = "hg1z35yvjel7srp783ztf8v6jdra7dhfzk5jaun8xz2qp6ws7z80n4tq2jku9f";
         break;
     case ChainType::PUBLIC_TEST:
-        addr = "phg1p35yvjel7srp783ztf8v6jdra7dhfzk5jaun8xz2qp6ws7z80n4tqa6qnlg";
+        addr = "phg1z35yvjel7srp783ztf8v6jdra7dhfzk5jaun8xz2qp6ws7z80n4tqa6qnlg";
         break;
     case ChainType::SANDBOX:
-        addr = "shg1p35yvjel7srp783ztf8v6jdra7dhfzk5jaun8xz2qp6ws7z80n4tqsr2427";
+        addr = "shg1z35yvjel7srp783ztf8v6jdra7dhfzk5jaun8xz2qp6ws7z80n4tqsr2427";
         break;
     } // no default case, so the compiler can warn about missing cases
     assert(!addr.empty());

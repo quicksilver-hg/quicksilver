@@ -4,16 +4,19 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Test block processing."""
+from concurrent.futures import ThreadPoolExecutor
 import copy
+import queue
+import threading
 import time
 
 from test_framework.blocktools import (
     CONGESTION_ONE,
+    WITNESS_COMMITMENT_HEADER,
+    add_witness_commitment,
     create_block,
     create_coinbase,
     create_tx_with_script,
-    get_legacy_sigopcount_block,
-    MAX_BLOCK_SIGOPS,
     next_congestion_multiplier,
     SANDBOX_N_BITS,
 )
@@ -24,6 +27,7 @@ from test_framework.messages import (
     COutPoint,
     CTransaction,
     CTxIn,
+    CTxInWitness,
     CTxOut,
     MAX_BLOCK_WEIGHT,
     SEQUENCE_FINAL,
@@ -33,32 +37,17 @@ from test_framework.messages import (
 from test_framework.p2p import P2PDataStore
 from test_framework.script import (
     CScript,
-    MAX_SCRIPT_ELEMENT_SIZE,
-    OP_2DUP,
-    OP_CHECKMULTISIG,
-    OP_CHECKMULTISIGVERIFY,
-    OP_CHECKSIG,
-    OP_CHECKSIGVERIFY,
-    OP_ELSE,
-    OP_ENDIF,
-    OP_DROP,
-    OP_FALSE,
-    OP_IF,
-    OP_INVALIDOPCODE,
     OP_RETURN,
     OP_TRUE,
-    sign_input_legacy,
-)
-from test_framework.script_util import (
-    script_to_p2sh_script,
 )
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.txpow import prove_tx_pow
 from test_framework.util import (
     assert_equal,
     assert_greater_than,
+    get_rpc_proxy,
 )
-from test_framework.vault_util import generate_keypair
+from test_framework.vault import MiniVault, MiniVaultMode
 from data import invalid_txs
 
 
@@ -84,9 +73,24 @@ class CBrokenBlock(CBlock):
         return super().serialize()
 
 
-DUPLICATE_COINBASE_SCRIPT_SIG = b'\x01\x78'  # Valid for block at height 120
 SANDBOX_TX_POW_MINT = COIN
-FILLER_TX_WEIGHT_OVERHEAD = 276 + 176 * 4
+# F-726: every output is witness v2 or OP_RETURN from block 1, so every spend carries one SLH-DSA
+# witness (7,857 bytes and its two length prefixes, plus the transaction's marker and flag: 7,863
+# bytes, at one weight unit each), and a block's weight is congruent to its witness bytes mod 4.
+# A block of a coinbase (its 36-byte witness nonce) and two such spends therefore cannot weigh
+# exactly MAX_BLOCK_WEIGHT: its weight is 2 mod 4. The heaviest such block that fits weighs
+# MAX_BLOCK_WEIGHT - 2 (it was exactly MAX_BLOCK_WEIGHT with no witnesses), and the lightest
+# one over the limit MAX_BLOCK_WEIGHT + 2 (one more filler byte, 4 weight units).
+FULL_BLOCK_WEIGHT_TWO_SPENDS = MAX_BLOCK_WEIGHT - 2
+# One spend: 36 + 7,863 is 3 mod 4.
+FULL_BLOCK_WEIGHT_ONE_SPEND = MAX_BLOCK_WEIGHT - 1
+# Signing threads for the large re-org (each SLH-DSA signature takes the node about 0.7 s).
+PRESIGN_THREADS = 3
+
+
+def is_witness_commitment(txout):
+    script = bytes(txout.scriptPubKey)
+    return len(script) >= 38 and script[0] == OP_RETURN and script[1] == 0x24 and script[2:6] == WITNESS_COMMITMENT_HEADER
 
 
 class FullBlockTest(QuicksilverTestFramework):
@@ -95,7 +99,6 @@ class FullBlockTest(QuicksilverTestFramework):
         self.setup_clean_chain = True
         self.extra_args = [[
             '-acceptnonstdtxn=1',  # This is a consensus block test, we don't care about tx policy
-            '-testactivationheight=bip34@2',
             '-txpownocycle=1',
         ]]
 
@@ -109,7 +112,16 @@ class FullBlockTest(QuicksilverTestFramework):
         # derived from the parent's multiplier and this block's weight, so a block builder
         # has to track it per branch exactly as it tracks heights.
         self.block_congestion = {}
-        self.coinbase_key, self.coinbase_pubkey = generate_keypair()
+        # F-726: from block 1 every output is witness v2 or OP_RETURN, so the coinbases and the
+        # test's own outputs (they were P2PK and anyone-can-spend OP_TRUE scripts) pay one
+        # slhdsa key, and every spend is signed by the node for it (MiniVault, SIGHASH
+        # NONE|ANYONECANPAY: the signature leaves the outputs and the PoW tail out, so a
+        # transaction may still be changed and re-proved after it is signed).
+        self.signer = MiniVault(node, mode=MiniVaultMode.ADDRESS_SLHDSA, tag_name="feature_block")
+        self.v2_spk = self.signer.get_output_script()
+        self.presigned = {}
+        self.presign_pool = None
+        self.spend_tag = 0
         self.tip = None
         self.blocks = {}
         self.genesis_hash = int(self.nodes[0].getbestblockhash(), 16)
@@ -118,13 +130,8 @@ class FullBlockTest(QuicksilverTestFramework):
         self.spendable_outputs = []
 
         # Create a new block
-        b_dup_cb = self.next_block('dup_cb')
-        b_dup_cb.vtx[0].vin[0].scriptSig = DUPLICATE_COINBASE_SCRIPT_SIG
-        b_dup_cb.vtx[0].vout[0].nValue = 0
-        b_dup_cb.vtx[0].rehash()
-        duplicate_tx = b_dup_cb.vtx[0]
-        b_dup_cb = self.update_block('dup_cb', [])
-        self.send_blocks([b_dup_cb])
+        b_first = self.next_block('first')
+        self.send_blocks([b_first])
 
         b0 = self.next_block(0)
         self.save_spendable_output()
@@ -168,6 +175,12 @@ class FullBlockTest(QuicksilverTestFramework):
             template = TxTemplate(spend_tx=attempt_spend_tx)
 
             if template.valid_in_block:
+                continue
+            # F-726: TooManySigops pays MAX_BLOCK_SIGOPS checksigs to a bare output script, one
+            # over the block limit with the P2PK coinbase's sigop. Bare output scripts (and P2PK
+            # coinbases) are refused from block 1, so the case goes here, with the other
+            # bare-script sigop cases (b15/b16, b31-b36, b73-b76).
+            if TxTemplate is invalid_txs.TooManySigops:
                 continue
 
             self.log.info(f"Reject block with invalid tx: {TxTemplate.__name__}")
@@ -266,21 +279,18 @@ class FullBlockTest(QuicksilverTestFramework):
         # New tip should be b13.
         assert_equal(node.getbestblockhash(), b13.hash)
 
-        # Add a block with MAX_BLOCK_SIGOPS and one with one more sigop
+        # Extend the chain
         #     genesis -> b1 (0) -> b2 (1) -> b5 (2) -> b6  (3)
-        #                                          \-> b12 (3) -> b13 (4) -> b15 (5) -> b16 (6)
+        #                                          \-> b12 (3) -> b13 (4) -> b15 (5)
         #                      \-> b3 (1) -> b4 (2)
-        self.log.info("Accept a block with lots of checksigs")
-        lots_of_checksigs = CScript([OP_CHECKSIG] * (MAX_BLOCK_SIGOPS - 1))
+        # F-726: b15 paid MAX_BLOCK_SIGOPS - 1 checksigs to a bare output script, and b16 one more
+        # (rejected, bad-blk-sigops). Bare output scripts are refused from block 1 (only witness
+        # v2 and OP_RETURN), so the two sigop cases go; b15 stays as a plain block, as the chain
+        # below builds on it.
         self.move_tip(13)
-        b15 = self.next_block(15, spend=out[5], script=lots_of_checksigs)
+        b15 = self.next_block(15, spend=out[5])
         self.save_spendable_output()
         self.send_blocks([b15], True)
-
-        self.log.info("Reject a block with too many checksigs")
-        too_many_checksigs = CScript([OP_CHECKSIG] * (MAX_BLOCK_SIGOPS))
-        b16 = self.next_block(16, spend=out[6], script=too_many_checksigs)
-        self.send_blocks([b16], success=False, reject_reason='bad-blk-sigops', reconnect=True)
 
         # Attempt to spend a transaction created on a different fork
         #     genesis -> b1 (0) -> b2 (1) -> b5 (2) -> b6  (3)
@@ -331,32 +341,36 @@ class FullBlockTest(QuicksilverTestFramework):
         #                                          \-> b12 (3) -> b13 (4) -> b15 (5) -> b23 (6)
         #                                                                           \-> b24 (6) -> b25 (7)
         #                      \-> b3 (1) -> b4 (2)
-        self.log.info("Accept a block of weight MAX_BLOCK_WEIGHT")
+        # F-726: the heaviest such block that fits weighs MAX_BLOCK_WEIGHT - 2 (see
+        # FULL_BLOCK_WEIGHT_TWO_SPENDS), and one more filler byte puts it 2 over the limit. The
+        # stripped size of the heavier block stays under the limit, so it fails the weight check
+        # (bad-blk-weight) rather than the stripped-size one (bad-blk-length) it failed with no
+        # witnesses.
+        self.log.info("Accept a block of the largest weight up to MAX_BLOCK_WEIGHT")
         self.move_tip(15)
         b23 = self.next_block(23, spend=out[6])
-        tx = CTransaction()
-        script_length = (MAX_BLOCK_WEIGHT - b23.get_weight() - FILLER_TX_WEIGHT_OVERHEAD) // 4
-        script_output = CScript([b'\x00' * script_length])
-        tx.vin.append(CTxIn(COutPoint(b23.vtx[1].sha256, 0)))
-        tx.vout.append(CTxOut(b23.vtx[1].vout[0].nValue, script_output))
+        tx = self.filler_tx(b23, b23.vtx[1], MAX_BLOCK_WEIGHT)
         b23 = self.update_block(23, [tx])
         # Make sure the math above worked out to produce a max-weighted block
-        assert_equal(b23.get_weight(), MAX_BLOCK_WEIGHT)
+        assert_equal(b23.get_weight(), FULL_BLOCK_WEIGHT_TWO_SPENDS)
         self.send_blocks([b23], True)
         self.save_spendable_output()
 
-        self.log.info("Reject a block of weight MAX_BLOCK_WEIGHT + 4")
+        self.log.info("Reject a block of weight MAX_BLOCK_WEIGHT + 2")
         self.move_tip(15)
         b24 = self.next_block(24, spend=out[6])
-        script_length = (MAX_BLOCK_WEIGHT - b24.get_weight() - FILLER_TX_WEIGHT_OVERHEAD) // 4
-        script_output = CScript([b'\x00' * (script_length + 1)])
-        tx.vout = [CTxOut(b24.vtx[1].vout[0].nValue, script_output)]
+        tx = self.filler_tx(b24, b24.vtx[1], MAX_BLOCK_WEIGHT)
+        tx.vout[0].scriptPubKey = CScript([OP_RETURN, b'\x00' * (len(tx.vout[0].scriptPubKey) - 6 + 1)])
         b24 = self.update_block(24, [tx])
-        assert_equal(b24.get_weight(), MAX_BLOCK_WEIGHT + 1 * 4)
-        self.send_blocks([b24], success=False, reject_reason='bad-blk-length', reconnect=True)
+        assert_equal(b24.get_weight(), FULL_BLOCK_WEIGHT_TWO_SPENDS + 1 * 4)
+        self.send_blocks([b24], success=False, reject_reason='bad-blk-weight', reconnect=True)
 
+        # F-726: b24 now fails the weight check in ContextualCheckBlock (bad-blk-weight), which
+        # marks it invalid for good, where the stripped-size check in CheckBlock (bad-blk-length)
+        # did not. So the node refuses b25's header (bad-prevblk) and never asks for the block:
+        # send it unasked, and expect the refusal.
         b25 = self.next_block(25, spend=out[7])
-        self.send_blocks([b25], False)
+        self.send_blocks([b25], success=False, force_send=True, reject_reason='bad-prevblk', reconnect=True)
 
         # Create blocks with a coinbase input script size out of range
         #     genesis -> b1 (0) -> b2 (1) -> b5 (2) -> b6  (3)
@@ -400,54 +414,25 @@ class FullBlockTest(QuicksilverTestFramework):
         self.send_blocks([b30], True)
         self.save_spendable_output()
 
-        # b31 - b35 - check sigops of OP_CHECKMULTISIG / OP_CHECKMULTISIGVERIFY / OP_CHECKSIGVERIFY
+        # Extend the chain
         #
         #     genesis -> ... -> b30 (7) -> b31 (8) -> b33 (9) -> b35 (10)
-        #                                                                \-> b36 (11)
-        #                                                    \-> b34 (10)
-        #                                         \-> b32 (9)
         #
-
-        # MULTISIG: each op code counts as 20 sigops.  To create the edge case, pack another 19 sigops at the end.
-        self.log.info("Accept a block with the max number of OP_CHECKMULTISIG sigops")
-        lots_of_multisigs = CScript([OP_CHECKMULTISIG] * ((MAX_BLOCK_SIGOPS - 1) // 20) + [OP_CHECKSIG] * 19)
-        b31 = self.next_block(31, spend=out[8], script=lots_of_multisigs)
-        assert_equal(get_legacy_sigopcount_block(b31), MAX_BLOCK_SIGOPS)
+        # F-726: b31-b36 checked the sigop count of OP_CHECKMULTISIG, OP_CHECKMULTISIGVERIFY and
+        # OP_CHECKSIGVERIFY in bare output scripts (b32, b34, b36 rejected with one sigop too
+        # many). Multisig and bare output scripts are refused from block 1, so those cases go;
+        # b31, b33 and b35 stay as plain blocks, as the chain below builds on them.
+        b31 = self.next_block(31, spend=out[8])
         self.send_blocks([b31], True)
         self.save_spendable_output()
 
-        # this goes over the limit because the coinbase has one sigop
-        self.log.info("Reject a block with too many OP_CHECKMULTISIG sigops")
-        too_many_multisigs = CScript([OP_CHECKMULTISIG] * (MAX_BLOCK_SIGOPS // 20))
-        b32 = self.next_block(32, spend=out[9], script=too_many_multisigs)
-        assert_equal(get_legacy_sigopcount_block(b32), MAX_BLOCK_SIGOPS + 1)
-        self.send_blocks([b32], success=False, reject_reason='bad-blk-sigops', reconnect=True)
-
-        # CHECKMULTISIGVERIFY
-        self.log.info("Accept a block with the max number of OP_CHECKMULTISIGVERIFY sigops")
-        self.move_tip(31)
-        lots_of_multisigs = CScript([OP_CHECKMULTISIGVERIFY] * ((MAX_BLOCK_SIGOPS - 1) // 20) + [OP_CHECKSIG] * 19)
-        b33 = self.next_block(33, spend=out[9], script=lots_of_multisigs)
+        b33 = self.next_block(33, spend=out[9])
         self.send_blocks([b33], True)
         self.save_spendable_output()
 
-        self.log.info("Reject a block with too many OP_CHECKMULTISIGVERIFY sigops")
-        too_many_multisigs = CScript([OP_CHECKMULTISIGVERIFY] * (MAX_BLOCK_SIGOPS // 20))
-        b34 = self.next_block(34, spend=out[10], script=too_many_multisigs)
-        self.send_blocks([b34], success=False, reject_reason='bad-blk-sigops', reconnect=True)
-
-        # CHECKSIGVERIFY
-        self.log.info("Accept a block with the max number of OP_CHECKSIGVERIFY sigops")
-        self.move_tip(33)
-        lots_of_checksigs = CScript([OP_CHECKSIGVERIFY] * (MAX_BLOCK_SIGOPS - 1))
-        b35 = self.next_block(35, spend=out[10], script=lots_of_checksigs)
+        b35 = self.next_block(35, spend=out[10])
         self.send_blocks([b35], True)
         self.save_spendable_output()
-
-        self.log.info("Reject a block with too many OP_CHECKSIGVERIFY sigops")
-        too_many_checksigs = CScript([OP_CHECKSIGVERIFY] * (MAX_BLOCK_SIGOPS))
-        b36 = self.next_block(36, spend=out[11], script=too_many_checksigs)
-        self.send_blocks([b36], success=False, reject_reason='bad-blk-sigops', reconnect=True)
 
         # Check spending of a transaction in a block which failed to connect
         #
@@ -471,123 +456,21 @@ class FullBlockTest(QuicksilverTestFramework):
         b38 = self.next_block(38, spend=txout_b37)
         self.send_blocks([b38], success=False, reject_reason='bad-txns-inputs-missingorspent', reconnect=True)
 
-        # Check P2SH SigOp counting
+        # Extend the chain
         #
+        #   13 (4) -> b15 (5) -> b23 (6) -> b30 (7) -> b31 (8) -> b33 (9) -> b35 (10) -> b39 (11)
         #
-        #   13 (4) -> b15 (5) -> b23 (6) -> b30 (7) -> b31 (8) -> b33 (9) -> b35 (10) -> b39 (11) -> b41 (12)
-        #                                                                                        \-> b40 (12)
-        #
-        # b39 - create some P2SH outputs that will require 6 sigops to spend:
-        #
-        #           redeem_script = COINBASE_PUBKEY, (OP_2DUP+OP_CHECKSIGVERIFY) * 5, OP_CHECKSIG
-        #           p2sh_script = OP_HASH160, ripemd160(sha256(script)), OP_EQUAL
-        #
-        self.log.info("Check P2SH SIGOPS are correctly counted")
+        # F-726: b39-b41 counted the sigops of P2SH redeem scripts (b39 paid P2SH outputs, b40
+        # spent too many of them, b41 the most allowed). P2SH is removed, so those cases go; b39
+        # stays as a plain block spending out[11], as the chain below builds on it.
         self.move_tip(35)
-        self.next_block(39)
-        b39_outputs = 0
-        b39_sigops_per_output = 6
-
-        # Build the redeem script, hash it, use hash to create the p2sh script
-        redeem_script = CScript([self.coinbase_pubkey] + [OP_2DUP, OP_CHECKSIGVERIFY] * 5 + [OP_CHECKSIG])
-        p2sh_script = script_to_p2sh_script(redeem_script)
-
-        # Create a transaction that spends one cinnabar to the p2sh_script, the rest to OP_TRUE
-        # This must be signed because it is spending a coinbase
-        spend = out[11]
-        tx = self.create_tx(spend, 0, 1, p2sh_script)
-        self.sign_tx(tx, spend)
-        tx.rehash()
-        b39 = self.update_block(39, [tx])
-        b39_outputs += 1
-
-        # Until block is full, add tx's with 1 cinnabar to p2sh_script, the rest to OP_TRUE
-        tx_new = None
-        tx_last = tx
-        total_weight = b39.get_weight()
-        while total_weight < MAX_BLOCK_WEIGHT:
-            tx_new = self.create_tx(tx_last, 1, 1, p2sh_script)
-            tx_new.rehash()
-            total_weight += tx_new.get_weight()
-            if total_weight >= MAX_BLOCK_WEIGHT:
-                break
-            b39.vtx.append(tx_new)  # add tx to block
-            tx_last = tx_new
-            b39_outputs += 1
-
-        # The accounting in the loop above can be off, because it misses the
-        # compact size encoding of the number of transactions in the block.
-        # Make sure we didn't accidentally make too big a block. Note that the
-        # size of the block has non-determinism due to the ECDSA signature in
-        # the first transaction.
-        while b39.get_weight() >= MAX_BLOCK_WEIGHT:
-            del b39.vtx[-1]
-
-        b39 = self.update_block(39, [])
+        b39 = self.next_block(39, spend=out[11])
         self.send_blocks([b39], True)
         self.save_spendable_output()
-
-        # Test sigops in P2SH redeem scripts
-        #
-        # b40 spends a bounded number of 6-sigop P2SH outputs from b39. The
-        # remaining sigops are added in the final transaction so the test still
-        # reaches the sigop boundary without exceeding block weight after the
-        # Quicksilver tx-PoW tail on every transaction.
-        #
-        # b41 does the same, less one, so it has the maximum sigops permitted.
-        #
-        self.log.info("Reject a block with too many P2SH sigops")
-        self.move_tip(39)
-        b40 = self.next_block(40, spend=out[12])
-        sigops = get_legacy_sigopcount_block(b40)
-        numTxes = (MAX_BLOCK_SIGOPS - sigops) // b39_sigops_per_output
-        numTxes = min(numTxes, 100)
-        assert_equal(numTxes <= b39_outputs, True)
-
-        lastOutpoint = COutPoint(b40.vtx[1].sha256, 0)
-        last_value = b40.vtx[1].vout[0].nValue
-        new_txs = []
-        for i in range(1, numTxes + 1):
-            tx = CTransaction()
-            p2sh_value = b39.vtx[i].vout[0].nValue
-            tx.vout.append(CTxOut(last_value + p2sh_value, CScript([OP_TRUE])))
-            tx.vin.append(CTxIn(lastOutpoint, b''))
-            # second input is corresponding P2SH output from b39
-            tx.vin.append(CTxIn(COutPoint(b39.vtx[i].sha256, 0), b''))
-            # Note: must pass the redeem_script (not p2sh_script) to the signature hash function
-            tx.vin[1].scriptSig = CScript([redeem_script])
-            sign_input_legacy(tx, 1, redeem_script, self.coinbase_key)
-            prove_tx_pow(tx, anchor_height=self.current_tx_anchor_height())
-            new_txs.append(tx)
-            last_value += p2sh_value
-            lastOutpoint = COutPoint(tx.sha256, 0)
-
-        b40_sigops_to_fill = MAX_BLOCK_SIGOPS - (numTxes * b39_sigops_per_output + sigops) + 1
-        tx = CTransaction()
-        tx.vin.append(CTxIn(lastOutpoint, b''))
-        tx.vout.append(CTxOut(last_value, CScript([OP_CHECKSIG] * b40_sigops_to_fill)))
-        tx.rehash()
-        new_txs.append(tx)
-        self.update_block(40, new_txs)
-        self.send_blocks([b40], success=False, reject_reason='bad-blk-sigops', reconnect=True)
-
-        # same as b40, but one less sigop
-        self.log.info("Accept a block with the max number of P2SH sigops")
-        self.move_tip(39)
-        b41 = self.next_block(41, spend=None)
-        self.update_block(41, b40.vtx[1:-1])
-        b41_sigops_to_fill = b40_sigops_to_fill - 1
-        tx = CTransaction()
-        tx.vin.append(CTxIn(lastOutpoint, b''))
-        tx.vout.append(CTxOut(last_value, CScript([OP_CHECKSIG] * b41_sigops_to_fill)))
-        tx.rehash()
-        self.update_block(41, [tx])
-        self.send_blocks([b41], True)
 
         # Fork off of b39 to create a constant base again
         #
         # b23 (6) -> b30 (7) -> b31 (8) -> b33 (9) -> b35 (10) -> b39 (11) -> b42 (12) -> b43 (13)
-        #                                                                  \-> b41 (12)
         #
         self.move_tip(39)
         b42 = self.next_block(42, spend=out[12])
@@ -606,7 +489,7 @@ class FullBlockTest(QuicksilverTestFramework):
         # the first transaction be non-coinbase, etc.  The purpose of b44 is to make sure this works.
         self.log.info("Build block 44 manually")
         height = self.block_heights[self.tip.sha256] + 1
-        coinbase = create_coinbase(height, self.coinbase_pubkey)
+        coinbase = create_coinbase(height, script_pubkey=self.v2_spk)
         b44 = CBlock()
         b44.nTime = self.tip.nTime + 1
         b44.hashPrevBlock = self.tip.sha256
@@ -614,7 +497,7 @@ class FullBlockTest(QuicksilverTestFramework):
         b44.vtx.append(coinbase)
         tx = self.create_and_sign_transaction(out[14], 1)
         b44.vtx.append(tx)
-        b44.hashMerkleRoot = b44.calc_merkle_root()
+        self.commit_witness(b44)
         # Hand-built blocks skip create_block, so the congestion multiplier has to be
         # derived here too — this one is meant to CONNECT, and a zero would be rejected
         # as bad-congestion instead of testing what it is here to test.
@@ -694,7 +577,7 @@ class FullBlockTest(QuicksilverTestFramework):
         self.log.info("Reject a block with two coinbase transactions")
         self.move_tip(44)
         self.next_block(51)
-        cb2 = create_coinbase(51, self.coinbase_pubkey)
+        cb2 = create_coinbase(51, script_pubkey=self.v2_spk)
         b51 = self.update_block(51, [cb2])
         self.send_blocks([b51], success=False, reject_reason='bad-cb-multiple', reconnect=True)
 
@@ -836,7 +719,9 @@ class FullBlockTest(QuicksilverTestFramework):
         tx = CTransaction()
         assert len(out[17].vout) < 42
         tx.vin.append(CTxIn(COutPoint(out[17].sha256, 42), CScript([OP_TRUE]), SEQUENCE_FINAL))
-        tx.vout.append(CTxOut(0, b""))
+        # A witness v2 output (it was an empty script): from block 1 any other output is refused
+        # (bad-txns-output-not-pq) before the inputs are looked up.
+        tx.vout.append(CTxOut(0, self.v2_spk))
         tx.calc_sha256()
         b58 = self.update_block(58, [tx])
         self.send_blocks([b58], success=False, reject_reason='bad-txns-inputs-missingorspent', reconnect=True)
@@ -855,74 +740,49 @@ class FullBlockTest(QuicksilverTestFramework):
         self.send_blocks([b60], True)
         self.save_spendable_output()
 
-        # Reject a transaction that would overwrite an earlier unspent output.
-        #
-        # -> b39 (11) -> b42 (12) -> b43 (13) -> b53 (14) -> b55 (15) -> b57 (16) -> b60 ()
-        #                                                                                  \-> b61 ()
-        #
-        # Blocks are not allowed to contain a transaction whose id matches that of an earlier,
-        # not-fully-spent transaction in the same chain. To test, make identical coinbases;
-        # the second one should be rejected. See also CVE-2012-1909.
-        #
-        self.log.info("Reject a block with a transaction whose hash duplicates a previous transaction")
-        self.move_tip(60)
-        b61 = self.next_block(61)
-        b61.vtx[0].vin[0].scriptSig = DUPLICATE_COINBASE_SCRIPT_SIG
-        b61.vtx[0].vout[0].nValue = duplicate_tx.vout[0].nValue
-        b61.vtx[0].rehash()
-        b61 = self.update_block(61, [])
-        assert_equal(duplicate_tx.serialize(), b61.vtx[0].serialize())
-        self.send_blocks([b61], success=False, reject_reason='bad-txns-overwrite', reconnect=True)
-
-        # A duplicate is allowed after every earlier output has been spent.
+        # F-726: BIP34 applies to every block above genesis, so every coinbase begins with its own
+        # height and no coinbase can duplicate an earlier one: the duplicate-coinbase
+        # cases (CVE-2012-1909) are gone. A plain two-block re-org off b57 keeps the chain the later
+        # cases build on.
         #
         # -> b57 (16) -> b60 ()
-        #            \-> b_spend_dup_cb (b_dup_cb) -> b_dup_2 ()
+        #            \-> b_reorg_1 () -> b_reorg_2 ()
         #
         self.move_tip(57)
-        self.next_block('spend_dup_cb')
-        tx = CTransaction()
-        tx.vin.append(CTxIn(COutPoint(duplicate_tx.sha256, 0)))
-        tx.vout.append(CTxOut(duplicate_tx.vout[0].nValue, CScript([OP_TRUE])))
-        self.sign_tx(tx, duplicate_tx)
-        tx.rehash()
-        b_spend_dup_cb = self.update_block('spend_dup_cb', [tx])
-
-        b_dup_2 = self.next_block('dup_2')
-        b_dup_2.vtx[0].vin[0].scriptSig = DUPLICATE_COINBASE_SCRIPT_SIG
-        b_dup_2.vtx[0].vout[0].nValue = duplicate_tx.vout[0].nValue
-        b_dup_2.vtx[0].rehash()
-        b_dup_2 = self.update_block('dup_2', [])
-        assert_equal(duplicate_tx.serialize(), b_dup_2.vtx[0].serialize())
-        assert_equal(self.nodes[0].gettxout(txid=duplicate_tx.hash, n=0)['confirmations'], 119)
-        self.send_blocks([b_spend_dup_cb, b_dup_2], success=True)
-        # The duplicate has less confirmations
-        assert_equal(self.nodes[0].gettxout(txid=duplicate_tx.hash, n=0)['confirmations'], 1)
+        b_reorg_1 = self.next_block('reorg_1')
+        b_reorg_2 = self.next_block('reorg_2')
+        self.send_blocks([b_reorg_1, b_reorg_2], success=True)
+        # That re-org took b60 off the active chain. reorg_1's coinbase (same height, script and
+        # value, no witness in either block) is the same transaction as b60's, so it stays a coin;
+        # name it by the block that is now on the active chain.
+        assert_equal(b_reorg_1.vtx[0].serialize(), b60.vtx[0].serialize())
+        self.spendable_outputs[self.spendable_outputs.index(b60)] = b_reorg_1
 
         # Test tx.isFinal is properly rejected (not an exhaustive tx.isFinal test, that should be in data-driven transaction tests)
         #
-        # -> b_spend_dup_cb (b_dup_cb) -> b_dup_2 ()
+        # -> b_reorg_1 () -> b_reorg_2 ()
         #                                           \-> b62 (18)
         #
         self.log.info("Reject a block with a transaction with a nonfinal locktime")
-        self.move_tip('dup_2')
+        self.move_tip('reorg_2')
         self.next_block(62)
         tx = CTransaction()
         tx.nLockTime = 0xffffffff  # this locktime is non-final
         tx.vin.append(CTxIn(COutPoint(out[18].sha256, 0)))  # don't set nSequence
-        tx.vout.append(CTxOut(out[18].vout[0].nValue, CScript([OP_TRUE])))
+        tx.vout.append(CTxOut(out[18].vout[0].nValue, self.v2_spk))
         assert_greater_than(SEQUENCE_FINAL, tx.vin[0].nSequence)
+        self.sign_tx(tx, out[18])
         tx.calc_sha256()
         b62 = self.update_block(62, [tx])
         self.send_blocks([b62], success=False, reject_reason='bad-txns-nonfinal', reconnect=True)
 
         # Test a non-final coinbase is also rejected
         #
-        # -> b_spend_dup_cb (b_dup_cb) -> b_dup_2 ()
+        # -> b_reorg_1 () -> b_reorg_2 ()
         #                                           \-> b63 (-)
         #
         self.log.info("Reject a block with a coinbase transaction with a nonfinal locktime")
-        self.move_tip('dup_2')
+        self.move_tip('reorg_2')
         b63 = self.next_block(63)
         b63.vtx[0].nLockTime = 0xffffffff
         b63.vtx[0].vin[0].nSequence = 0xDEADBEEF
@@ -938,14 +798,14 @@ class FullBlockTest(QuicksilverTestFramework):
         #  What matters is that the receiving node should not reject the bloated block, and then reject the canonical
         #  block on the basis that it's the same as an already-rejected block (which would be a consensus failure.)
         #
-        #  -> b_spend_dup_cb (b_dup_cb) -> b_dup_2 () -> b64 (18)
+        #  -> b_reorg_1 () -> b_reorg_2 () -> b64 (18)
         #                                              \
         #                                               b64a (18)
         #  b64a is a bloated block (non-canonical varint)
         #  b64 is a good block (same as b64 but w/ canonical varint)
         #
         self.log.info("Accept a valid block even if a bloated version of the block has previously been sent")
-        self.move_tip('dup_2')
+        self.move_tip('reorg_2')
         regular_block = self.next_block("64a", spend=out[18])
 
         # make it a "broken_block," with non-canonical serialization
@@ -953,15 +813,12 @@ class FullBlockTest(QuicksilverTestFramework):
         b64a.initialize(regular_block)
         self.blocks["64a"] = b64a
         self.tip = b64a
-        tx = CTransaction()
-
-        # use canonical serialization to calculate size
-        script_length = (MAX_BLOCK_WEIGHT - 4 * len(b64a.normal_serialize()) - FILLER_TX_WEIGHT_OVERHEAD) // 4
-        script_output = CScript([b'\x00' * script_length])
-        tx.vin.append(CTxIn(COutPoint(b64a.vtx[1].sha256, 0)))
-        tx.vout.append(CTxOut(b64a.vtx[1].vout[0].nValue, script_output))
+        # use canonical serialization to calculate size. F-726: the canonical block weighs the most
+        # a block of two witness v2 spends can without passing MAX_BLOCK_WEIGHT, that is
+        # MAX_BLOCK_WEIGHT - 2 (see FULL_BLOCK_WEIGHT_TWO_SPENDS).
+        tx = self.filler_tx(regular_block, b64a.vtx[1], MAX_BLOCK_WEIGHT)
         b64a = self.update_block("64a", [tx])
-        assert_equal(b64a.get_weight(), MAX_BLOCK_WEIGHT + 8 * 4)
+        assert_equal(b64a.get_weight(), FULL_BLOCK_WEIGHT_TWO_SPENDS + 8 * 4)
         self.send_blocks([b64a], success=False, reject_reason='non-canonical ReadCompactSize()')
 
         # quicksilver-daemon doesn't disconnect us for sending a bloated block, but if we subsequently
@@ -971,11 +828,11 @@ class FullBlockTest(QuicksilverTestFramework):
         node.disconnect_p2ps()
         self.reconnect_p2p()
 
-        self.move_tip('dup_2')
+        self.move_tip('reorg_2')
         b64 = CBlock(b64a)
         b64.vtx = copy.deepcopy(b64a.vtx)
         assert_equal(b64.hash, b64a.hash)
-        assert_equal(b64.get_weight(), MAX_BLOCK_WEIGHT)
+        assert_equal(b64.get_weight(), FULL_BLOCK_WEIGHT_TWO_SPENDS)
         self.blocks[64] = b64
         b64 = self.update_block(64, [])
         self.send_blocks([b64], True)
@@ -983,7 +840,7 @@ class FullBlockTest(QuicksilverTestFramework):
 
         # Spend an output created in the block itself
         #
-        # -> b_dup_2 () -> b64 (18) -> b65 (19)
+        # -> b_reorg_2 () -> b64 (18) -> b65 (19)
         #
         self.log.info("Accept a block with a transaction spending an output created in the same block")
         self.move_tip(64)
@@ -1058,7 +915,8 @@ class FullBlockTest(QuicksilverTestFramework):
         bogus_tx.sha256 = uint256_from_str(b"23c70ed7c0506e9178fc1a987f40a33946d4ad4c962b5ae3a52546da53af0c5c")
         tx = CTransaction()
         tx.vin.append(CTxIn(COutPoint(bogus_tx.sha256, 0), b"", SEQUENCE_FINAL))
-        tx.vout.append(CTxOut(1, b""))
+        # A witness v2 output (it was an empty script), as for b58.
+        tx.vout.append(CTxOut(1, self.v2_spk))
         b70 = self.update_block(70, [tx])
         self.send_blocks([b70], success=False, reject_reason='bad-txns-inputs-missingorspent', reconnect=True)
 
@@ -1091,86 +949,20 @@ class FullBlockTest(QuicksilverTestFramework):
         self.send_blocks([b72], True)
         self.save_spendable_output()
 
-        # Test some invalid scripts and MAX_BLOCK_SIGOPS
+        # Extend the chain
         #
-        # -> b69 (20) -> b72 (21)
-        #                        \-> b** (22)
+        # -> b69 (20) -> b72 (21) -> b75 (22) -> b76 (23)
         #
-
-        # b73 - tx with excessive sigops that are placed after an excessively large script element.
-        #       The purpose of the test is to make sure those sigops are counted.
-        #
-        #       script is a bytearray of size 20,526
-        #
-        #       bytearray[0-19,998]     : OP_CHECKSIG
-        #       bytearray[19,999]       : OP_PUSHDATA4
-        #       bytearray[20,000-20,003]: 521  (max_script_element_size+1, in little-endian format)
-        #       bytearray[20,004-20,525]: unread data (script_element)
-        #       bytearray[20,526]       : OP_CHECKSIG (this puts us over the limit)
-        self.log.info("Reject a block containing too many sigops after a large script element")
+        # F-726: b73-b76 checked that sigops after a large or invalid script element in a bare
+        # output script are counted (b73, b74 rejected with bad-blk-sigops; b75, b76 accepted).
+        # Bare output scripts are refused from block 1, so those cases go; b75 and b76 stay as
+        # plain blocks spending out[22] and out[23], as the chain below builds on them.
         self.move_tip(72)
-        self.next_block(73)
-        size = MAX_BLOCK_SIGOPS - 1 + MAX_SCRIPT_ELEMENT_SIZE + 1 + 5 + 1
-        a = bytearray([OP_CHECKSIG] * size)
-        a[MAX_BLOCK_SIGOPS - 1] = int("4e", 16)  # OP_PUSHDATA4
-
-        element_size = MAX_SCRIPT_ELEMENT_SIZE + 1
-        a[MAX_BLOCK_SIGOPS] = element_size % 256
-        a[MAX_BLOCK_SIGOPS + 1] = element_size // 256
-        a[MAX_BLOCK_SIGOPS + 2] = 0
-        a[MAX_BLOCK_SIGOPS + 3] = 0
-
-        tx = self.create_and_sign_transaction(out[22], 1, CScript(a))
-        b73 = self.update_block(73, [tx])
-        assert_equal(get_legacy_sigopcount_block(b73), MAX_BLOCK_SIGOPS + 1)
-        self.send_blocks([b73], success=False, reject_reason='bad-blk-sigops', reconnect=True)
-
-        # b74/75 - if we push an invalid script element, all previous sigops are counted,
-        #          but sigops after the element are not counted.
-        #
-        #       The invalid script element is that the push_data indicates that
-        #       there will be a large amount of data (0xffffff bytes), but we only
-        #       provide a much smaller number.  These bytes are CHECKSIGS so they would
-        #       cause b75 to fail for excessive sigops, if those bytes were counted.
-        #
-        #       b74 fails because we put MAX_BLOCK_SIGOPS+1 before the element
-        #       b75 succeeds because we put MAX_BLOCK_SIGOPS before the element
-        self.log.info("Check sigops are counted correctly after an invalid script element")
-        self.move_tip(72)
-        self.next_block(74)
-        size = MAX_BLOCK_SIGOPS - 1 + MAX_SCRIPT_ELEMENT_SIZE + 42  # total = 20,561
-        a = bytearray([OP_CHECKSIG] * size)
-        a[MAX_BLOCK_SIGOPS] = 0x4e
-        a[MAX_BLOCK_SIGOPS + 1] = 0xfe
-        a[MAX_BLOCK_SIGOPS + 2] = 0xff
-        a[MAX_BLOCK_SIGOPS + 3] = 0xff
-        a[MAX_BLOCK_SIGOPS + 4] = 0xff
-        tx = self.create_and_sign_transaction(out[22], 1, CScript(a))
-        b74 = self.update_block(74, [tx])
-        self.send_blocks([b74], success=False, reject_reason='bad-blk-sigops', reconnect=True)
-
-        self.move_tip(72)
-        self.next_block(75)
-        size = MAX_BLOCK_SIGOPS - 1 + MAX_SCRIPT_ELEMENT_SIZE + 42
-        a = bytearray([OP_CHECKSIG] * size)
-        a[MAX_BLOCK_SIGOPS - 1] = 0x4e
-        a[MAX_BLOCK_SIGOPS] = 0xff
-        a[MAX_BLOCK_SIGOPS + 1] = 0xff
-        a[MAX_BLOCK_SIGOPS + 2] = 0xff
-        a[MAX_BLOCK_SIGOPS + 3] = 0xff
-        tx = self.create_and_sign_transaction(out[22], 1, CScript(a))
-        b75 = self.update_block(75, [tx])
+        b75 = self.next_block(75, spend=out[22])
         self.send_blocks([b75], True)
         self.save_spendable_output()
 
-        # Check that if we push an element filled with CHECKSIGs, they are not counted
-        self.move_tip(75)
-        self.next_block(76)
-        size = MAX_BLOCK_SIGOPS - 1 + MAX_SCRIPT_ELEMENT_SIZE + 1 + 5
-        a = bytearray([OP_CHECKSIG] * size)
-        a[MAX_BLOCK_SIGOPS - 1] = 0x4e  # PUSHDATA4, but leave the following bytes as just checksigs
-        tx = self.create_and_sign_transaction(out[23], 1, CScript(a))
-        b76 = self.update_block(76, [tx])
+        b76 = self.next_block(76, spend=out[23])
         self.send_blocks([b76], True)
         self.save_spendable_output()
 
@@ -1181,36 +973,35 @@ class FullBlockTest(QuicksilverTestFramework):
         #
         #    b78 creates a tx, which is spent in b79. After b82, both should be in relaypool
         #
-        #    The tx'es must be unsigned and pass the node's relaypool policy.  It is unsigned for the
-        #    rather obscure reason that the Python signature code does not distinguish between
-        #    Low-S and High-S values (whereas the Quicksilver code has custom code which does so);
-        #    as a result of which, the odds are 50% that the python code will use the right
-        #    value and the transaction will be accepted into the relaypool. Until we modify the
-        #    test framework to support low-S signing, we are out of luck.
-        #
-        #    To get around this issue, we construct transactions which are not signed and which
-        #    spend to OP_TRUE.  If the standard-ness rules change, this test would need to be
-        #    updated.  (Perhaps to spend to a P2SH OP_TRUE script)
+        #    The tx'es must pass the node's relaypool policy. F-726: they pay the test's witness v2
+        #    script and are signed by the node (they were unsigned OP_TRUE spends), and they move
+        #    1, 0.9 and 0.8 Hg (were 10, 9 and 8): a coinbase pays at most 5 Hg from block 1
+        #    (Curve I).
         self.log.info("Test transaction resurrection during a re-org")
+        # F-726: the spends of the blocks the earlier cases re-orged out pay witness v2 outputs
+        # now, which relay policy takes (it refused the OP_TRUE ones), so they came back into
+        # the relaypool and stay there (this test mines only its own blocks). The checks below
+        # compare against that set (they compared against an empty relaypool).
+        stale = set(self.nodes[0].getrawrelaypool())
         self.move_tip(76)
         self.next_block(77)
-        tx77 = self.create_and_sign_transaction(out[24], 10 * COIN)
+        tx77 = self.create_and_sign_transaction(out[24], 1 * COIN)
         b77 = self.update_block(77, [tx77])
         self.send_blocks([b77], True)
         self.save_spendable_output()
 
         self.next_block(78)
-        tx78 = self.create_tx(tx77, 0, 9 * COIN)
+        tx78 = self.create_tx(tx77, 0, 9 * COIN // 10)
         b78 = self.update_block(78, [tx78])
         self.send_blocks([b78], True)
 
         self.next_block(79)
-        tx79 = self.create_tx(tx78, 0, 8 * COIN)
+        tx79 = self.create_tx(tx78, 0, 8 * COIN // 10)
         b79 = self.update_block(79, [tx79])
         self.send_blocks([b79], True)
 
         # relaypool should be empty
-        assert_equal(len(self.nodes[0].getrawrelaypool()), 0)
+        assert_equal(set(self.nodes[0].getrawrelaypool()), stale)
 
         self.move_tip(77)
         b80 = self.next_block(80, spend=out[25])
@@ -1227,25 +1018,19 @@ class FullBlockTest(QuicksilverTestFramework):
 
         # now check that tx78 and tx79 have been put back into the peer's relaypool
         relaypool = self.nodes[0].getrawrelaypool()
-        assert_equal(len(relaypool), 2)
+        assert_equal(len(relaypool), len(stale) + 2)
+        assert_equal(set(relaypool) - stale, {tx78.hash, tx79.hash})
         assert tx78.hash in relaypool
         assert tx79.hash in relaypool
 
-        # Test invalid opcodes in dead execution paths.
+        # Extend the chain
         #
         #  -> b81 (26) -> b82 (27) -> b83 (28)
         #
-        self.log.info("Accept a block with invalid opcodes in dead execution paths")
-        self.next_block(83)
-        op_codes = [OP_IF, OP_INVALIDOPCODE, OP_ELSE, OP_TRUE, OP_ENDIF]
-        script = CScript(op_codes)
-        tx1 = self.create_and_sign_transaction(out[28], out[28].vout[0].nValue, script)
-
-        tx2 = self.create_and_sign_transaction(tx1, 0, CScript([OP_TRUE]))
-        tx2.vin[0].scriptSig = CScript([OP_FALSE])
-        tx2.rehash()
-
-        b83 = self.update_block(83, [tx1, tx2])
+        # F-726: b83 paid a bare output script with an invalid opcode in a dead branch and spent
+        # it. Bare output scripts are refused from block 1, so the case goes; b83 stays as a
+        # plain block spending out[28], as the chain below builds on it.
+        b83 = self.next_block(83, spend=out[28])
         self.send_blocks([b83], True)
         self.save_spendable_output()
 
@@ -1257,18 +1042,18 @@ class FullBlockTest(QuicksilverTestFramework):
         self.log.info("Test re-orging blocks with OP_RETURN in them")
         self.next_block(84)
         tx1 = self.create_tx(out[29], 0, 0, CScript([OP_RETURN]))
-        tx1.vout.append(CTxOut(0, CScript([OP_TRUE])))
-        tx1.vout.append(CTxOut(0, CScript([OP_TRUE])))
-        tx1.vout.append(CTxOut(0, CScript([OP_TRUE])))
-        tx1.vout.append(CTxOut(0, CScript([OP_TRUE])))
+        tx1.vout.append(CTxOut(0, self.v2_spk))
+        tx1.vout.append(CTxOut(0, self.v2_spk))
+        tx1.vout.append(CTxOut(0, self.v2_spk))
+        tx1.vout.append(CTxOut(0, self.v2_spk))
         tx1.calc_sha256()
-        self.sign_tx(tx1, out[29])
+        prove_tx_pow(tx1, anchor_height=self.current_tx_anchor_height())  # create_tx signed; the outputs grew
         tx1.rehash()
         tx2 = self.create_tx(tx1, 1, 0, CScript([OP_RETURN]))
         tx2.vout.append(CTxOut(0, CScript([OP_RETURN])))
         tx3 = self.create_tx(tx1, 2, 0, CScript([OP_RETURN]))
-        tx3.vout.append(CTxOut(0, CScript([OP_TRUE])))
-        tx4 = self.create_tx(tx1, 3, 0, CScript([OP_TRUE]))
+        tx3.vout.append(CTxOut(0, self.v2_spk))
+        tx4 = self.create_tx(tx1, 3, 0, self.v2_spk)
         tx4.vout.append(CTxOut(0, CScript([OP_RETURN])))
         tx5 = self.create_tx(tx1, 4, 0, CScript([OP_RETURN]))
 
@@ -1294,7 +1079,7 @@ class FullBlockTest(QuicksilverTestFramework):
 
         # trying to spend the OP_RETURN output is rejected
         self.next_block("89a", spend=out[32])
-        tx = self.create_tx(tx1, 0, 0, CScript([OP_TRUE]))
+        tx = self.create_tx(tx1, 0, 0, self.v2_spk)
         b89a = self.update_block("89a", [tx])
         self.send_blocks([b89a], success=False, reject_reason='bad-txns-inputs-missingorspent', reconnect=True)
 
@@ -1304,22 +1089,35 @@ class FullBlockTest(QuicksilverTestFramework):
             self.helper_peer = self.nodes[0].add_p2p_connection(P2PDataStore(), supports_v2_p2p=False)
         self.log.info("Test a re-org of one week's worth of blocks (1088 blocks)")
 
+        # F-726: each block spends a mature coinbase, and that spend carries the OP_RETURN filler
+        # as a second output (the filler was a second transaction spending the first one's
+        # bare output; every spend now needs an SLH-DSA signature, about 0.7 s each on the
+        # node, and 2,176 of them would add about 25 minutes). The spends are signed ahead on
+        # PRESIGN_THREADS worker threads as their coinbases are saved: a NONE|ANYONECANPAY
+        # signature covers only the coin and the input, not the outputs or the PoW tail.
         self.move_tip(88)
         LARGE_REORG_SIZE = 1088
         blocks = []
         spend = out[32]
+        self.presign(spend)
+        for saved in self.spendable_outputs:
+            self.presign(saved.vtx[0])
         for i in range(89, LARGE_REORG_SIZE + 89):
             b = self.next_block(i, spend)
-            tx = CTransaction()
-            script_length = (MAX_BLOCK_WEIGHT - b.get_weight() - FILLER_TX_WEIGHT_OVERHEAD) // 4
-            script_output = CScript([b'\x00' * script_length])
-            tx.vin.append(CTxIn(COutPoint(b.vtx[1].sha256, 0)))
-            tx.vout.append(CTxOut(b.vtx[1].vout[0].nValue, script_output))
-            b = self.update_block(i, [tx])
-            assert_equal(b.get_weight(), MAX_BLOCK_WEIGHT)
+            tx = b.vtx[1]
+            tx.vout.append(CTxOut(0, CScript([OP_RETURN, b'\x00' * 0x10000])))
+            length = 0x10000 + (MAX_BLOCK_WEIGHT - b.get_weight()) // 4
+            tx.vout[-1].scriptPubKey = CScript([OP_RETURN, b'\x00' * length])
+            prove_tx_pow(tx, anchor_height=self.block_heights[b.hashPrevBlock])
+            b = self.update_block(i, [])
+            assert_equal(b.get_weight(), FULL_BLOCK_WEIGHT_ONE_SPEND)
             blocks.append(b)
             self.save_spendable_output()
+            self.presign(b.vtx[0])
             spend = self.get_spendable_output()
+        self.presign_pool.shutdown(cancel_futures=True)
+        self.presign_pool = None
+        self.presigned.clear()
 
         self.send_blocks(blocks, True, timeout=2440)
         chain1_tip = i
@@ -1368,38 +1166,124 @@ class FullBlockTest(QuicksilverTestFramework):
         return self.block_heights[self.tip.hashPrevBlock]
 
     # this is a little handier to use than the version in blocktools.py
+    # F-726: the output and the change pay the test's witness v2 script (they were bare OP_TRUE
+    # scripts), and the input is signed, as every coin is witness v2.
     def create_tx(self, spend_tx, n, value, output_script=None):
         if output_script is None:
-            output_script = CScript([OP_TRUE, OP_DROP] * 15 + [OP_TRUE])
+            output_script = self.v2_spk
         tx = create_tx_with_script(spend_tx, n, amount=value, output_script=output_script)
         change = spend_tx.vout[n].nValue - value
         if change > 0:
-            tx.vout.append(CTxOut(change, CScript([OP_TRUE])))
+            tx.vout.append(CTxOut(change, self.v2_spk))
+        self.sign_inputs(tx, spend_tx)
         prove_tx_pow(tx, anchor_height=self.current_tx_anchor_height())
         return tx
 
+    def sign_inputs(self, tx, spend_tx):
+        """Sign every input of tx that spends one of spend_tx's witness v2 outputs."""
+        values = []
+        for txin in tx.vin:
+            n = txin.prevout.n
+            ours = txin.prevout.hash == spend_tx.sha256 and n < len(spend_tx.vout) and spend_tx.vout[n].scriptPubKey == self.v2_spk
+            values.append(spend_tx.vout[n].nValue if ours else None)
+        while len(tx.wit.vtxinwit) < len(tx.vin):
+            tx.wit.vtxinwit.append(CTxInWitness())
+        todo = []
+        for i, value in enumerate(values):
+            if value is None:
+                continue
+            key = self.presign_key(tx, i, value)
+            future = self.presigned.pop(key, None)
+            if future is not None:
+                tx.wit.vtxinwit[i].scriptWitness.stack = future.result()
+            else:
+                todo.append(i)
+        if todo:
+            self.signer.sign_tx(tx, spend_values=[values[i] if i in todo else None for i in range(len(tx.vin))])
+
+    @staticmethod
+    def presign_key(tx, i, value):
+        txin = tx.vin[i]
+        return (txin.prevout.hash, txin.prevout.n, txin.nSequence, tx.version, tx.nLockTime, value)
+
+    def presign(self, spend_tx, n=0):
+        """Sign, on a worker thread, a later create_tx spend of spend_tx's output n (its default
+        nSequence, version and nLockTime): a NONE|ANYONECANPAY signature covers only those, the
+        outpoint and the value."""
+        if self.presign_pool is None:
+            local = threading.local()
+            node = self.nodes[0]
+            # One signer, on its own RPC connection, per thread. Made here, one at a time: a
+            # MiniVault scans the UTXO set when made, and the node runs one scan at a time.
+            signers = queue.Queue()
+            for _ in range(PRESIGN_THREADS):
+                signers.put(MiniVault(get_rpc_proxy(node.url, node.index, timeout=node.rpc_timeout),
+                                      mode=MiniVaultMode.ADDRESS_SLHDSA, tag_name="feature_block"))
+
+            def init():
+                local.signer = signers.get()
+
+            def sign(skeleton, value):
+                local.signer.sign_tx(skeleton, spend_values=[value])
+                return list(skeleton.wit.vtxinwit[0].scriptWitness.stack)
+
+            self.presign_pool = ThreadPoolExecutor(max_workers=PRESIGN_THREADS, initializer=init)
+            self._presign_fn = sign
+        skeleton = create_tx_with_script(spend_tx, n, amount=spend_tx.vout[n].nValue, output_script=self.v2_spk)
+        key = self.presign_key(skeleton, 0, spend_tx.vout[n].nValue)
+        if key not in self.presigned:
+            self.presigned[key] = self.presign_pool.submit(self._presign_fn, skeleton, spend_tx.vout[n].nValue)
+
     # sign a transaction, using the key we know about
-    # this signs input 0 in tx, which is assumed to be spending output 0 in spend_tx
+    # this signs the inputs of tx that spend spend_tx's (witness v2) outputs, then proves it
     def sign_tx(self, tx, spend_tx):
-        scriptPubKey = bytearray(spend_tx.vout[0].scriptPubKey)
-        if (scriptPubKey[0] == OP_TRUE):  # an anyone-can-spend
-            tx.vin[0].scriptSig = CScript()
-            prove_tx_pow(tx, anchor_height=self.current_tx_anchor_height())
-            return
-        sign_input_legacy(tx, 0, spend_tx.vout[0].scriptPubKey, self.coinbase_key)
+        self.sign_inputs(tx, spend_tx)
         prove_tx_pow(tx, anchor_height=self.current_tx_anchor_height())
 
     def create_and_sign_transaction(self, spend_tx, value, output_script=None):
-        if output_script is None:
-            output_script = CScript([OP_TRUE])
         tx = self.create_tx(spend_tx, 0, value, output_script=output_script)
-        self.sign_tx(tx, spend_tx)
         tx.rehash()
+        return tx
+
+    def commit_witness(self, block):
+        """Re-derive the coinbase's witness commitment: present when a transaction in the block
+        carries a witness (every spend does from block 1, F-726), else absent."""
+        coinbase = block.vtx[0]
+        coinbase.vout = [o for o in coinbase.vout if not is_witness_commitment(o)]
+        coinbase.wit.vtxinwit = []
+        if any(not tx.wit.is_null() for tx in block.vtx[1:]):
+            add_witness_commitment(block)
+        else:
+            coinbase.rehash()
+            block.hashMerkleRoot = block.calc_merkle_root()
+            block.rehash()
+
+    def filler_tx(self, block, spend_tx, target_weight):
+        """A transaction spending spend_tx's output 0 into one OP_RETURN output (it was a bare
+        script) sized so that block plus it weighs as much as possible without passing
+        target_weight. The block's weight is linear in the filler's length once its push is a
+        PUSHDATA4 (over 65,535 bytes), so one trial block fixes the length."""
+        def make(length):
+            tx = CTransaction()
+            tx.vin.append(CTxIn(COutPoint(spend_tx.sha256, 0)))
+            tx.vout.append(CTxOut(spend_tx.vout[0].nValue, CScript([OP_RETURN, b'\x00' * length])))
+            self.sign_inputs(tx, spend_tx)
+            prove_tx_pow(tx, anchor_height=self.block_heights[block.hashPrevBlock])
+            return tx
+
+        trial_length = 0x10000
+        tx = make(trial_length)
+        trial = CBlock(block)
+        trial.vtx = copy.deepcopy(block.vtx) + [tx]
+        self.commit_witness(trial)
+        length = trial_length + (target_weight - trial.get_weight()) // 4
+        tx.vout[0].scriptPubKey = CScript([OP_RETURN, b'\x00' * length])
+        prove_tx_pow(tx, anchor_height=self.block_heights[block.hashPrevBlock])
         return tx
 
     def next_block(self, number, spend=None, additional_coinbase_value=0, *, script=None, version=4):
         if script is None:
-            script = CScript([OP_TRUE])
+            script = self.v2_spk
         if self.tip is None:
             base_block_hash = self.genesis_hash
             block_time = int(time.time()) + 1
@@ -1408,7 +1292,7 @@ class FullBlockTest(QuicksilverTestFramework):
             block_time = self.tip.nTime + 1
         # First create the coinbase
         height = self.block_heights[base_block_hash] + 1
-        coinbase = create_coinbase(height, self.coinbase_pubkey)
+        coinbase = create_coinbase(height, script_pubkey=self.v2_spk)
         coinbase.vout[0].nValue += additional_coinbase_value
         coinbase.rehash()
         prev_congestion = self.block_congestion[base_block_hash]
@@ -1417,12 +1301,30 @@ class FullBlockTest(QuicksilverTestFramework):
                                  prev_congestion=prev_congestion)
         else:
             tx = self.create_tx(spend, 0, spend.vout[0].nValue, output_script=script)
-            self.sign_tx(tx, spend)
+            # F-726: a zero-value OP_RETURN tag makes every spend built here a new transaction.
+            # The txid leaves the (deterministic) SLH-DSA signature out, so two spends of one coin
+            # were otherwise the same transaction: b3's spend of out[1] would be b2's, still on
+            # the active chain, and b17/b18 (spends of "a re-org'ed out tx") would be valid. The
+            # random legacy ECDSA signature in the txid used to tell them apart. create_tx has
+            # signed (NONE|ANYONECANPAY leaves the outputs out); prove again with the tag.
+            self.spend_tag += 1
+            tx.vout.append(CTxOut(0, CScript([OP_RETURN, self.spend_tag.to_bytes(4, 'little')])))
             prove_tx_pow(tx, anchor_height=height - 1)
             block = create_block(base_block_hash, coinbase, block_time, version=version, txlist=[tx],
                                  prev_congestion=prev_congestion)
+            # The spend carries a witness: commit to it, and re-derive the congestion multiplier
+            # from the weight with the commitment.
+            self.commit_witness(block)
+            block.nCongestion = next_congestion_multiplier(prev_congestion, block.get_weight())
         # Block is created. Find a valid nonce.
         block.solve()
+        # F-726: the node's SLH-DSA signatures are deterministic, and the txid leaves them out, so
+        # two blocks built alike on one parent (b2 and b3, say: same coinbase, same spend, same
+        # time) are now the same block; the random legacy ECDSA signature in the txid made them
+        # differ. Move such a block's time on by a second until it is new.
+        while block.sha256 in self.block_heights:
+            block.nTime += 1
+            block.solve()
         self.tip = block
         self.block_heights[block.sha256] = height
         self.block_congestion[block.sha256] = block.nCongestion
@@ -1460,6 +1362,7 @@ class FullBlockTest(QuicksilverTestFramework):
                 prove_tx_pow(tx, anchor_height=anchor_height)
         self.add_transactions_to_block(block, new_transactions)
         old_sha256 = block.sha256
+        self.commit_witness(block)
         block.hashMerkleRoot = block.calc_merkle_root()
         # The added transactions changed the weight, so the multiplier the parent implies
         # changed with it — the same re-derivation node::RegenerateCommitments does on the

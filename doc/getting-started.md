@@ -243,15 +243,12 @@ the id the helper lists:
 
 To use a helper you built yourself instead, see [GPU Solver](gpu-solver.md).
 
-## Move coins to slhdsa addresses
+## Addresses
 
-From block 27,000 the vault makes slhdsa (post-quantum) addresses for receiving
-and for change. From block 27,288 coins at any older address can no longer
-move. Between those two heights, run `migrationplan` to list the addresses that
-still hold older coins, then `migrateaddress` once per address and submit the
-transactions it returns with `sendrawtransaction`. Keep the vault unlocked
-until each one is done: a large address can take hours of proof of work. See
-[The post-quantum fork](design/pq-fork.md#moving-coins).
+The vault makes slhdsa (post-quantum) addresses for receiving and for change,
+and spends only coins at slhdsa addresses. Since block 27,288 a coin at any
+older address can no longer move; `listunspent` lists it with `spendable`
+false. See [The post-quantum fork](design/pq-fork.md#moving-coins).
 
 ## Get help or report a problem
 

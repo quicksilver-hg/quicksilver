@@ -13,7 +13,7 @@ proof-of-work is **Cuckatoo** (not SHA256d), and the chain is **feeless** with a
 ## 1. Request
 
 ```
-getblocktemplate {"rules": ["segwit"]}
+getblocktemplate
 ```
 
 ## 2. The `pow` object (block PoW descriptor)

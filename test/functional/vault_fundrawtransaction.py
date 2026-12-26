@@ -10,8 +10,6 @@ import re
 from decimal import Decimal
 from test_framework.address import (
     address_to_scriptpubkey,
-    script_to_p2sh,
-    script_to_p2wsh,
 )
 
 from test_framework.descriptors import descsum_create
@@ -20,7 +18,6 @@ from test_framework.messages import (
     CTransaction,
     CTxOut,
 )
-from test_framework.script_util import keys_to_multisig_script
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.util import (
     assert_equal,
@@ -28,7 +25,8 @@ from test_framework.util import (
     assert_greater_than_or_equal,
     assert_raises_rpc_error,
 )
-from test_framework.vault_util import generate_keypair, VaultUnlock
+from test_framework.vault import create_deterministic_address_shg1_slhdsa
+from test_framework.vault_util import VaultUnlock
 
 ERR_NOT_ENOUGH_PRESET_INPUTS = "The preselected coins total amount does not cover the transaction target. " \
                                "Please allow other inputs to be automatically selected or include more coins manually"
@@ -81,9 +79,9 @@ class RawTransactionsTest(QuicksilverTestFramework):
         Only allow UTXOs of the given type
         """
         if outputtype in ["p2pkh", "pkh"]:
-            prefixes = ["pkh(", "sh(multi("]
+            prefixes = ["pkh("]
         elif outputtype in ["bech32", "wpkh"]:
-            prefixes = ["wpkh(", "wsh("]
+            prefixes = ["wpkh("]
         else:
             assert False, f"Unknown output type {outputtype}"
 
@@ -125,14 +123,12 @@ class RawTransactionsTest(QuicksilverTestFramework):
         self.test_invalid_option()
         self.test_invalid_change_address()
         self.test_valid_change_address()
-        self.test_change_type()
         self.test_coin_selection()
         self.test_two_vin()
         self.test_two_vin_two_vout()
         self.test_invalid_input()
         self.test_accounting_p2pkh()
         self.test_accounting_p2pkh_multi_out()
-        self.test_p2sh_funding()
         self.test_locked_vault()
         self.test_many_inputs_accounting()
         self.test_many_inputs_send()
@@ -153,7 +149,7 @@ class RawTransactionsTest(QuicksilverTestFramework):
         self.nodes[1].createvault("fundtx_duplicate_outputs")
         w = self.nodes[1].get_vault_rpc("fundtx_duplicate_outputs")
 
-        addr = w.getnewaddress(address_type="bech32")
+        addr = w.getnewaddress()
         self.nodes[0].sendtoaddress(addr, 5)
         self.generate(self.nodes[0], 1)
 
@@ -178,15 +174,18 @@ class RawTransactionsTest(QuicksilverTestFramework):
         self.nodes[3].createvault(vault_name="wtrack", disable_private_keys=True)
         wtrack = self.nodes[3].get_vault_rpc('wtrack')
         tracked_address = self.nodes[0].getnewaddress()
-        tracked_pubkey = self.nodes[0].getaddressinfo(tracked_address)["pubkey"]
-        self.tracked_amount = Decimal(200)
-        wtrack.importpubkey(tracked_pubkey, "", True)
+        # The address's public slh() descriptor (slhdsa-only addresses from block 1; importpubkey
+        # makes secp scripts only). 20 Hg, not 200: a Curve I coinbase is at most 5 Hg.
+        tracked_desc = self.nodes[0].getaddressinfo(tracked_address)["desc"]
+        self.tracked_amount = Decimal(20)
+        assert wtrack.importdescriptors([{"desc": tracked_desc, "timestamp": "now"}])[0]["success"]
         self.tracked_utxo = self.create_outpoints(self.nodes[0], outputs=[{tracked_address: self.tracked_amount}])[0]
 
         # Lock UTXO so nodes[0] doesn't accidentally spend it
         self.nodes[0].lockunspent(False, [self.tracked_utxo])
 
-        self.nodes[0].sendtoaddress(self.nodes[3].get_vault_rpc(self.default_vault_name).getnewaddress(), self.tracked_amount / 10)
+        # 20 Hg, as before the tracked amount went from 200 to 20 Hg (later cases spend 1 Hg of it with change)
+        self.nodes[0].sendtoaddress(self.nodes[3].get_vault_rpc(self.default_vault_name).getnewaddress(), self.tracked_amount)
 
         self.nodes[0].sendtoaddress(self.nodes[2].getnewaddress(), 1.5)
         self.nodes[0].sendtoaddress(self.nodes[2].getnewaddress(), 1.0)
@@ -313,19 +312,6 @@ class RawTransactionsTest(QuicksilverTestFramework):
         dec_tx  = self.nodes[2].decoderawtransaction(rawtxfund['hex'])
         out = dec_tx['vout'][0]
         assert_equal(change, out['output_script']['address'])
-
-    def test_change_type(self):
-        self.log.info("Test fundrawtxn with a provided change type")
-        utx = get_unspent(self.nodes[2].listunspent(), 5)
-
-        inputs  = [ {'txid' : utx['txid'], 'vout' : utx['vout']} ]
-        outputs = [{self.nodes[0].getnewaddress() : Decimal(4.0)}]
-        rawtx   = self.nodes[2].createrawtransaction(inputs, outputs)
-        assert_raises_rpc_error(-3, "JSON value of type null is not of expected type string", self.nodes[2].fundrawtransaction, rawtx, change_type=None)
-        assert_raises_rpc_error(-5, "Unknown change type ''", self.nodes[2].fundrawtransaction, rawtx, change_type='')
-        rawtx = self.nodes[2].fundrawtransaction(rawtx, change_type='bech32')
-        dec_tx = self.nodes[2].decoderawtransaction(rawtx['hex'])
-        assert_equal('witness_v0_keyhash', dec_tx['vout'][rawtx['changepos']]['output_script']['type'])
 
     def test_coin_selection(self):
         self.log.info("Test fundrawtxn with a vin < required amount")
@@ -460,18 +446,6 @@ class RawTransactionsTest(QuicksilverTestFramework):
         assert "fees" not in self.nodes[0].getrelaypoolentry(txId)
 
         self.unlock_utxos(self.nodes[0])
-
-    def test_p2sh_funding(self):
-        """F-677: the relay pool takes only P2PKH, P2WPKH and OP_RETURN outputs, so the vault refuses
-        to fund a payment to a P2SH or P2WSH multisig address (once 2-of-2 and 4-of-5 multisig tests)."""
-        self.log.info("Test that funding a payment to a multisig address is refused")
-        pubkeys = [generate_keypair()[1] for _ in range(2)]
-        multisig = keys_to_multisig_script(pubkeys, k=2)
-        for address in [script_to_p2sh(multisig), script_to_p2wsh(multisig)]:
-            refusal = f"Error: Only base58, bech32 and slhdsa addresses are accepted. {address} is not one."
-            rawtx = self.nodes[0].createrawtransaction([], [{address: 1.1}])
-            assert_raises_rpc_error(-4, refusal, self.nodes[0].fundrawtransaction, rawtx)
-            assert_raises_rpc_error(-6, refusal, self.nodes[0].sendtoaddress, address, 1.1)
 
     def test_locked_vault(self):
         self.log.info("Test fundrawtxn with locked vault and hardened derivation")
@@ -622,18 +596,10 @@ class RawTransactionsTest(QuicksilverTestFramework):
 
         self.nodes[3].loadvault('wtrack')
         wtrack = self.nodes[3].get_vault_rpc('wtrack')
-        # Setup change addresses for the tracking vault
-        desc_import = [{
-            "desc": descsum_create("wpkh(squb6UShJgvLuWbXjMRbSTY6wi5iU8y2qWsaoDXsoeUy4X3Mgt6KGWHzuJQt7HZWA3zovAPBjp2eUqx1rHY3TDMehr5xWqunHpMftHsZkJ72Lwq/1/*)"),
-            "timestamp": "now",
-            "internal": True,
-            "active": True,
-            "keypool": True,
-            "range": [0, 100],
-        }]
-        wtrack.importdescriptors(desc_import)
-
-        result = wtrack.fundrawtransaction(rawtx)
+        # Change goes to a named address: from block 1 change is slhdsa (D8), and a key-disabled vault
+        # derives no slhdsa change (a public slh() range does not expand; was an active public wpkh range)
+        w3 = self.nodes[3].get_vault_rpc(self.default_vault_name)
+        result = wtrack.fundrawtransaction(rawtx, change_address=w3.getrawchangeaddress())
         res_dec = self.nodes[0].decoderawtransaction(result["hex"])
         assert_equal(len(res_dec["vin"]), 1)
         assert_equal(res_dec["vin"][0]["txid"], self.tracked_utxo['txid'])
@@ -707,14 +673,16 @@ class RawTransactionsTest(QuicksilverTestFramework):
         vault = self.nodes[0].get_vault_rpc(self.default_vault_name)
         recipient = self.nodes[0].get_vault_rpc("large")
         outputs = {}
-        rawtx = recipient.createrawtransaction([], [{vault.getnewaddress(): 147.99899260}])
+        # 59 inputs, not 1480: a witness v2 input (slhdsa-only outputs from block 1) weighs about 30
+        # P2WPKH inputs, so 59 of them (about 473,000 WU) are over the max standard weight as 1480 were.
+        rawtx = recipient.createrawtransaction([], [{vault.getnewaddress(): Decimal("0.1") * 59 - Decimal("0.00100740")}])
 
-        # Make 1500 0.1 Hg outputs. The amount targeted for funding has an exact-value
+        # Make 60 0.1 Hg outputs. The amount targeted for funding has an exact-value
         # solution using these outputs, but selecting them would make the transaction too
         # large. For now we just check that we get an error.
         # First, force the vault to bulk-generate the addresses we'll need.
-        recipient.keypoolrefill(1500)
-        for _ in range(1500):
+        recipient.keypoolrefill(60)
+        for _ in range(60):
             outputs[recipient.getnewaddress()] = 0.1
         vault.sendmany(outputs)
         self.generate(self.nodes[0], 10)
@@ -725,33 +693,35 @@ class RawTransactionsTest(QuicksilverTestFramework):
 
     def test_external_inputs(self):
         self.log.info("Test funding with external inputs")
-        privkey, _ = generate_keypair(wif=True)
         self.nodes[2].createvault("extfund")
         vault = self.nodes[2].get_vault_rpc("extfund")
 
-        # Make a weird but signable script. sh(pkh()) descriptor accomplishes this
-        desc = descsum_create("sh(pkh({}))".format(privkey))
-        res = self.nodes[0].importdescriptors([{"desc": desc, "timestamp": "now"}])
+        # A single-key slh() coin (slhdsa-only outputs from block 1; the P2SH sh(pkh()) script used
+        # here before, and its pubkeys/scripts solving data, went with P2SH)
+        addr, private_desc = create_deterministic_address_shg1_slhdsa("fundrawtransaction external")
+        res = self.nodes[0].importdescriptors([{"desc": private_desc, "timestamp": "now"}])
         assert res[0]["success"]
-        addr = self.nodes[0].deriveaddresses(desc)[0]
-        addr_info = self.nodes[0].getaddressinfo(addr)
+        desc = self.nodes[0].getdescriptorinfo(private_desc)["descriptor"]
 
         self.nodes[0].sendtoaddress(vault.getnewaddress(), 10)
-        # The vault pays no P2SH address (F-677): that coin is mined directly, after the payment
-        # above so that payment cannot spend it.
-        self.mine_outpoints(self.nodes[0], outputs=[{addr: 10}])
+        self.nodes[0].sendtoaddress(addr, 10)
         self.generate(self.nodes[0], 6)
         ext_utxo = self.nodes[0].listunspent(addresses=[addr])[0]
 
-        # An external input without solving data should result in an error
+        # (An external input without solving data was an error for the P2SH coin. A witness v2
+        # program is its SLH-DSA public key, so an slhdsa coin's spend size is known from its
+        # script alone: that case went with P2SH.)
         raw_tx = vault.createrawtransaction([ext_utxo], [{self.nodes[0].getnewaddress(): ext_utxo["amount"] / 2}])
-        assert_raises_rpc_error(-4, "Not solvable pre-selected input COutPoint(%s, %s)" % (ext_utxo["txid"][0:10], ext_utxo["vout"]), vault.fundrawtransaction, raw_tx)
 
         # Error conditions
         assert_raises_rpc_error(-5, 'Pubkey "not a pubkey" must be a hex string', vault.fundrawtransaction, raw_tx, solving_data={"pubkeys":["not a pubkey"]})
         assert_raises_rpc_error(-5, 'Pubkey "01234567890a0b0c0d0e0f" must have a length of either 33 or 65 bytes', vault.fundrawtransaction, raw_tx, solving_data={"pubkeys":["01234567890a0b0c0d0e0f"]})
-        assert_raises_rpc_error(-5, "'not a script' is not hex", vault.fundrawtransaction, raw_tx, solving_data={"scripts":["not a script"]})
         assert_raises_rpc_error(-8, "Unable to parse descriptor 'not a descriptor'", vault.fundrawtransaction, raw_tx, solving_data={"descriptors":["not a descriptor"]})
+        # F-726 (owner ruling 2026-12-23, 8c): there are no script spends to solve, so `scripts` is
+        # an unknown key, refused rather than ignored, as is any other unknown key.
+        assert_raises_rpc_error(-3, "Unexpected key scripts", vault.fundrawtransaction, raw_tx, solving_data={"scripts": ["51"]})
+        assert_raises_rpc_error(-3, "Unexpected key scripts", vault.send, [{self.nodes[0].getnewaddress(): 1}], options={"inputs": [ext_utxo], "solving_data": {"scripts": ["51"]}})
+        assert_raises_rpc_error(-3, "Unexpected key scripts", vault.vaultcreatefundedpsqt, [ext_utxo], [{self.nodes[0].getnewaddress(): 1}], 0, {"solving_data": {"scripts": ["51"]}})
         assert_raises_rpc_error(-8, "Invalid parameter, missing vout key", vault.fundrawtransaction, raw_tx, input_weights=[{"txid": ext_utxo["txid"]}])
         assert_raises_rpc_error(-8, "Invalid parameter, vout cannot be negative", vault.fundrawtransaction, raw_tx, input_weights=[{"txid": ext_utxo["txid"], "vout": -1}])
         assert_raises_rpc_error(-8, "Invalid parameter, missing weight key", vault.fundrawtransaction, raw_tx, input_weights=[{"txid": ext_utxo["txid"], "vout": ext_utxo["vout"]}])
@@ -759,13 +729,7 @@ class RawTransactionsTest(QuicksilverTestFramework):
         assert_raises_rpc_error(-8, "Invalid parameter, weight cannot be less than 165", vault.fundrawtransaction, raw_tx, input_weights=[{"txid": ext_utxo["txid"], "vout": ext_utxo["vout"], "weight": -1}])
         assert_raises_rpc_error(-8, "Invalid parameter, weight cannot be greater than", vault.fundrawtransaction, raw_tx, input_weights=[{"txid": ext_utxo["txid"], "vout": ext_utxo["vout"], "weight": 400001}])
 
-        # But funding should work when the solving data is provided
-        funded_tx = vault.fundrawtransaction(raw_tx, solving_data={"pubkeys": [addr_info['pubkey']], "scripts": [addr_info["embedded"]["output_script"]]})
-        signed_tx = vault.signrawtransactionwithvault(funded_tx['hex'])
-        assert not signed_tx['complete']
-        signed_tx = self.nodes[0].signrawtransactionwithvault(signed_tx['hex'])
-        assert signed_tx['complete']
-
+        # Funding works when the solving data is provided
         funded_tx = vault.fundrawtransaction(raw_tx, solving_data={"descriptors": [desc]})
         signed_tx1 = vault.signrawtransactionwithvault(funded_tx['hex'])
         assert not signed_tx1['complete']
@@ -811,7 +775,7 @@ class RawTransactionsTest(QuicksilverTestFramework):
         # Create and fund the vault with 5 Hg
         self.nodes[2].createvault("test_preset_inputs")
         vault = self.nodes[2].get_vault_rpc("test_preset_inputs")
-        addr1 = vault.getnewaddress(address_type="bech32")
+        addr1 = vault.getnewaddress()
         self.nodes[0].sendtoaddress(addr1, 5)
         self.generate(self.nodes[0], 1)
 
@@ -854,7 +818,7 @@ class RawTransactionsTest(QuicksilverTestFramework):
         # verify that the dynamically set 'add_inputs=false' value works.
 
         # Fund vault with 2 outputs, 5 Hg each.
-        addr2 = vault.getnewaddress(address_type="bech32")
+        addr2 = vault.getnewaddress()
         source_tx = self.nodes[0].send(outputs=[{addr1: 5}, {addr2: 5}], change_position=0)
         self.generate(self.nodes[0], 1)
 
@@ -951,7 +915,7 @@ class RawTransactionsTest(QuicksilverTestFramework):
         vault = self.nodes[2].get_vault_rpc("test_preset_inputs_selection")
         outputs = {}
         for _ in range(4):
-            outputs[vault.getnewaddress(address_type="bech32")] = 5
+            outputs[vault.getnewaddress()] = 5
         self.nodes[0].sendmany(outputs)
         self.generate(self.nodes[0], 1)
 
@@ -974,7 +938,7 @@ class RawTransactionsTest(QuicksilverTestFramework):
         # prior to coin selection, it may create a transaction that does not fund the full payment
         # amount, so the recipient no longer receives the selected target of 29 Hg.
 
-        assert_raises_rpc_error(-4, "Insufficient funds", vault.send, outputs=[{vault.getnewaddress(address_type="bech32"): 29}], options=options)
+        assert_raises_rpc_error(-4, "Insufficient funds", vault.send, outputs=[{vault.getnewaddress(): 29}], options=options)
 
         self.nodes[2].unloadvault("test_preset_inputs_selection")
 
@@ -984,21 +948,21 @@ class RawTransactionsTest(QuicksilverTestFramework):
         self.nodes[2].createvault("test_weight_calculation")
         vault = self.nodes[2].get_vault_rpc("test_weight_calculation")
 
-        addr = vault.getnewaddress(address_type="bech32")
-        ext_addr = self.nodes[0].getnewaddress(address_type="bech32")
+        addr = vault.getnewaddress()
+        ext_addr = self.nodes[0].getnewaddress()
         utxo, ext_utxo = self.create_outpoints(self.nodes[0], outputs=[{addr: 5}, {ext_addr: 5}])
 
-        self.nodes[0].sendtoaddress(vault.getnewaddress(address_type="bech32"), 5)
+        self.nodes[0].sendtoaddress(vault.getnewaddress(), 5)
         self.generate(self.nodes[0], 1)
 
-        rawtx = vault.createrawtransaction([utxo], [{self.nodes[0].getnewaddress(address_type="bech32"): 8}])
-        fundedtx = vault.fundrawtransaction(rawtx, change_type="bech32")
+        rawtx = vault.createrawtransaction([utxo], [{self.nodes[0].getnewaddress(): 8}])
+        fundedtx = vault.fundrawtransaction(rawtx)
         assert "fee" not in fundedtx
 
         # Using the other output exercises external input weights.
         rawtx = vault.createrawtransaction([ext_utxo], [{self.nodes[0].getnewaddress(): 13}])
         ext_desc = self.nodes[0].getaddressinfo(ext_addr)["desc"]
-        fundedtx = vault.fundrawtransaction(rawtx, change_type="bech32", solving_data={"descriptors": [ext_desc]})
+        fundedtx = vault.fundrawtransaction(rawtx, solving_data={"descriptors": [ext_desc]})
         assert "fee" not in fundedtx
 
         self.nodes[2].unloadvault("test_weight_calculation")
@@ -1009,19 +973,23 @@ class RawTransactionsTest(QuicksilverTestFramework):
         self.nodes[2].createvault("test_weight_limits")
         vault = self.nodes[2].get_vault_rpc("test_weight_limits")
 
+        # Witness v2 inputs (slhdsa-only outputs from block 1): 164 WU of outpoint, sequence and empty
+        # scriptSig, plus a witness of 1 + 3 + 7856 (DEFAULT SLH-DSA signature) + 1 (any other hash type).
+        # About 30 P2WPKH inputs each, so 60 outputs stand for the 1472 P2WPKH ones.
+        v2_input_weight = 164 + 1 + 3 + 7856 + 1
         outputs = []
-        for _ in range(1472):
-            outputs.append({vault.getnewaddress(address_type="bech32"): 0.1})
+        for _ in range(60):
+            outputs.append({vault.getnewaddress(): 0.1})
         txid = self.nodes[0].send(outputs=outputs, change_position=0)["txid"]
         self.generate(self.nodes[0], 1)
 
-        # 272 WU per input (273 when high-s); picking 1471 inputs will exceed the max standard tx weight.
-        rawtx = vault.createrawtransaction([], [{vault.getnewaddress(): 0.1 * 1471}])
+        # 8025 WU per input; picking 59 inputs (about 473,000 WU) will exceed the max standard tx weight.
+        rawtx = vault.createrawtransaction([], [{vault.getnewaddress(): Decimal("0.1") * 59}])
 
-        # 1) Try to fund the transaction using only the preset inputs (all 1472 inputs)
+        # 1) Try to fund the transaction using only the preset inputs (all 60 inputs)
         input_weights = []
-        for i in range(1, 1473):  # skip first output as it is the parent tx change output
-            input_weights.append({"txid": txid, "vout": i, "weight": 273})
+        for i in range(1, 61):  # skip first output as it is the parent tx change output
+            input_weights.append({"txid": txid, "vout": i, "weight": v2_input_weight})
         assert_raises_rpc_error(-4, "Transaction too large", vault.fundrawtransaction, hexstring=rawtx, input_weights=input_weights)
 
         # 2) Let the vault fund the transaction
@@ -1029,7 +997,7 @@ class RawTransactionsTest(QuicksilverTestFramework):
                                 vault.fundrawtransaction, hexstring=rawtx)
 
         # 3) Pre-select some inputs and let the vault fill-up the remaining amount
-        inputs = input_weights[0:1000]
+        inputs = input_weights[0:40]
         assert_raises_rpc_error(-4, "The combination of the pre-selected inputs and the vault automatic inputs selection exceeds the transaction maximum weight. Please try sending a smaller amount or manually consolidating your vault's UTXOs",
                                 vault.fundrawtransaction, hexstring=rawtx, input_weights=inputs)
 
@@ -1044,16 +1012,17 @@ class RawTransactionsTest(QuicksilverTestFramework):
         assert signed["complete"]
         decoded = self.nodes[2].decoderawtransaction(signed["hex"])
         weight = decoded["weight"]
-        # Selection budgets each input at its largest signature: 71 bytes with the sighash
-        # byte, R ground low. A shorter signature leaves the signed transaction that many
-        # bytes (4 weight each, in a scriptSig) under selection's bound. With no input
-        # spending a witness program, the bound is otherwise exact (F-714 ruling A).
+        # Selection budgets each input at its signature. The coins are witness v2 (slhdsa-only
+        # outputs from block 1), which the vault signs DEFAULT: an SLH-DSA signature of 7856 bytes
+        # with no hash-type byte. A shorter witness item would leave the signed transaction that
+        # many bytes (1 weight each, in a witness) under selection's bound, which is otherwise
+        # exact (F-714 ruling A).
         bound = weight
         for txin in decoded["vin"]:
-            assert "txinwitness" not in txin
-            sig_len = int(txin["input_script"]["hex"][:2], 16)
-            assert sig_len <= 71
-            bound += (71 - sig_len) * 4
+            assert_equal(len(txin["txinwitness"]), 1)
+            sig_len = len(txin["txinwitness"][0]) // 2
+            assert sig_len <= 7856
+            bound += 7856 - sig_len
         self.log.info(f"signed weight {weight}, selection bound {bound}")
 
         # Selection used to budget 704 weight too little, so a cap under the signed weight
@@ -1107,14 +1076,14 @@ class RawTransactionsTest(QuicksilverTestFramework):
         self.nodes[1].createvault("roundtest")
         w = self.nodes[1].get_vault_rpc("roundtest")
 
-        addr = w.getnewaddress(address_type="bech32")
+        addr = w.getnewaddress()
         self.nodes[0].sendtoaddress(addr, 1)
         self.generate(self.nodes[0], 1)
 
         # A P2WPKH input costs 68 vbytes; With a single P2WPKH output, the rest of the tx is 42 vbytes for a total of 110 vbytes.
         # Spending almost the full input exercises the near-exact funding path. If working correctly,
         # this should fail with insufficient funds rather than quicksilver-daemon asserting.
-        rawtx = w.createrawtransaction(inputs=[], outputs=[{self.nodes[0].getnewaddress(address_type="bech32"): 1 - 0.00000202}])
+        rawtx = w.createrawtransaction(inputs=[], outputs=[{self.nodes[0].getnewaddress(): 1 - 0.00000202}])
         funded_tx = w.fundrawtransaction(rawtx)
         assert "fee" not in funded_tx
 

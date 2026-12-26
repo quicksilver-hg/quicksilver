@@ -42,7 +42,7 @@ class TxPowAnchorTest(QuicksilverTestFramework):
     def run_test(self):
         node = self.nodes[0]
         node.createvault(vault_name="anchor")
-        addr = node.getnewaddress(address_type="bech32")
+        addr = node.getnewaddress()
 
         # Build a chain so coinbase 1 matures (COINBASE_MATURITY=100) and we have
         # spendable funds to construct anchored txs.
@@ -50,7 +50,7 @@ class TxPowAnchorTest(QuicksilverTestFramework):
         assert_greater_than(node.getbalance(), 0)
 
         # --- Case 1: a fresh vault tx is anchored to the tip and mineable. ---
-        dest = node.getnewaddress(address_type="bech32")
+        dest = node.getnewaddress()
         tip_height = node.getblockcount()
         txid = node.sendtoaddress(dest, 1)
         assert txid in node.getrawrelaypool(), "anchored vault tx not accepted to relaypool"

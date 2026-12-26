@@ -124,9 +124,6 @@ ALLOWED = {
         re.compile(r'assert "fee" not in '),
         re.compile(r'f"\{old_format\}bumpfee"'),
     ],
-    Path("test/functional/rpc_packages.py"): [
-        re.compile(r'assert "fees" not in '),
-    ],
     Path("test/functional/vault_create_tx.py"): [
         re.compile(r'assert "fee" not in '),
     ],

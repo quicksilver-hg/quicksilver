@@ -18,7 +18,7 @@ from decimal import Decimal
 import shutil
 
 from test_framework.test_framework import QuicksilverTestFramework
-from test_framework.txpow import prove_raw_tx_pow
+from test_framework.txpow import prove_then_sign
 from test_framework.util import (
         assert_equal,
         assert_greater_than,
@@ -173,10 +173,8 @@ class ReorgsRestoreTest(QuicksilverTestFramework):
         # Create a conflicted tx broadcast on node0 chain and conflicting tx broadcast on node1 chain. Both spend from txid_conflict_from
         outputs_1[self.nodes[0].getnewaddress()] = Decimal("10")
         outputs_2[self.nodes[0].getnewaddress()] = Decimal("10")
-        conflicted = self.nodes[0].signrawtransactionwithvault(self.nodes[0].createrawtransaction(inputs, [{address: amount} for address, amount in outputs_1.items()]))
-        conflicting = self.nodes[0].signrawtransactionwithvault(self.nodes[0].createrawtransaction(inputs, [{address: amount} for address, amount in outputs_2.items()]))
-        conflicted["hex"] = prove_raw_tx_pow(conflicted["hex"], self.nodes[0])
-        conflicting["hex"] = prove_raw_tx_pow(conflicting["hex"], self.nodes[2])
+        conflicted = prove_then_sign(self.nodes[0], self.nodes[0].createrawtransaction(inputs, [{address: amount} for address, amount in outputs_1.items()]), node=self.nodes[0])
+        conflicting = prove_then_sign(self.nodes[0], self.nodes[0].createrawtransaction(inputs, [{address: amount} for address, amount in outputs_2.items()]), node=self.nodes[2])
 
         conflicted_txid = self.nodes[0].sendrawtransaction(conflicted["hex"])
         self.generate(self.nodes[0], 1, sync_fun=self.no_op)

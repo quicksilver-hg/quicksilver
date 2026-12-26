@@ -26,6 +26,7 @@
 #include <string>
 #include <utility>
 
+class CChainParams;
 class PlatformStyle;
 class QValidatedLineEdit;
 class SendCoinsRecipient;
@@ -63,6 +64,8 @@ namespace GUIUtil
     // Set up widget for address
     //! Which address form a field's placeholder shows as its example.
     enum class AddressExample { Default, KeyHash };
+    //! The Default example: a witness v2 address on this chain with a failing checksum.
+    std::string DummyAddress(const CChainParams& params);
     void setupAddressWidget(QValidatedLineEdit *widget, QWidget *parent, AddressExample example = AddressExample::Default);
 
     /**

@@ -47,7 +47,7 @@ static RPCHelpMan sendrawtransaction()
         "for manual rebroadcast may degrade privacy by leaking the transaction's origin, as\n"
         "nodes will normally not rebroadcast non-vault transactions already in their relay pool.\n"
         "\nA specific exception, RPC_VERIFY_ALREADY_IN_UTXO_SET, may be returned if the transaction cannot be added to the relay pool.\n"
-        "\nRelated RPCs: createrawtransaction, signrawtransactionwithkey\n",
+        "\nRelated RPCs: createrawtransaction\n",
         {
             {"hexstring", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The hex string of the raw transaction"},
             {"maxburnamount", RPCArg::Type::AMOUNT, RPCArg::Default{FormatMoney(DEFAULT_MAX_BURN_AMOUNT)},
@@ -101,32 +101,26 @@ static RPCHelpMan sendrawtransaction()
 static RPCHelpMan testrelaypoolaccept()
 {
     return RPCHelpMan{"testrelaypoolaccept",
-        "\nReturns result of relay pool acceptance tests indicating if raw transaction(s) (serialized, hex-encoded) would be accepted by the relay pool.\n"
-        "\nIf multiple transactions are passed in, parents must come before children and package policies apply: the transactions cannot conflict with any relay pool transactions or each other.\n"
-        "\nIf one transaction fails, other transactions may not be fully validated (the 'allowed' key will be blank).\n"
-        "\nThe maximum number of transactions allowed is " + ToString(MAX_PACKAGE_COUNT) + ".\n"
-        "\nThis checks if transactions violate the consensus or policy rules.\n"
+        "\nReturns result of relay pool acceptance tests indicating if a raw transaction (serialized, hex-encoded) would be accepted by the relay pool.\n"
+        "\nThis checks if the transaction violates the consensus or policy rules.\n"
         "\nSee sendrawtransaction call.\n",
         {
-            {"rawtxs", RPCArg::Type::ARR, RPCArg::Optional::NO, "An array of hex strings of raw transactions.",
+            {"rawtxs", RPCArg::Type::ARR, RPCArg::Optional::NO, "An array of hex strings of raw transactions.\n"
+                "Length must be one.",
                 {
                     {"rawtx", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, ""},
                 },
             },
         },
         RPCResult{
-            RPCResult::Type::ARR, "", "The result of the relay pool acceptance test for each raw transaction in the input array.\n"
-                                      "Returns results for each transaction in the same order they were passed in.\n"
-                                      "Transactions that cannot be fully validated due to failures in other transactions will not contain an 'allowed' result.\n",
+            RPCResult::Type::ARR, "", "The result of the relay pool acceptance test for the raw transaction in the input array.",
             {
                 {RPCResult::Type::OBJ, "", "",
                 {
                     {RPCResult::Type::STR_HEX, "txid", "The transaction hash in hex"},
                     {RPCResult::Type::STR_HEX, "wtxid", "The transaction witness hash in hex"},
-                    {RPCResult::Type::STR, "package-error", /*optional=*/true, "Package validation error, if any (only possible if rawtxs had more than 1 transaction)."},
-                    {RPCResult::Type::BOOL, "allowed", /*optional=*/true, "Whether this tx would be accepted to the relay pool. "
-                                                       "If not present, the tx was not fully validated due to a failure in another tx in the list."},
-                    {RPCResult::Type::NUM, "vsize", /*optional=*/true, "Sigops-adjusted virtual transaction size: the BIP 141 virtual size, or the size its signature operations count for at -bytespersigop if that is larger (only present when 'allowed' is true)"},
+                    {RPCResult::Type::BOOL, "allowed", "Whether this tx would be accepted to the relay pool."},
+                    {RPCResult::Type::NUM, "vsize", /*optional=*/true, "Virtual transaction size as defined in BIP 141 (only present when 'allowed' is true)"},
                     {RPCResult::Type::STR, "reject-reason", /*optional=*/true, "Rejection reason (only present when 'allowed' is false)"},
                     {RPCResult::Type::STR, "reject-details", /*optional=*/true, "Rejection details (only present when 'allowed' is false and rejection details exist)"},
                 }},
@@ -145,66 +139,42 @@ static RPCHelpMan testrelaypoolaccept()
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
         {
             const UniValue raw_transactions = request.params[0].get_array();
-            if (raw_transactions.size() < 1 || raw_transactions.size() > MAX_PACKAGE_COUNT) {
-                throw JSONRPCError(RPC_INVALID_PARAMETER,
-                                   "Array must contain between 1 and " + ToString(MAX_PACKAGE_COUNT) + " transactions.");
+            if (raw_transactions.size() != 1) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Array must contain exactly one transaction.");
             }
 
-            std::vector<CTransactionRef> txns;
-            txns.reserve(raw_transactions.size());
-            for (const auto& rawtx : raw_transactions.getValues()) {
-                CMutableTransaction mtx;
-                if (!DecodeHexTx(mtx, rawtx.get_str())) {
-                    throw JSONRPCError(RPC_DESERIALIZATION_ERROR,
-                                       "TX decode failed: " + rawtx.get_str() + " Make sure the tx has at least one input.");
-                }
-                txns.emplace_back(MakeTransactionRef(std::move(mtx)));
+            const UniValue& rawtx = raw_transactions[0];
+            CMutableTransaction mtx;
+            if (!DecodeHexTx(mtx, rawtx.get_str())) {
+                throw JSONRPCError(RPC_DESERIALIZATION_ERROR,
+                                   "TX decode failed: " + rawtx.get_str() + " Make sure the tx has at least one input.");
             }
+            const CTransactionRef tx{MakeTransactionRef(std::move(mtx))};
 
             NodeContext& node = EnsureAnyNodeContext(request.context);
-            CTxRelayPool& relaypool = EnsureRelayPool(node);
+            EnsureRelayPool(node);
             ChainstateManager& chainman = EnsureChainman(node);
-            Chainstate& chainstate = chainman.ActiveChainstate();
-            const PackageRelayPoolAcceptResult package_result = [&] {
-                LOCK(::cs_main);
-                if (txns.size() > 1) return ProcessNewPackage(chainstate, relaypool, txns, /*test_accept=*/true);
-                return PackageRelayPoolAcceptResult(txns[0]->GetWitnessHash(),
-                                                  chainman.ProcessTransaction(txns[0], /*test_accept=*/true));
-            }();
+            const RelayPoolAcceptResult tx_result = WITH_LOCK(::cs_main, return chainman.ProcessTransaction(tx, /*test_accept=*/true));
 
-            UniValue rpc_result(UniValue::VARR);
-            for (const auto& tx : txns) {
-                UniValue result_inner(UniValue::VOBJ);
-                result_inner.pushKV("txid", tx->GetHash().GetHex());
-                result_inner.pushKV("wtxid", tx->GetWitnessHash().GetHex());
-                if (package_result.m_state.GetResult() == PackageValidationResult::PCKG_POLICY) {
-                    result_inner.pushKV("package-error", package_result.m_state.ToString());
-                }
-                auto it = package_result.m_tx_results.find(tx->GetWitnessHash());
-                if (it == package_result.m_tx_results.end()) {
-                    // Validation unfinished. Just return the txid and wtxid.
-                    rpc_result.push_back(std::move(result_inner));
-                    continue;
-                }
-                const auto& tx_result = it->second;
-                // Package testrelaypoolaccept doesn't allow transactions to already be in the relaypool.
-                CHECK_NONFATAL(tx_result.m_result_type != RelayPoolAcceptResult::ResultType::RELAYPOOL_ENTRY);
-                if (tx_result.m_result_type == RelayPoolAcceptResult::ResultType::VALID) {
-                    const int64_t virtual_size = tx_result.m_vsize.value();
-                    result_inner.pushKV("allowed", true);
-                    result_inner.pushKV("vsize", virtual_size);
+            UniValue result_inner(UniValue::VOBJ);
+            result_inner.pushKV("txid", tx->GetHash().GetHex());
+            result_inner.pushKV("wtxid", tx->GetWitnessHash().GetHex());
+            if (tx_result.m_result_type == RelayPoolAcceptResult::ResultType::VALID) {
+                const int64_t virtual_size = tx_result.m_vsize.value();
+                result_inner.pushKV("allowed", true);
+                result_inner.pushKV("vsize", virtual_size);
+            } else {
+                result_inner.pushKV("allowed", false);
+                const TxValidationState state = tx_result.m_state;
+                if (state.GetResult() == TxValidationResult::TX_MISSING_INPUTS) {
+                    result_inner.pushKV("reject-reason", "missing-inputs");
                 } else {
-                    result_inner.pushKV("allowed", false);
-                    const TxValidationState state = tx_result.m_state;
-                    if (state.GetResult() == TxValidationResult::TX_MISSING_INPUTS) {
-                        result_inner.pushKV("reject-reason", "missing-inputs");
-                    } else {
-                        result_inner.pushKV("reject-reason", state.GetRejectReason());
-                        result_inner.pushKV("reject-details", state.ToString());
-                    }
+                    result_inner.pushKV("reject-reason", state.GetRejectReason());
+                    result_inner.pushKV("reject-details", state.ToString());
                 }
-                rpc_result.push_back(std::move(result_inner));
             }
+            UniValue rpc_result(UniValue::VARR);
+            rpc_result.push_back(std::move(result_inner));
             return rpc_result;
         },
     };
@@ -213,16 +183,16 @@ static RPCHelpMan testrelaypoolaccept()
 static std::vector<RPCResult> RelayPoolEntryDescription()
 {
     return {
-        RPCResult{RPCResult::Type::NUM, "vsize", "sigops-adjusted virtual transaction size: the BIP 141 virtual size, or the size its signature operations count for at -bytespersigop if that is larger"},
+        RPCResult{RPCResult::Type::NUM, "vsize", "virtual transaction size as defined in BIP 141"},
         RPCResult{RPCResult::Type::NUM, "weight", "transaction weight as defined in BIP 141."},
         RPCResult{RPCResult::Type::STR, "txwork_surplus", "Quicksilver: surplus per-tx PoW work (actual - floor) as hex arith_uint256, the inclusion/replacement ranking key"},
         RPCResult{RPCResult::Type::NUM, "txwork_rate", "Quicksilver: surplus per-tx PoW work per vsize byte (surplus/vsize); higher = included/preferred first"},
         RPCResult{RPCResult::Type::NUM_TIME, "time", "local time transaction entered pool in seconds since 1 Jan 1970 GMT"},
         RPCResult{RPCResult::Type::NUM, "height", "block height when transaction entered pool"},
         RPCResult{RPCResult::Type::NUM, "descendantcount", "number of in-relay-pool descendant transactions (including this one)"},
-        RPCResult{RPCResult::Type::NUM, "descendantsize", "sum of the sigops-adjusted virtual sizes (vsize) of this transaction and its in-relay-pool descendants"},
+        RPCResult{RPCResult::Type::NUM, "descendantsize", "sum of the virtual sizes (vsize) of this transaction and its in-relay-pool descendants"},
         RPCResult{RPCResult::Type::NUM, "ancestorcount", "number of in-relay-pool ancestor transactions (including this one)"},
-        RPCResult{RPCResult::Type::NUM, "ancestorsize", "sum of the sigops-adjusted virtual sizes (vsize) of this transaction and its in-relay-pool ancestors"},
+        RPCResult{RPCResult::Type::NUM, "ancestorsize", "sum of the virtual sizes (vsize) of this transaction and its in-relay-pool ancestors"},
         RPCResult{RPCResult::Type::STR_HEX, "wtxid", "hash of serialized transaction, including witness data"},
         RPCResult{RPCResult::Type::ARR, "depends", "unconfirmed transactions used as inputs for this transaction",
             {RPCResult{RPCResult::Type::STR_HEX, "transactionid", "parent transaction id"}}},
@@ -629,7 +599,7 @@ static RPCHelpMan getrelaypoolinfo()
             {
                 {RPCResult::Type::BOOL, "loaded", "True if the initial load attempt of the persisted relay pool finished"},
                 {RPCResult::Type::NUM, "size", "Current tx count"},
-                {RPCResult::Type::NUM, "bytes", "Sum of the sigops-adjusted virtual sizes (vsize) of all transactions in the relay pool"},
+                {RPCResult::Type::NUM, "bytes", "Sum of the virtual sizes (vsize) of all transactions in the relay pool"},
                 {RPCResult::Type::NUM, "usage", "Total memory usage for the relay pool"},
                 {RPCResult::Type::NUM, "maxrelaypool", "Maximum memory usage for the relay pool"},
                 {RPCResult::Type::NUM, "unbroadcastcount", "Current number of transactions that haven't passed initial broadcast yet"},
@@ -837,177 +807,6 @@ static RPCHelpMan getorphantxs()
     };
 }
 
-static RPCHelpMan submitpackage()
-{
-    return RPCHelpMan{"submitpackage",
-        "Submit a package of raw transactions (serialized, hex-encoded) to local node.\n"
-        "The package will be validated according to consensus and relay pool policy rules. If any transaction passes, it will be accepted to the relay pool.\n"
-        "This RPC is experimental and the interface may be unstable. Refer to doc/policy/packages.md for documentation on package policies.\n"
-        "Warning: successful submission does not mean the transactions will propagate throughout the network.\n"
-        ,
-        {
-            {"package", RPCArg::Type::ARR, RPCArg::Optional::NO, "An array of raw transactions.\n"
-                "The package must solely consist of a child transaction and all of its unconfirmed parents, if any. None of the parents may depend on each other.\n"
-                "The package must be topologically sorted, with the child being the last element in the array.",
-                {
-                    {"rawtx", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, ""},
-                },
-            },
-            {"maxburnamount", RPCArg::Type::AMOUNT, RPCArg::Default{FormatMoney(DEFAULT_MAX_BURN_AMOUNT)},
-             "Reject transactions with provably unspendable outputs (e.g. 'datacarrier' outputs that use the OP_RETURN opcode) greater than the specified value, expressed in " + CURRENCY_UNIT + ".\n"
-             "If burning funds through unspendable outputs is desired, increase this value.\n"
-             "This check is based on heuristics and does not guarantee spendability of outputs.\n"
-            },
-        },
-        RPCResult{
-            RPCResult::Type::OBJ, "", "",
-            {
-                {RPCResult::Type::STR, "package_msg", "The transaction package result message. \"success\" indicates all transactions were accepted into or are already in the relay pool."},
-                {RPCResult::Type::OBJ_DYN, "tx-results", "transaction results keyed by wtxid",
-                {
-                    {RPCResult::Type::OBJ, "wtxid", "transaction wtxid", {
-                        {RPCResult::Type::STR_HEX, "txid", "The transaction hash in hex"},
-                        {RPCResult::Type::STR_HEX, "other-wtxid", /*optional=*/true, "The wtxid of a different transaction with the same txid but different witness found in the relay pool. This means the submitted transaction was ignored."},
-                        {RPCResult::Type::NUM, "vsize", /*optional=*/true, "Sigops-adjusted virtual transaction size."},
-                        {RPCResult::Type::STR, "error", /*optional=*/true, "The transaction error string, if it was rejected by the relay pool"},
-                    }}
-                }},
-                {RPCResult::Type::ARR, "replaced-transactions", /*optional=*/true, "List of txids of replaced transactions",
-                {
-                    {RPCResult::Type::STR_HEX, "", "The transaction id"},
-                }},
-            },
-        },
-        RPCExamples{
-            HelpExampleRpc("submitpackage", R"(["raw-parent-tx-1", "raw-parent-tx-2", "raw-child-tx"])") +
-            HelpExampleCli("submitpackage", R"('["raw-tx-without-unconfirmed-parents"]')")
-        },
-        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
-        {
-            const UniValue raw_transactions = request.params[0].get_array();
-            if (raw_transactions.empty() || raw_transactions.size() > MAX_PACKAGE_COUNT) {
-                throw JSONRPCError(RPC_INVALID_PARAMETER,
-                                   "Array must contain between 1 and " + ToString(MAX_PACKAGE_COUNT) + " transactions.");
-            }
-
-            // Burn sanity check is run with no context
-            const CAmount max_burn_amount = request.params[1].isNull() ? DEFAULT_MAX_BURN_AMOUNT : AmountFromValue(request.params[1]);
-
-            std::vector<CTransactionRef> txns;
-            txns.reserve(raw_transactions.size());
-            for (const auto& rawtx : raw_transactions.getValues()) {
-                CMutableTransaction mtx;
-                if (!DecodeHexTx(mtx, rawtx.get_str())) {
-                    throw JSONRPCError(RPC_DESERIALIZATION_ERROR,
-                                       "TX decode failed: " + rawtx.get_str() + " Make sure the tx has at least one input.");
-                }
-
-                for (const auto& out : mtx.vout) {
-                    if((out.scriptPubKey.IsUnspendable() || !out.scriptPubKey.HasValidOps()) && out.nValue > max_burn_amount) {
-                        throw JSONRPCTransactionError(TransactionError::MAX_BURN_EXCEEDED);
-                    }
-                }
-
-                txns.emplace_back(MakeTransactionRef(std::move(mtx)));
-            }
-            CHECK_NONFATAL(!txns.empty());
-            if (txns.size() > 1 && !IsChildWithParentsTree(txns)) {
-                throw JSONRPCTransactionError(TransactionError::INVALID_PACKAGE, "package topology disallowed. not child-with-parents or parents depend on each other.");
-            }
-
-            NodeContext& node = EnsureAnyNodeContext(request.context);
-            CTxRelayPool& relaypool = EnsureRelayPool(node);
-            Chainstate& chainstate = EnsureChainman(node).ActiveChainstate();
-            const auto package_result = WITH_LOCK(::cs_main, return ProcessNewPackage(chainstate, relaypool, txns, /*test_accept=*/ false));
-
-            std::string package_msg = "success";
-
-            // First catch package-wide errors, continue if we can
-            switch(package_result.m_state.GetResult()) {
-                case PackageValidationResult::PCKG_RESULT_UNSET:
-                {
-                    // Belt-and-suspenders check; everything should be successful here
-                    CHECK_NONFATAL(package_result.m_tx_results.size() == txns.size());
-                    for (const auto& tx : txns) {
-                        CHECK_NONFATAL(relaypool.exists(GenTxid::Txid(tx->GetHash())));
-                    }
-                    break;
-                }
-                case PackageValidationResult::PCKG_RELAYPOOL_ERROR:
-                {
-                    // This only happens with internal bug; user should stop and report
-                    throw JSONRPCTransactionError(TransactionError::RELAYPOOL_ERROR,
-                        package_result.m_state.GetRejectReason());
-                }
-                case PackageValidationResult::PCKG_POLICY:
-                case PackageValidationResult::PCKG_TX:
-                {
-                    // Package-wide error we want to return, but we also want to return individual responses
-                    package_msg = package_result.m_state.ToString();
-                    CHECK_NONFATAL(package_result.m_tx_results.size() == txns.size() ||
-                            package_result.m_tx_results.empty());
-                    break;
-                }
-            }
-
-            size_t num_broadcast{0};
-            for (const auto& tx : txns) {
-                // We don't want to re-submit the txn for validation in BroadcastTransaction
-                if (!relaypool.exists(GenTxid::Txid(tx->GetHash()))) {
-                    continue;
-                }
-
-                // We do not expect an error here; we are only broadcasting things already/still in relaypool
-                std::string err_string;
-                const auto err = BroadcastTransaction(node, tx, err_string, /*relay=*/true, /*wait_callback=*/true);
-                if (err != TransactionError::OK) {
-                    throw JSONRPCTransactionError(err,
-                        strprintf("transaction broadcast failed: %s (%d transactions were broadcast successfully)",
-                            err_string, num_broadcast));
-                }
-                num_broadcast++;
-            }
-
-            UniValue rpc_result{UniValue::VOBJ};
-            rpc_result.pushKV("package_msg", package_msg);
-            UniValue tx_result_map{UniValue::VOBJ};
-            std::set<Txid> replaced_txids;
-            for (const auto& tx : txns) {
-                UniValue result_inner{UniValue::VOBJ};
-                result_inner.pushKV("txid", tx->GetHash().GetHex());
-                auto it = package_result.m_tx_results.find(tx->GetWitnessHash());
-                if (it == package_result.m_tx_results.end()) {
-                    // No results, report error and continue
-                    result_inner.pushKV("error", "unevaluated");
-                    tx_result_map.pushKV(tx->GetWitnessHash().GetHex(), result_inner);
-                    continue;
-                }
-                switch(it->second.m_result_type) {
-                case RelayPoolAcceptResult::ResultType::DIFFERENT_WITNESS:
-                    result_inner.pushKV("other-wtxid", it->second.m_other_wtxid.value().GetHex());
-                    break;
-                case RelayPoolAcceptResult::ResultType::INVALID:
-                    result_inner.pushKV("error", it->second.m_state.ToString());
-                    break;
-                case RelayPoolAcceptResult::ResultType::VALID:
-                case RelayPoolAcceptResult::ResultType::RELAYPOOL_ENTRY:
-                    result_inner.pushKV("vsize", int64_t{it->second.m_vsize.value()});
-                    for (const auto& ptx : it->second.m_replaced_transactions) {
-                        replaced_txids.insert(ptx->GetHash());
-                    }
-                    break;
-                }
-                tx_result_map.pushKV(tx->GetWitnessHash().GetHex(), std::move(result_inner));
-            }
-            rpc_result.pushKV("tx-results", std::move(tx_result_map));
-            UniValue replaced_list(UniValue::VARR);
-            for (const Txid& hash : replaced_txids) replaced_list.push_back(hash.ToString());
-            rpc_result.pushKV("replaced-transactions", std::move(replaced_list));
-            return rpc_result;
-        },
-    };
-}
-
 void RegisterRelayPoolRPCCommands(CRPCTable& t)
 {
     static const CRPCCommand commands[]{
@@ -1022,7 +821,6 @@ void RegisterRelayPoolRPCCommands(CRPCTable& t)
         {"blockchain", &importrelaypool},
         {"blockchain", &saverelaypool},
         {"hidden", &getorphantxs},
-        {"rawtransactions", &submitpackage},
     };
     for (const auto& c : commands) {
         t.appendCommand(c.name, &c);

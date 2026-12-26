@@ -55,7 +55,7 @@ they have no default assumed-valid block.
 
 Quicksilver keeps its BIP citations. A BIP number is a citation to a public
 technical standard this code genuinely implements — BIP32 derivation, BIP143
-sighash, BIP158 filters, BIP341 taproot, BIP324 transport. Removing the number
+sighash, BIP158 filters, the BIP341 signature message that witness v2 signs, BIP324 transport. Removing the number
 does not remove the inheritance; it removes the reader's ability to check it,
 and replaces an accurate reference with an unsourced assertion. That is the
 opposite of the honesty standard applied everywhere else here.

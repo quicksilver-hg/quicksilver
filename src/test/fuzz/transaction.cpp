@@ -59,10 +59,7 @@ FUZZ_TARGET(transaction, .init = initialize_transaction)
     }
 
     std::string reason;
-    // Activating witness v2 (F-724) only ever makes more transactions standard.
-    if (IsStandardTx(tx, std::nullopt, /*pq_active=*/false, reason)) {
-        assert(IsStandardTx(tx, std::nullopt, /*pq_active=*/true, reason));
-    }
+    (void)IsStandardTx(tx, std::nullopt, reason);
 
     (void)tx.GetHash();
     (void)tx.GetTotalSize();

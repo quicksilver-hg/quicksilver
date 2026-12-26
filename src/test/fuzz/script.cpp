@@ -54,18 +54,10 @@ FUZZ_TARGET(script, .init = initialize_script)
     }
 
     TxoutType which_type;
-    bool is_standard_ret = IsStandard(script, std::nullopt, which_type, /*pq_active=*/true);
+    bool is_standard_ret = IsStandard(script, std::nullopt, which_type);
     if (!is_standard_ret) {
         assert(which_type == TxoutType::NONSTANDARD ||
-               which_type == TxoutType::NULL_DATA ||
-               which_type == TxoutType::MULTISIG);
-    }
-    // Before witness v2 activates (F-724), exactly its outputs lose standardness.
-    {
-        TxoutType which_type_pre_pq;
-        const bool is_standard_pre_pq{IsStandard(script, std::nullopt, which_type_pre_pq, /*pq_active=*/false)};
-        assert(which_type_pre_pq == which_type);
-        assert(is_standard_pre_pq == (is_standard_ret && which_type != TxoutType::WITNESS_V2_SLHDSA));
+               which_type == TxoutType::NULL_DATA);
     }
     if (which_type == TxoutType::NONSTANDARD) {
         assert(!is_standard_ret);
@@ -81,15 +73,14 @@ FUZZ_TARGET(script, .init = initialize_script)
     CTxDestination address;
     bool extract_destination_ret = ExtractDestination(script, address);
     if (!extract_destination_ret) {
-        assert(which_type == TxoutType::PUBKEY ||
-               which_type == TxoutType::NONSTANDARD ||
-               which_type == TxoutType::NULL_DATA ||
-               which_type == TxoutType::MULTISIG);
+        assert(which_type == TxoutType::NONSTANDARD ||
+               which_type == TxoutType::NULL_DATA);
     }
     if (which_type == TxoutType::NONSTANDARD ||
-        which_type == TxoutType::NULL_DATA ||
-        which_type == TxoutType::MULTISIG) {
+        which_type == TxoutType::NULL_DATA) {
         assert(!extract_destination_ret);
+    } else {
+        assert(extract_destination_ret);
     }
 
     const FlatSigningProvider signing_provider;
@@ -102,8 +93,6 @@ FUZZ_TARGET(script, .init = initialize_script)
     (void)Solver(script, solutions);
 
     (void)script.HasValidOps();
-    (void)script.IsPayToScriptHash();
-    (void)script.IsPayToWitnessScriptHash();
     (void)script.IsPushOnly();
     (void)script.GetSigOpCount(/* fAccurate= */ false);
 
@@ -124,17 +113,8 @@ FUZZ_TARGET(script, .init = initialize_script)
             CScript script_mut{script};
             (void)FindAndDelete(script_mut, *other_script);
         }
-        const std::vector<std::string> random_string_vector = ConsumeRandomLengthStringVector(fuzzed_data_provider);
-        const uint32_t u32{fuzzed_data_provider.ConsumeIntegral<uint32_t>()};
-        const uint32_t flags{u32 | SCRIPT_VERIFY_P2SH};
-        {
-            CScriptWitness wit;
-            for (const auto& s : random_string_vector) {
-                wit.stack.emplace_back(s.begin(), s.end());
-            }
-            (void)CountWitnessSigOps(script, *other_script, &wit, flags);
-            wit.SetNull();
-        }
+        const uint32_t flags{fuzzed_data_provider.ConsumeIntegral<uint32_t>()};
+        (void)CountWitnessSigOps(*other_script, flags);
     }
 
     (void)GetOpName(ConsumeOpcodeType(fuzzed_data_provider));
@@ -161,12 +141,9 @@ FUZZ_TARGET(script, .init = initialize_script)
         const CScript dest{GetScriptForDestination(tx_destination_1)};
         const bool valid{IsValidDestination(tx_destination_1)};
 
-        if (!std::get_if<PubKeyDestination>(&tx_destination_1)) {
-            // Only try to round trip non-pubkey destinations since PubKeyDestination has no encoding
-            Assert(dest.empty() != valid);
-            Assert(tx_destination_1 == DecodeDestination(encoded_dest));
-            Assert(valid == IsValidDestinationString(encoded_dest));
-        }
+        Assert(dest.empty() != valid);
+        Assert(tx_destination_1 == DecodeDestination(encoded_dest));
+        Assert(valid == IsValidDestinationString(encoded_dest));
 
         (void)(tx_destination_1 < tx_destination_2);
         if (tx_destination_1 == tx_destination_2) {

@@ -52,7 +52,7 @@ BOOST_FIXTURE_TEST_CASE(coinstatsindex_initial_sync, TestChain100Setup)
     // Check that CoinStatsIndex updates with new blocks.
     BOOST_CHECK(coin_stats_index.LookUpStats(*block_index));
 
-    const CScript script_pub_key{CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG};
+    const CScript script_pub_key{pq_test::V2Script(coinbasePQKey)};
     std::vector<CMutableTransaction> noTxns;
     CreateAndProcessBlock(noTxns, script_pub_key);
 
@@ -124,7 +124,7 @@ BOOST_FIXTURE_TEST_CASE(coinstatsindex_unclean_shutdown, TestChain100Setup)
         std::shared_ptr<const CBlock> new_block;
         CBlockIndex* new_block_index = nullptr;
         {
-            const CScript script_pub_key{CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG};
+            const CScript script_pub_key{pq_test::V2Script(coinbasePQKey)};
             const CBlock block = this->CreateBlock({}, script_pub_key, chainstate);
 
             new_block = std::make_shared<CBlock>(block);
@@ -167,7 +167,7 @@ BOOST_FIXTURE_TEST_CASE(coinstatsindex_unclean_shutdown, TestChain100Setup)
 
         // The running state recovered at reload carries on correctly: the next
         // connected block's row matches the UTXO set at the new tip.
-        const CScript script_pub_key{CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG};
+        const CScript script_pub_key{pq_test::V2Script(coinbasePQKey)};
         CreateAndProcessBlock({}, script_pub_key);
         BOOST_REQUIRE(index.BlockUntilSyncedToCurrentChain());
         m_node.validation_signals->SyncWithValidationInterfaceQueue();
@@ -229,8 +229,8 @@ BOOST_FIXTURE_TEST_CASE(coinstatsindex_reports_mint_allowance, TestChain100Setup
     const auto& coinbase = m_coinbase_txns.front();
     const auto& output = coinbase->vout.front();
     const auto tx = CreateValidRelayPoolTransaction(
-        // P2PK is no longer relayed (F-677): pay the same key's P2WPKH.
-        coinbase, 0, 1, coinbaseKey, GetScriptForDestination(WitnessV0KeyHash(coinbaseKey.GetPubKey())), output.nValue, /*submit=*/true);
+        // Outputs are witness v2 from the post-quantum fork (D8): pay the coinbase's own SLH-DSA key.
+        coinbase, 0, 1, coinbaseKey, pq_test::V2Script(coinbasePQKey), output.nValue, /*submit=*/true);
     CreateAndProcessBlock({tx}, output.scriptPubKey);
     m_node.validation_signals->SyncWithValidationInterfaceQueue();
 

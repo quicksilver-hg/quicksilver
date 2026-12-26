@@ -208,9 +208,6 @@ static UniValue ProcessDescriptorImport(CVault& vault, const UniValue& data, con
         if (internal && data.exists("label")) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Internal addresses should not have a label");
         }
-        if (active && !parsed_descs.at(0)->IsSingleType()) {
-            throw JSONRPCError(RPC_VAULT_ERROR, "Combo descriptors cannot be set to active");
-        }
         if (vault.IsVaultFlagSet(VAULT_FLAG_DISABLE_PRIVATE_KEYS) && (!keys.keys.empty() || !keys.slh_keys.empty())) {
             throw JSONRPCError(RPC_VAULT_ERROR, "Cannot import private keys to a vault with private keys disabled");
         }
@@ -652,12 +649,13 @@ RPCHelpMan importvaultarchive()
     passphrase.reserve(100);
     passphrase = std::string_view{request.params[1].get_str()};
 
-    auto archive{ReadVaultArchive(fs::PathFromString(request.params[0].get_str()), passphrase)};
+    const fs::path archive_path{fs::PathFromString(request.params[0].get_str())};
+    auto archive{ReadVaultArchive(archive_path, passphrase)};
     if (!archive) {
         throw JSONRPCError(RPC_VAULT_ERROR, util::ErrorString(archive).original);
     }
 
-    auto imported{ImportVaultArchive(*pvault, *archive)};
+    auto imported{ImportVaultArchive(*pvault, *archive, fs::PathToString(archive_path.filename()))};
     if (!imported) {
         throw JSONRPCError(RPC_VAULT_ERROR, util::ErrorString(imported).original);
     }

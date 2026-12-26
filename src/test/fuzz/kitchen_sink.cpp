@@ -28,7 +28,6 @@ constexpr TransactionError ALL_TRANSACTION_ERROR[] = {
     TransactionError::CONSENSUS_INVALID,
     TransactionError::RELAYPOOL_ERROR,
     TransactionError::MAX_BURN_EXCEEDED,
-    TransactionError::INVALID_PACKAGE,
 };
 }; // namespace
 

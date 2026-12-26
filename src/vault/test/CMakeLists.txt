@@ -13,7 +13,6 @@ target_sources(test_quicksilver
     coinselector_tests.cpp
     group_outputs_tests.cpp
     init_tests.cpp
-    migration_tests.cpp
     psqt_vault_tests.cpp
     scriptpubkeyman_tests.cpp
     spend_tests.cpp

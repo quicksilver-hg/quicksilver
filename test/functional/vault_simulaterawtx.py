@@ -45,15 +45,18 @@ class SimulateTxTest(QuicksilverTestFramework):
         w1 = node.get_vault_rpc('w1')
         w2 = node.get_vault_rpc('w2')
 
-        self.generatetoaddress(node, COINBASE_MATURITY + 1, w0.getnewaddress())
+        # Five mature coinbases: a Curve I coinbase is at most 5 Hg, and w0 pays 5 and 10 Hg below.
+        self.generatetoaddress(node, COINBASE_MATURITY + 5, w0.getnewaddress())
         assert w0.getbalance() > 15
         assert_equal(w1.getbalance(), 0.0)
 
         address1 = w1.getnewaddress()
         address2 = w1.getnewaddress()
 
-        # Have w2 track address1 without holding its key
-        w2.importpubkey(pubkey=w1.getaddressinfo(address1)["pubkey"])
+        # Have w2 track address1 without holding its key: its public slh() descriptor, as address1 is
+        # witness v2 (slhdsa-only outputs from block 1), which importpubkey's secp scripts don't cover
+        res = w2.importdescriptors([{"desc": w1.getaddressinfo(address1)["desc"], "timestamp": "now"}])
+        assert res[0]["success"]
 
         tx1 = node.createrawtransaction([], [{address1: 5.0}])
         tx2 = node.createrawtransaction([], [{address2: 10.0}])

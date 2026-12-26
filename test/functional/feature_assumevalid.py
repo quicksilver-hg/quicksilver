@@ -33,6 +33,7 @@ Start three nodes:
 
 from test_framework.blocktools import (
     COINBASE_MATURITY,
+    add_witness_commitment,
     create_block,
     create_coinbase,
 )
@@ -41,19 +42,17 @@ from test_framework.messages import (
     COutPoint,
     CTransaction,
     CTxIn,
+    CTxInWitness,
     CTxOut,
     msg_block,
     msg_headers,
 )
 from test_framework.p2p import P2PInterface
-from test_framework.script import (
-    CScript,
-    OP_TRUE,
-)
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.txpow import prove_tx_pow
 from test_framework.util import assert_equal
-from test_framework.vault_util import generate_keypair
+from test_framework.slhdsa import SIGNATURE_SIZE as SLHDSA_SIGNATURE_SIZE
+from test_framework.vault import getnewdestination
 
 ASSUMEVALID_BURY_BLOCKS = 4200
 MAX_HEADERS_MESSAGE_SIZE = 2000
@@ -102,12 +101,13 @@ class AssumeValidTest(QuicksilverTestFramework):
 
         self.blocks = []
 
-        # Get a pubkey for the coinbase TXO
-        _, coinbase_pubkey = generate_keypair()
+        # Get a witness v2 (slhdsa) output script for the coinbase TXO: from block 1 a block
+        # takes only witness v2 and OP_RETURN outputs (F-726; it was a P2PK output).
+        _, coinbase_spk, _ = getnewdestination("slhdsa")
 
         # Create the first block with a coinbase output to our key
         height = 1
-        block = create_block(self.tip, create_coinbase(height, coinbase_pubkey), self.block_time)
+        block = create_block(self.tip, create_coinbase(height, script_pubkey=coinbase_spk), self.block_time)
         self.blocks.append(block)
         self.block_time += 1
         block.solve()
@@ -125,13 +125,19 @@ class AssumeValidTest(QuicksilverTestFramework):
             self.block_time += 1
             height += 1
 
-        # Create a transaction spending the coinbase output with an invalid (null) signature
+        # Create a transaction spending the coinbase output with an invalid (null) signature:
+        # an all-zero SLH-DSA signature of the right size (was an empty scriptSig on the P2PK
+        # coin), so the spend fails only the signature check, the script check assumevalid
+        # skips. It pays a witness v2 output too (was OP_TRUE).
         tx = CTransaction()
         tx.vin.append(CTxIn(COutPoint(self.block1.vtx[0].sha256, 0), scriptSig=b""))
-        tx.vout.append(CTxOut(self.block1.vtx[0].vout[0].nValue, CScript([OP_TRUE])))
+        tx.vout.append(CTxOut(self.block1.vtx[0].vout[0].nValue, coinbase_spk))
+        tx.wit.vtxinwit = [CTxInWitness()]
+        tx.wit.vtxinwit[0].scriptWitness.stack = [bytes(SLHDSA_SIGNATURE_SIZE)]
         prove_tx_pow(tx, anchor_height=height - 1)
 
         block102 = create_block(self.tip, create_coinbase(height), self.block_time, txlist=[tx])
+        add_witness_commitment(block102)
         self.block_time += 1
         block102.solve()
         self.blocks.append(block102)

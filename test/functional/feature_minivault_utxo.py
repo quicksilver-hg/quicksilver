@@ -4,6 +4,9 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """MiniVault default UTXO ranking on a feeless chain."""
 
+import itertools
+
+from test_framework.messages import COIN
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.util import assert_equal
 from test_framework.vault import MiniVault
@@ -18,11 +21,23 @@ class MiniVaultUtxoTest(QuicksilverTestFramework):
         self.vault = MiniVault(self.nodes[0])
         confirmed = self.vault.get_utxos(mark_as_spent=False, confirmed_only=True)
         assert len(confirmed) >= 4
-        # Sandbox subsidy ramps every block, so the pre-mined MiniVault
-        # coinbases (heights 76-100) are unique-valued. Combine the three
+        # Sandbox subsidy falls every block, so the pre-mined MiniVault
+        # coinbases (heights 76-100) are unique-valued. Combine three of the
         # largest into three equal confirmed outputs so the ranking methods
-        # have same-value siblings.
-        sources = [self.vault.get_utxo() for _ in range(3)]
+        # have same-value siblings. Under Curve I (from block 1) three
+        # consecutive subsidies no longer sum to a multiple of 3 cinnabar, as
+        # the linear ramp's did, so take the largest three whose sum splits
+        # exactly, and whose share still exceeds every coin left over.
+        ranked = sorted(confirmed, key=lambda u: u["value"], reverse=True)
+        sats = [int(u["value"] * COIN) for u in ranked]
+        for combo in itertools.combinations(range(len(ranked)), 3):
+            total = sum(sats[i] for i in combo)
+            rest = [sats[i] for i in range(len(ranked)) if i not in combo]
+            if total % 3 == 0 and total // 3 > max(rest):
+                break
+        else:
+            assert False, "no three coins split into equal shares above the rest"
+        sources = [self.vault.get_utxo(txid=ranked[i]["txid"], vout=ranked[i]["vout"]) for i in combo]
         self.vault.send_self_transfer_multi(
             from_node=self.nodes[0],
             utxos_to_spend=sources,

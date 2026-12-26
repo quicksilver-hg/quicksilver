@@ -3,9 +3,9 @@
 # Copyright (c) 2026 The Quicksilver developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""Test descendant package tracking carve-out allowing one final transaction in
-   an otherwise-full package as long as it has only one parent and is <= 10k in
-   size.
+"""Test that a full chain of unconfirmed transactions takes no further transaction,
+   not even a small one with a single parent (there is no child carve-out, F-739), while
+   the last transaction of the full chain can still be replaced by one carrying more work.
 """
 
 from test_framework.blocktools import COINBASE_MATURITY
@@ -57,23 +57,32 @@ class RelayPoolPackagesTest(QuicksilverTestFramework):
         assert_raises_rpc_error(-26, "too-long-relaypool-chain, too many descendants", self.chain_tx, [chain[1]])
         # ...even if it chains on to two parent transactions with one in the chain.
         assert_raises_rpc_error(-26, "too-long-relaypool-chain, too many descendants", self.chain_tx, [chain[0], second_chain])
-        # ...especially if its > 40k weight
+        # ...even if it is a large one
         assert_raises_rpc_error(-26, "too-long-relaypool-chain, too many descendants", self.chain_tx, [chain[0]], num_outputs=350)
-        # ...even if it's submitted with other transactions
+        # ...or a small one chaining directly off the first transaction: there is no carve-out
+        # for a final small child with one parent.
         parent_tx = self.vault.create_self_transfer_multi(utxos_to_spend=[chain[0]])
-        txns = [parent_tx["tx"], self.vault.create_self_transfer_multi(utxos_to_spend=parent_tx["new_utxos"])["tx"]]
-        txns_hex = [tx.serialize().hex() for tx in txns]
-        assert_equal(self.nodes[0].testrelaypoolaccept(txns_hex)[0]["reject-reason"], "too-long-relaypool-chain")
-        pkg_result = self.nodes[0].submitpackage(txns_hex)
-        assert "too-long-relaypool-chain" in pkg_result["tx-results"][txns[0].getwtxid()]["error"]
-        assert_equal(pkg_result["tx-results"][txns[1].getwtxid()]["error"], "bad-txns-inputs-missingorspent")
-        # But not if it chains directly off the first transaction
-        self.nodes[0].sendrawtransaction(parent_tx["hex"])
+        assert_equal(self.nodes[0].testrelaypoolaccept([parent_tx["hex"]])[0]["reject-reason"], "too-long-relaypool-chain")
+        assert_raises_rpc_error(-26, "too-long-relaypool-chain, too many descendants", self.nodes[0].sendrawtransaction, parent_tx["hex"])
+        assert_equal(len(self.nodes[0].getrawrelaypool()), DEFAULT_ANCESTOR_LIMIT + 1)
+
+        # The last transaction of the full chain can still be replaced by one carrying more work.
+        # chain[-2] is the output the last transaction spends, chain[-1] the output it creates.
+        incumbent_txid = chain[-1]["txid"]
+        replacement = self.vault.create_self_transfer_multi(utxos_to_spend=[chain[-2]])
+        self.vault.bump_tx_work(replacement["tx"])
+        replacement_txid = self.nodes[0].sendrawtransaction(replacement["tx"].serialize().hex())
+        assert replacement_txid != incumbent_txid
+        relaypool = self.nodes[0].getrawrelaypool()
+        assert incumbent_txid not in relaypool
+        assert replacement_txid in relaypool
+        assert_equal(len(relaypool), DEFAULT_ANCESTOR_LIMIT + 1)
+
         # and the second chain should work just fine
         self.chain_tx([second_chain])
 
-        # Finally, check that we added two transactions
-        assert_equal(len(self.nodes[0].getrawrelaypool()), DEFAULT_ANCESTOR_LIMIT + 3)
+        # Finally, check that we added one transaction
+        assert_equal(len(self.nodes[0].getrawrelaypool()), DEFAULT_ANCESTOR_LIMIT + 2)
 
 
 if __name__ == '__main__':

@@ -1684,7 +1684,7 @@ void AppTests::restartArgumentsForDeveloperNetwork()
         QStringLiteral("-chain=sandbox"),
         QStringLiteral("--publictest=1"),
         QStringLiteral("-txpownocycle=1"),
-        QStringLiteral("-testactivationheight=segwit@10"),
+        QStringLiteral("-testactivationheight=pqfork@10"),
         QStringLiteral("-cuckatoosolver=/opt/quicksilver/qsgpusolve-opencl"),
         QStringLiteral("-datadir=/home/user/.quicksilver"),
         QStringLiteral("quicksilver:ignored-on-restart"),
@@ -1702,7 +1702,7 @@ void AppTests::restartArgumentsForDeveloperNetwork()
         QStringList({
             QStringLiteral("-min"),
             QStringLiteral("-txpownocycle=1"),
-            QStringLiteral("-testactivationheight=segwit@10"),
+            QStringLiteral("-testactivationheight=pqfork@10"),
             QStringLiteral("-cuckatoosolver=/opt/quicksilver/qsgpusolve-opencl"),
             QStringLiteral("-datadir=/home/user/.quicksilver"),
             QStringLiteral("-chain=sandbox"),

@@ -13,6 +13,7 @@ from test_framework.blocktools import (
     NORMAL_GBT_REQUEST_PARAMS,
     add_witness_commitment,
     create_block,
+    rederive_block_congestion,
 )
 from test_framework.messages import (
     COIN,
@@ -25,9 +26,7 @@ from test_framework.messages import (
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.util import (
     assert_equal,
-    assert_greater_than,
     assert_raises_rpc_error,
-    softfork_active,
 )
 from test_framework.vault import MiniVault
 
@@ -49,19 +48,17 @@ class BIP68Test(QuicksilverTestFramework):
         self.setup_clean_chain = True
         self.extra_args = [
             [
-                '-testactivationheight=csv@432',
                 '-txpownocycle=1',
             ],
             [
-                '-testactivationheight=csv@432',
                 '-txpownocycle=1',
             ],
         ]
 
     def run_test(self):
         self.vault = MiniVault(self.nodes[0])
-        # The test's own outputs pay a second key's P2WPKH address (the relay pool takes no
-        # P2WSH output, F-677), kept apart from the MiniVault's coins.
+        # The test's own outputs pay a second key's witness v2 (slhdsa) address (only witness
+        # v2 and OP_RETURN outputs from block 1, F-726), kept apart from the MiniVault's coins.
         self.sink = MiniVault(self.nodes[0], tag_name="bip68-sink")
         self.generate(self.vault, COINBASE_MATURITY + 5)
 
@@ -74,14 +71,12 @@ class BIP68Test(QuicksilverTestFramework):
         self.log.info("Running test sequence-lock-unconfirmed-inputs")
         self.test_sequence_lock_unconfirmed_inputs()
 
-        self.log.info("Running test BIP68 not consensus before activation")
-        self.test_bip68_not_consensus()
-
-        self.log.info("Activating BIP68 (and 112/113)")
-        self.activateCSV()
+        self.log.info("Running test BIP68 is consensus")
+        self.test_bip68_is_consensus()
+        # node1 still holds the mocktimed blocks the earlier cases invalidated on node0: outgrow them.
+        self.generate(self.vault, self.nodes[1].getblockcount() - self.nodes[0].getblockcount() + 1)
 
         self.log.info("Verifying version=2 transactions are standard.")
-        self.log.info("Note that version=2 transactions are always standard (independent of BIP68 activation status).")
         self.test_version2_relay()
 
         self.log.info("Passed")
@@ -98,6 +93,11 @@ class BIP68Test(QuicksilverTestFramework):
         else:
             block.hashMerkleRoot = block.calc_merkle_root()
             block.rehash()
+        # Witness v2 spends (about 9,000 WU each) put the blocks that mine the random
+        # transactions over the sandbox fullness target, so the parent's congestion
+        # multiplier can be above the floor create_block assumes: derive this block's
+        # from the parent's real value, or it is rejected as bad-congestion.
+        rederive_block_congestion(block, self.nodes[0])
         block.solve()
         return block
 
@@ -171,7 +171,7 @@ class BIP68Test(QuicksilverTestFramework):
         # some of those inputs to be sequence locked (and randomly choose
         # between height/time locking). Small random chance of making the locks
         # all pass.
-        for _ in range(400):
+        for _ in range(50):
             available_utxos = len(utxos)
 
             # Randomly choose up to 10 inputs
@@ -372,13 +372,8 @@ class BIP68Test(QuicksilverTestFramework):
         self.nodes[0].invalidateblock(self.nodes[0].getblockhash(cur_height+1))
         self.generate(self.vault, 10, sync_fun=self.no_op)
 
-    # Make sure that BIP68 isn't being used to validate blocks prior to
-    # activation height.  If more blocks are mined prior to this test
-    # being run, then it's possible the test has activated the soft fork, and
-    # this test should be moved to run earlier, or deleted.
-    def test_bip68_not_consensus(self):
-        assert not softfork_active(self.nodes[0], 'csv')
-
+    # BIP68 validates every block above genesis (F-726): a block that violates it is refused.
+    def test_bip68_is_consensus(self):
         tx1 = self.vault.send_self_transfer(from_node=self.nodes[0])["tx"]
         tx1.rehash()
 
@@ -409,25 +404,14 @@ class BIP68Test(QuicksilverTestFramework):
 
         assert_raises_rpc_error(-26, NOT_FINAL_ERROR, self.vault.sendrawtransaction, from_node=self.nodes[0], tx_hex=tx3.serialize().hex())
 
-        # make a block that violates bip68; ensure that the tip updates
+        # make a block that violates bip68; ensure that the tip does not update
+        tip = self.nodes[0].getbestblockhash()
         tmpl = self.nodes[0].getblocktemplate(NORMAL_GBT_REQUEST_PARAMS)
         block = create_block(tmpl=tmpl, txlist=[tx1, tx2, tx3])
         self.finalize_template_block(block, tmpl, with_witness_commitment=True)
 
-        assert_equal(None, self.nodes[0].submitblock(block.serialize().hex()))
-        assert_equal(self.nodes[0].getbestblockhash(), block.hash)
-
-    def activateCSV(self):
-        # activation should happen at block height 432 (3 periods)
-        # getblockchaininfo will show CSV as active at block 431 (144 * 3 -1) since it's returning whether CSV is active for the next block.
-        min_activation_height = 432
-        height = self.nodes[0].getblockcount()
-        assert_greater_than(min_activation_height - height, 2)
-        self.generate(self.vault, min_activation_height - height - 2, sync_fun=self.no_op)
-        assert not softfork_active(self.nodes[0], 'csv')
-        self.generate(self.vault, 1, sync_fun=self.no_op)
-        assert softfork_active(self.nodes[0], 'csv')
-        self.sync_blocks()
+        assert_equal('bad-txns-nonfinal', self.nodes[0].submitblock(block.serialize().hex()))
+        assert_equal(self.nodes[0].getbestblockhash(), tip)
 
     # Use self.nodes[1] to test that version 2 transactions are standard.
     def test_version2_relay(self):

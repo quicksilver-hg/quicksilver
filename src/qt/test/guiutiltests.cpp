@@ -6,8 +6,13 @@
 
 #include <qt/test/guiutiltests.h>
 
+#include <bech32.h>
+#include <chainparams.h>
+#include <common/args.h>
+#include <key_io.h>
 #include <qt/guiutil.h>
 #include <qt/notificator.h>
+#include <util/chaintype.h>
 
 #include <QRegularExpression>
 #ifdef USE_DBUS
@@ -32,7 +37,10 @@
 #include <QTimer>
 #include <QWidget>
 
+#include <cstdint>
+#include <cstring>
 #include <string>
+#include <vector>
 
 //! formatNiceTimeOffset() feeds the Home Node card's last-block age. It used to
 //! compose that text with Qt's "%n unit(s)" numerus idiom, which only a translation
@@ -179,6 +187,36 @@ void GUIUtilTests::saveDialogAsksBeforeReplacingTheSuffixedFile()
     QTRY_VERIFY(done);
     QVERIFY(asked);
     QCOMPARE(chosen, QDir::toNativeSeparators(existing));
+}
+
+//! The address field's example is a witness v2 address of each chain with only its checksum wrong. The example was a
+//! P2TR (witness v1) form, which no longer has an address, so with its checksum fixed it still would not decode.
+void GUIUtilTests::dummyAddressIsAWitnessV2FormWithAFailingChecksum()
+{
+    static constexpr const char* CHARSET{"qpzry9x8gf2tvdw0s3jn54khce6mua7l"};
+    for (const ChainType chain : {ChainType::MAIN, ChainType::PUBLIC_TEST, ChainType::SANDBOX}) {
+        const auto params{CreateChainParams(gArgs, chain)};
+        const std::string dummy{GUIUtil::DummyAddress(*params)};
+        const std::string prefix{params->Bech32HRP() + "1z"};
+        QVERIFY2(dummy.starts_with(prefix), dummy.c_str());
+        QVERIFY2(!IsValidDestinationString(dummy, *params), dummy.c_str());
+
+        // Re-encode the same data part with a correct bech32m checksum: that address must be a valid v2 address,
+        // so the example differs from a payable address in its checksum alone.
+        const std::string body{dummy.substr(params->Bech32HRP().size() + 1, dummy.size() - params->Bech32HRP().size() - 1 - 6)};
+        std::vector<uint8_t> values;
+        for (const char c : body) {
+            const char* pos{std::strchr(CHARSET, c)};
+            QVERIFY(pos != nullptr && c != '\0');
+            values.push_back(static_cast<uint8_t>(pos - CHARSET));
+        }
+        QCOMPARE(values.size(), size_t{1 + 52}); // the version symbol and 32 bytes in 5-bit symbols
+        QCOMPARE(int{values[0]}, 2);
+        const std::string fixed{bech32::Encode(bech32::Encoding::BECH32M, params->Bech32HRP(), values)};
+        QVERIFY(fixed != dummy);
+        QCOMPARE(fixed.substr(0, fixed.size() - 6), dummy.substr(0, dummy.size() - 6));
+        QVERIFY2(IsValidDestinationString(fixed, *params), fixed.c_str());
+    }
 }
 
 //! A message box's answer is handed over while the box, and so the clicked button, still exists. The box used to be

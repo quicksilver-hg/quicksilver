@@ -194,41 +194,13 @@ CTxDestination ConsumeTxDestination(FuzzedDataProvider& fuzzed_data_provider) no
             tx_destination = CNoDestination{};
         },
         [&] {
-            bool compressed = fuzzed_data_provider.ConsumeBool();
-            CPubKey pk{ConstructPubKeyBytes(
-                    fuzzed_data_provider,
-                    ConsumeFixedLengthByteVector(fuzzed_data_provider, (compressed ? CPubKey::COMPRESSED_SIZE : CPubKey::SIZE)),
-                    compressed
-            )};
-            tx_destination = PubKeyDestination{pk};
-        },
-        [&] {
             tx_destination = PKHash{ConsumeUInt160(fuzzed_data_provider)};
-        },
-        [&] {
-            tx_destination = ScriptHash{ConsumeUInt160(fuzzed_data_provider)};
-        },
-        [&] {
-            tx_destination = WitnessV0ScriptHash{ConsumeUInt256(fuzzed_data_provider)};
         },
         [&] {
             tx_destination = WitnessV0KeyHash{ConsumeUInt160(fuzzed_data_provider)};
         },
         [&] {
-            tx_destination = WitnessV1Taproot{XOnlyPubKey{ConsumeUInt256(fuzzed_data_provider)}};
-        },
-        [&] {
             tx_destination = WitnessV2SLHDSA{ConsumeUInt256(fuzzed_data_provider)};
-        },
-        [&] {
-            std::vector<unsigned char> program{ConsumeRandomLengthByteVector(fuzzed_data_provider, /*max_length=*/40)};
-            if (program.size() < 2) {
-                program = {0, 0};
-            }
-            unsigned int version{fuzzed_data_provider.ConsumeIntegralInRange<unsigned int>(2, 16)};
-            // Witness v2 with a 32-byte program is WitnessV2SLHDSA (F-724), not an unknown witness program.
-            if (version == 2 && program.size() == WITNESS_V2_SLHDSA_SIZE) version = 3;
-            tx_destination = WitnessUnknown{version, program};
         })};
     Assert(call_size == std::variant_size_v<CTxDestination>);
     return tx_destination;

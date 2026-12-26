@@ -460,13 +460,6 @@ void VaultFrame::setPrivacy(bool privacy)
     updateLaunchSummary();
 }
 
-void VaultFrame::gotoSignMessageTab(QString addr)
-{
-    VaultView *vaultView = currentVaultView();
-    if (vaultView)
-        vaultView->gotoSignMessageTab(addr);
-}
-
 void VaultFrame::gotoVerifyMessageTab(QString addr)
 {
     VaultView *vaultView = currentVaultView();

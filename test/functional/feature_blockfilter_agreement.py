@@ -84,7 +84,7 @@ class BlockFilterAgreementTest(QuicksilverTestFramework):
         # more than empty coinbase filters or the comparisons below would
         # pass vacuously.
         self.generate(vault, COINBASE_MATURITY + 1)
-        _, spk, _ = getnewdestination()
+        _, spk, _ = getnewdestination("slhdsa")
         vault.send_to(from_node=node0, scriptPubKey=spk, amount=1 * COIN)
         self.generate(node0, 1)
         vault.send_to(from_node=node0, scriptPubKey=CScript([OP_RETURN, b"filter-agreement"]), amount=0)

@@ -155,10 +155,14 @@ BOOST_AUTO_TEST_CASE(compress_script_to_uncompressed_pubkey_id)
 
 BOOST_AUTO_TEST_CASE(compress_p2pk_scripts_not_on_curve)
 {
-    XOnlyPubKey x_not_on_curve;
+    // An x coordinate with no point on the curve: 0x02 || x does not parse as a public key.
+    std::vector<unsigned char> x_not_on_curve;
+    std::vector<unsigned char> even_y;
     do {
-        x_not_on_curve = XOnlyPubKey(m_rng.randbytes(32));
-    } while (x_not_on_curve.IsFullyValid());
+        x_not_on_curve = m_rng.randbytes(32);
+        even_y.assign(1, 0x02);
+        even_y.insert(even_y.end(), x_not_on_curve.begin(), x_not_on_curve.end());
+    } while (CPubKey(even_y).IsFullyValid());
 
     // Check that P2PK script with uncompressed pubkey [=> OP_PUSH65 <0x04 .....> OP_CHECKSIG]
     // which is not fully valid (i.e. point is not on curve) can't be compressed

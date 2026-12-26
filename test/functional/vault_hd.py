@@ -10,12 +10,11 @@ import shutil
 from decimal import Decimal
 
 from test_framework.blocktools import COINBASE_MATURITY
-from test_framework.address import key_to_p2wpkh
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.util import (
     assert_equal,
 )
-from test_framework.vault_util import generate_keypair
+from test_framework.vault import create_deterministic_address_shg1_slhdsa
 
 
 class VaultHDTest(QuicksilverTestFramework):
@@ -42,12 +41,12 @@ class VaultHDTest(QuicksilverTestFramework):
         # create an internal key
         change_addr = self.nodes[1].getrawchangeaddress()
         change_addrV = self.nodes[1].getaddressinfo(change_addr)
-        assert_equal(change_addrV["hdkeypath"], "m/84h/1h/0h/1/0")
+        assert_equal(change_addrV["hdkeypath"], "m/360h/1h/0h/1h/0h")
 
-        # Import a non-HD private key in the HD vault
-        non_hd_key, non_hd_pubkey = generate_keypair(wif=True)
-        non_hd_add = key_to_p2wpkh(non_hd_pubkey)
-        self.nodes[1].importprivkey(non_hd_key)
+        # Import a non-HD private key in the HD vault: a single-key slh() descriptor, as witness v2
+        # is the only output type a block takes from block 1 on this chain (D8).
+        non_hd_add, non_hd_desc = create_deterministic_address_shg1_slhdsa("vault_hd non-HD key")
+        assert self.nodes[1].importdescriptors([{"desc": non_hd_desc, "timestamp": "now"}])[0]["success"]
 
         # This should be enough to keep the master key and the non-HD key
         self.nodes[1].backupvault(self.nodes[1].datadir_path / "hd.bak")
@@ -60,7 +59,7 @@ class VaultHDTest(QuicksilverTestFramework):
         for i in range(1, NUM_HD_ADDS + 1):
             hd_add = self.nodes[1].getnewaddress()
             hd_info = self.nodes[1].getaddressinfo(hd_add)
-            assert_equal(hd_info["hdkeypath"], "m/84h/1h/0h/0/" + str(i))
+            assert_equal(hd_info["hdkeypath"], "m/360h/1h/0h/0h/" + str(i) + "h")
             assert_equal(hd_info["hdmasterfingerprint"], hd_fingerprint)
             assert "hdseedid" not in hd_info
             self.nodes[0].sendtoaddress(hd_add, 1)
@@ -71,7 +70,7 @@ class VaultHDTest(QuicksilverTestFramework):
         # create an internal key (again)
         change_addr = self.nodes[1].getrawchangeaddress()
         change_addrV = self.nodes[1].getaddressinfo(change_addr)
-        assert_equal(change_addrV["hdkeypath"], "m/84h/1h/0h/1/1")
+        assert_equal(change_addrV["hdkeypath"], "m/360h/1h/0h/1h/1h")
 
         self.sync_all()
         assert_equal(self.nodes[1].getbalance(), NUM_HD_ADDS + 1)
@@ -93,7 +92,7 @@ class VaultHDTest(QuicksilverTestFramework):
         for i in range(1, NUM_HD_ADDS + 1):
             hd_add_2 = self.nodes[1].getnewaddress()
             hd_info_2 = self.nodes[1].getaddressinfo(hd_add_2)
-            assert_equal(hd_info_2["hdkeypath"], "m/84h/1h/0h/0/" + str(i))
+            assert_equal(hd_info_2["hdkeypath"], "m/360h/1h/0h/0h/" + str(i) + "h")
             assert_equal(hd_info_2["hdmasterfingerprint"], hd_fingerprint)
         assert_equal(hd_add, hd_add_2)
         self.connect_nodes(0, 1)
@@ -136,7 +135,7 @@ class VaultHDTest(QuicksilverTestFramework):
                 if info["ismine"] and "hdkeypath" in info:
                     keypath = info["hdkeypath"]
 
-        assert_equal(keypath[0:14], "m/84h/1h/0h/1/")
+        assert_equal(keypath[0:16], "m/360h/1h/0h/1h/")
 
 
 if __name__ == '__main__':

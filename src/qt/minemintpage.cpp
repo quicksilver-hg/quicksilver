@@ -8,13 +8,11 @@
 #include <chainparams.h>
 #include <interfaces/node.h>
 #include <key_io.h>
-#include <policy/policy.h>
 #include <qt/benchpanel.h>
 #include <qt/developeroptionstoggle.h>
 #include <qt/guiutil.h>
 #include <qt/quicksilverunits.h>
 #include <qt/qvalidatedlineedit.h>
-#include <script/interpreter.h>
 #include <script/script.h>
 #include <util/chaintype.h>
 #include <util/strencodings.h>
@@ -56,13 +54,6 @@ std::optional<CScript> ParseScriptDraft(const QString& text)
     const std::vector<unsigned char> bytes{ParseHex(hex)};
     if (bytes.size() > MAX_SCRIPT_SIZE) return std::nullopt;
     return CScript(bytes.begin(), bytes.end());
-}
-
-//! Spendable with an empty scriptSig and an empty witness under the consensus
-//! flags: whoever sees the coins first can take them.
-bool AnyoneCanSpend(const CScript& script)
-{
-    return VerifyScript(CScript{}, script, nullptr, MANDATORY_SCRIPT_VERIFY_FLAGS, BaseSignatureChecker{});
 }
 
 //! Marks the script field invalid when focus leaves it; typing is never blocked.
@@ -188,13 +179,6 @@ MineMintPage::MineMintPage(QWidget* parent)
     m_script_note->setWordWrap(true);
     m_script_note->setVisible(false);
     developer_layout->addWidget(m_script_note);
-    m_script_warning = new QLabel(tr("Anyone can spend coins mined to this script."), m_developer_section);
-    m_script_warning->setObjectName(QStringLiteral("payoutScriptWarning"));
-    m_script_warning->setProperty("class", QStringLiteral("benchNote"));
-    m_script_warning->setProperty("benchTone", QStringLiteral("warn"));
-    m_script_warning->setWordWrap(true);
-    m_script_warning->setVisible(false);
-    developer_layout->addWidget(m_script_warning);
     m_developer_section->setVisible(false);
     payout.body->addWidget(m_developer_section);
     root->addWidget(payout_panel);
@@ -522,8 +506,6 @@ void MineMintPage::convertAddressScript()
     CTxDestination dest;
     // P2PK has no address, so ExtractDestination refuses it and it stays a script.
     if (!script || !ExtractDestination(*script, dest)) return;
-    // Anchors and unknown witness versions have addresses too, but converting would hide 5j.
-    if (AnyoneCanSpend(*script)) return;
     const QString address{QString::fromStdString(EncodeDestination(dest))};
     setPayoutAddress(address); // stored: the user put the script there
     m_script_edit->clear();
@@ -546,7 +528,6 @@ void MineMintPage::refreshDeveloperOptions()
                                 : QString()};
     m_script_note->setText(note);
     m_script_note->setVisible(!note.isEmpty());
-    m_script_warning->setVisible(script && AnyoneCanSpend(*script));
     m_saved_script_button->setVisible(!m_saved_payout_script.isEmpty());
 
     // The script wins: the address row stands aside while it holds one.

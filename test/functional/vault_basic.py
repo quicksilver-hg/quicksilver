@@ -7,7 +7,6 @@
 from decimal import Decimal
 
 from test_framework.blocktools import COINBASE_MATURITY
-from test_framework.descriptors import descsum_create
 from test_framework.messages import (
     DEFAULT_ANCESTOR_LIMIT,
 )
@@ -18,7 +17,7 @@ from test_framework.util import (
     assert_raises_rpc_error,
 )
 from test_framework.vault_util import test_address
-from test_framework.vault import MiniVault
+from test_framework.vault import MiniVault, create_deterministic_address_shg1_slhdsa
 
 OUT_OF_RANGE = "Amount out of range"
 TX_POW_NO_CYCLE = "-txpownocycle=1"
@@ -95,9 +94,10 @@ class VaultTest(QuicksilverTestFramework):
         txout = self.nodes[0].gettxout(txid=confirmed_txid, n=confirmed_index, include_relaypool=True)
         assert_equal(txout['value'], node0_first_reward)
 
-        # Send 21 Hg from 0 to 2 using sendtoaddress call.
-        self.nodes[0].sendtoaddress(self.nodes[2].getnewaddress(), 11)
-        relaypool_txid = self.nodes[0].sendtoaddress(self.nodes[2].getnewaddress(), 10)
+        # Send 2.1 Hg from 0 to 2 using sendtoaddress call. (The amounts in this test are a tenth of
+        # the upstream ones: a Curve I coinbase is at most 5 Hg.)
+        self.nodes[0].sendtoaddress(self.nodes[2].getnewaddress(), Decimal('1.1'))
+        relaypool_txid = self.nodes[0].sendtoaddress(self.nodes[2].getnewaddress(), 1)
 
         self.log.info("Test gettxout (second part)")
         # utxo spent in relaypool should be visible if you exclude relaypool
@@ -115,9 +115,9 @@ class VaultTest(QuicksilverTestFramework):
         txout1 = self.nodes[0].gettxout(relaypool_txid, 0, True)
         txout2 = self.nodes[0].gettxout(relaypool_txid, 1, True)
         # note the relaypool tx will have randomly assigned indices
-        # but 10 will go to node2 and the rest will go to node0
+        # but 1 will go to node2 and the rest will go to node0
         balance = self.nodes[0].getbalance()
-        assert_equal(set([txout1['value'], txout2['value']]), set([10, balance]))
+        assert_equal(set([txout1['value'], txout2['value']]), set([1, balance]))
         assert_equal(self.nodes[0].getbalances()['mine']['immature'], 0)
 
         # Have node0 mine a block so the earlier transfers confirm.
@@ -157,7 +157,7 @@ class VaultTest(QuicksilverTestFramework):
         assert_raises_rpc_error(-8, "Invalid parameter, output already locked", self.nodes[2].lockunspent, False, [unspent_0])
 
         # Locked outputs should not be used, even if they are the only available funds
-        assert_raises_rpc_error(-6, "Insufficient funds", self.nodes[2].sendtoaddress, self.nodes[2].getnewaddress(), 20)
+        assert_raises_rpc_error(-6, "Insufficient funds", self.nodes[2].sendtoaddress, self.nodes[2].getnewaddress(), 2)
         assert_equal([unspent_0], self.nodes[2].listlockunspent())
 
         # Unlocking should remove the persistent lock
@@ -203,7 +203,7 @@ class VaultTest(QuicksilverTestFramework):
         self.generate(self.nodes[1], COINBASE_MATURITY, sync_fun=lambda: self.sync_all(self.nodes[0:3]))
 
         assert self.nodes[0].getbalance() > 0
-        assert_equal(self.nodes[2].getbalance(), 21)
+        assert_equal(self.nodes[2].getbalance(), Decimal('2.1'))
 
         # Node0 should have two unspent outputs.
         # Create a couple of transactions to send them to node2, submit them through
@@ -236,41 +236,41 @@ class VaultTest(QuicksilverTestFramework):
         self.generate(self.nodes[1], 1, sync_fun=lambda: self.sync_all(self.nodes[0:3]))
 
         assert_equal(self.nodes[0].getbalance(), 0)
-        assert_equal(self.nodes[2].getbalance(), 21 + node0_sent_amount)
+        assert_equal(self.nodes[2].getbalance(), Decimal('2.1') + node0_sent_amount)
 
         # Verify that a spent output cannot be locked anymore
         spent_0 = {"txid": node0utxos[0]["txid"], "vout": node0utxos[0]["vout"]}
         assert_raises_rpc_error(-8, "Invalid parameter, expected unspent output", self.nodes[0].lockunspent, False, [spent_0])
 
-        # Send 10 Hg normal
+        # Send 1 Hg normal
         address = self.nodes[0].getnewaddress("test")
         node_0_bal = self.nodes[0].getbalance()
-        txid = self.nodes[2].sendtoaddress(address, 10, "", "")
+        txid = self.nodes[2].sendtoaddress(address, 1, "", "")
         self.generate(self.nodes[2], 1, sync_fun=lambda: self.sync_all(self.nodes[0:3]))
         node_2_bal = self.nodes[2].getbalance()
-        node_0_bal += Decimal('10')
+        node_0_bal += Decimal('1')
         assert_equal(self.nodes[0].getbalance(), node_0_bal)
 
         self.log.info("Test sendmany")
 
-        # Sendmany 10 Hg
-        txid = self.nodes[2].sendmany({address: 10}, "")
+        # Sendmany 1 Hg
+        txid = self.nodes[2].sendmany({address: 1}, "")
         self.generate(self.nodes[2], 1, sync_fun=lambda: self.sync_all(self.nodes[0:3]))
-        node_0_bal += Decimal('10')
+        node_0_bal += Decimal('1')
         node_2_bal = self.nodes[2].getbalance()
         assert_equal(self.nodes[0].getbalance(), node_0_bal)
 
-        # Sendmany 5 Hg to two addresses.
+        # Sendmany 0.5 Hg to two addresses.
         a0 = self.nodes[0].getnewaddress()
         a1 = self.nodes[0].getnewaddress()
-        txid = self.nodes[2].sendmany(amounts={a0: 5, a1: 5})
+        txid = self.nodes[2].sendmany(amounts={a0: Decimal('0.5'), a1: Decimal('0.5')})
         self.generate(self.nodes[2], 1, sync_fun=lambda: self.sync_all(self.nodes[0:3]))
         node_2_bal = self.nodes[2].getbalance()
-        node_0_bal += Decimal('10')
+        node_0_bal += Decimal('1')
         assert_equal(self.nodes[2].getbalance(), node_2_bal)
         tx = self.nodes[2].gettransaction(txid)
         assert_equal(self.nodes[0].getbalance(), node_0_bal)
-        expected_bal = Decimal('5')
+        expected_bal = Decimal('0.5')
         assert_equal(self.nodes[0].getreceivedbyaddress(a0), expected_bal)
         assert_equal(self.nodes[0].getreceivedbyaddress(a1), expected_bal)
 
@@ -315,7 +315,7 @@ class VaultTest(QuicksilverTestFramework):
         self.connect_nodes(0, 2)
         self.sync_all(self.nodes[0:3])
 
-        txid_not_broadcast = self.nodes[0].sendtoaddress(self.nodes[2].getnewaddress(), 2)
+        txid_not_broadcast = self.nodes[0].sendtoaddress(self.nodes[2].getnewaddress(), Decimal('0.2'))
         tx_obj_not_broadcast = self.nodes[0].gettransaction(txid_not_broadcast)
         self.generate(self.nodes[1], 1, sync_fun=lambda: self.sync_all(self.nodes[0:3]))  # mine a block, tx should not be in there
         assert_equal(self.nodes[2].getbalance(), node_2_bal)  # should not be changed because tx was not broadcasted
@@ -323,12 +323,12 @@ class VaultTest(QuicksilverTestFramework):
         # now broadcast from another node, mine a block, sync, and check the balance
         self.nodes[1].sendrawtransaction(tx_obj_not_broadcast['hex'])
         self.generate(self.nodes[1], 1, sync_fun=lambda: self.sync_all(self.nodes[0:3]))
-        node_2_bal += 2
+        node_2_bal += Decimal('0.2')
         tx_obj_not_broadcast = self.nodes[0].gettransaction(txid_not_broadcast)
         assert_equal(self.nodes[2].getbalance(), node_2_bal)
 
         # create another tx
-        self.nodes[0].sendtoaddress(self.nodes[2].getnewaddress(), 2)
+        self.nodes[0].sendtoaddress(self.nodes[2].getnewaddress(), Decimal('0.2'))
 
         # restart the nodes with -vaultbroadcast=1
         self.stop_nodes()
@@ -341,15 +341,15 @@ class VaultTest(QuicksilverTestFramework):
         self.sync_blocks(self.nodes[0:3])
 
         self.generate(self.nodes[0], 1, sync_fun=lambda: self.sync_blocks(self.nodes[0:3]))
-        node_2_bal += 2
+        node_2_bal += Decimal('0.2')
 
         # tx should be added to balance because after restarting the nodes tx should be broadcast
         assert_equal(self.nodes[2].getbalance(), node_2_bal)
 
         # send a tx with value in a string (PR#6380 +)
-        txid = self.nodes[0].sendtoaddress(self.nodes[2].getnewaddress(), "2")
+        txid = self.nodes[0].sendtoaddress(self.nodes[2].getnewaddress(), "0.2")
         tx_obj = self.nodes[0].gettransaction(txid)
-        assert_equal(tx_obj['amount'], Decimal('-2'))
+        assert_equal(tx_obj['amount'], Decimal('-0.2'))
 
         txid = self.nodes[0].sendtoaddress(self.nodes[2].getnewaddress(), "0.0001")
         tx_obj = self.nodes[0].gettransaction(txid)
@@ -485,7 +485,7 @@ class VaultTest(QuicksilverTestFramework):
         address_info = self.nodes[0].getaddressinfo(external_address)
         assert_equal(address_info['address'], external_address)
         assert not address_info["ismine"]
-        assert not address_info["isscript"]
+        assert "isscript" not in address_info  # F-726: went with P2SH and P2WSH
         assert not address_info["ischange"]
 
         # Test getaddressinfo 'ischange' field on change address.
@@ -549,38 +549,39 @@ class VaultTest(QuicksilverTestFramework):
                                 self.nodes[2].sendmany, amounts={address: 5}, verbose=True)
 
         self.log.info("Testing 'listunspent' outputs the parent descriptor(s) of coins")
-        # Create two multisig descriptors, and send a UTxO each.
-        multi_a = descsum_create("wsh(multi(1,squb6UShJgvLuWbXjAGqWfJVuMhDXWb6Uj8mkkPSe4TAK34q2RDWJobXkJ2DqGZAw1fF58vWaJBbWo2wZAm2Mx8gfFaxd2ejh1Tdstdq4u5d8ir/*,squb6UShJgvLuWbXjGXKJDKwryb9ytFn99EMa6LUx8bDT78R5knkqyxPkybR85dgu3toZ8M6LfZdo4hmjwUofEi5xrAet3L2Z3uPZUu9MpX8t7F/*))")
-        multi_b = descsum_create("wsh(multi(1,squb6UShJgvLuWbXjGXKJDKwryb9ytFn99EMa6LUx8bDT78R5knkqyxPkybR85dgu3toZ8M6LfZdo4hmjwUofEi5xrAet3L2Z3uPZUu9MpX8t7F/*,squb6UShJgvLuWbXj1KSkmQPxopzXBqeJrjWNQ5uwTtjFGwDXvtjbZQfDLRV44GmKUqoXd9GtyyBWPGW1TdPdBLCTkdXCHvnTGNTCT6QXSo5SHU/*))")
-        addr_a = self.nodes[0].deriveaddresses(multi_a, 0)[0]
-        addr_b = self.nodes[0].deriveaddresses(multi_b, 0)[0]
-        # The vault pays no P2WSH address (F-677): the coins are mined directly.
-        assert_raises_rpc_error(-6, f"Error: Only base58, bech32 and slhdsa addresses are accepted. {addr_a} is not one.", self.nodes[0].sendtoaddress, addr_a, 0.01)
-        txid_a = self.mine_outpoints(self.nodes[0], outputs=[{addr_a: 0.01}], sync_fun=self.no_op)[0]["txid"]
-        txid_b = self.mine_outpoints(self.nodes[0], outputs=[{addr_b: 0.01}], sync_fun=self.no_op)[0]["txid"]
+        # Create two watch-only slh() descriptors, and send a UTxO each. Witness v2 is the only output
+        # type a block takes from block 1 on this chain (D8); the multisig descriptors went with it.
+        addr_a, private_a = create_deterministic_address_shg1_slhdsa("vault_basic parent desc a")
+        addr_b, private_b = create_deterministic_address_shg1_slhdsa("vault_basic parent desc b")
+        desc_a = self.nodes[0].getdescriptorinfo(private_a)["descriptor"]
+        desc_b = self.nodes[0].getdescriptorinfo(private_b)["descriptor"]
+        txid_a = self.create_outpoints(self.nodes[0], outputs=[{addr_a: 0.01}])[0]["txid"]
+        txid_b = self.create_outpoints(self.nodes[0], outputs=[{addr_b: 0.01}])[0]["txid"]
+        self.generate(self.nodes[0], 1, sync_fun=self.no_op)
         # Prevent race of listunspent with outstanding TxAddedToRelayPool notifications
         self.nodes[0].syncwithvalidationinterfacequeue()
         # Now import the descriptors, make sure we can identify on which descriptor each coin was received.
         self.nodes[0].createvault(vault_name="wo", disable_private_keys=True)
         wo_vault = self.nodes[0].get_vault_rpc("wo")
-        wo_vault.importdescriptors([
+        res = wo_vault.importdescriptors([
             {
-                "desc": multi_a,
+                "desc": desc_a,
                 "active": False,
                 "timestamp": "now",
             },
             {
-                "desc": multi_b,
+                "desc": desc_b,
                 "active": False,
                 "timestamp": "now",
             },
         ])
+        assert all(r["success"] for r in res)
         coins = wo_vault.listunspent(minconf=0)
         assert_equal(len(coins), 2)
         coin_a = next(c for c in coins if c["txid"] == txid_a)
-        assert_equal(coin_a["parent_descs"][0], multi_a)
+        assert_equal(coin_a["parent_descs"][0], desc_a)
         coin_b = next(c for c in coins if c["txid"] == txid_b)
-        assert_equal(coin_b["parent_descs"][0], multi_b)
+        assert_equal(coin_b["parent_descs"][0], desc_b)
         self.nodes[0].unloadvault("wo")
 
         self.log.info("Test -spendzeroconfchange")

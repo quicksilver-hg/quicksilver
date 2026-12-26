@@ -11,7 +11,7 @@ Test that vault correctly tracks transactions that have been conflicted by block
 from decimal import Decimal
 
 from test_framework.test_framework import QuicksilverTestFramework
-from test_framework.txpow import prove_raw_tx_pow
+from test_framework.txpow import prove_then_sign
 from test_framework.util import (
         assert_equal,
 )
@@ -65,8 +65,7 @@ class TxConflicts(QuicksilverTestFramework):
         # | tx2 |  ----->  |                |         |               |
         #
         inputs_tx_AB_parent = [{"txid": txid_conflict_from_1, "vout": output_A}, {"txid": txid_conflict_from_2, "vout": output_B}]
-        tx_AB_parent = self.nodes[0].signrawtransactionwithvault(self.nodes[0].createrawtransaction(inputs_tx_AB_parent, [{self.nodes[0].getnewaddress(): Decimal("20")}]))
-        tx_AB_parent["hex"] = prove_raw_tx_pow(tx_AB_parent["hex"], self.nodes[0])
+        tx_AB_parent = prove_then_sign(self.nodes[0], self.nodes[0].createrawtransaction(inputs_tx_AB_parent, [{self.nodes[0].getnewaddress(): Decimal("20")}]), node=self.nodes[0])
 
         # Secondly, create two transactions: One consuming output_A, and another one consuming output_B
         #
@@ -76,10 +75,8 @@ class TxConflicts(QuicksilverTestFramework):
         #
         inputs_tx_A_1 = [{"txid": txid_conflict_from_1, "vout": output_A}]
         inputs_tx_B_1 = [{"txid": txid_conflict_from_2, "vout": output_B}]
-        tx_A_1 = self.nodes[0].signrawtransactionwithvault(self.nodes[0].createrawtransaction(inputs_tx_A_1, [{self.nodes[0].getnewaddress(): Decimal("10")}]))
-        tx_B_1 = self.nodes[0].signrawtransactionwithvault(self.nodes[0].createrawtransaction(inputs_tx_B_1, [{self.nodes[0].getnewaddress(): Decimal("10")}]))
-        tx_A_1["hex"] = prove_raw_tx_pow(tx_A_1["hex"], self.nodes[1])
-        tx_B_1["hex"] = prove_raw_tx_pow(tx_B_1["hex"], self.nodes[1])
+        tx_A_1 = prove_then_sign(self.nodes[0], self.nodes[0].createrawtransaction(inputs_tx_A_1, [{self.nodes[0].getnewaddress(): Decimal("10")}]), node=self.nodes[1])
+        tx_B_1 = prove_then_sign(self.nodes[0], self.nodes[0].createrawtransaction(inputs_tx_B_1, [{self.nodes[0].getnewaddress(): Decimal("10")}]), node=self.nodes[1])
 
         self.log.info("Broadcast conflicted transaction")
         txid_AB_parent = self.nodes[0].sendrawtransaction(tx_AB_parent["hex"])
@@ -89,8 +86,7 @@ class TxConflicts(QuicksilverTestFramework):
         output_c = self.get_utxo_of_value(from_tx_id=txid_AB_parent, search_value=20)
         inputs_tx_C_child = [({"txid": txid_AB_parent, "vout": output_c})]
 
-        tx_C_child = self.nodes[0].signrawtransactionwithvault(self.nodes[0].createrawtransaction(inputs_tx_C_child, [{self.nodes[0].getnewaddress() : Decimal("20")}]))
-        tx_C_child["hex"] = prove_raw_tx_pow(tx_C_child["hex"], self.nodes[0])
+        tx_C_child = prove_then_sign(self.nodes[0], self.nodes[0].createrawtransaction(inputs_tx_C_child, [{self.nodes[0].getnewaddress() : Decimal("20")}]), node=self.nodes[0])
         tx_C_child_txid = self.nodes[0].sendrawtransaction(tx_C_child["hex"])
         self.generate(self.nodes[0], 1, sync_fun=self.no_op)
 
@@ -149,39 +145,39 @@ class TxConflicts(QuicksilverTestFramework):
 
         bob = self.nodes[1]
 
-        self.nodes[2].send(outputs=[{alice.getnewaddress() : 25} for _ in range(3)])
+        self.nodes[2].send(outputs=[{alice.getnewaddress() : Decimal("2.5")} for _ in range(3)])
         self.generate(self.nodes[2], 1)
 
         self.log.info("Test a scenario where a transaction has a relaypool conflict")
 
         unspents = alice.listunspent()
         assert_equal(len(unspents), 3)
-        assert all([tx["amount"] == 25 for tx in unspents])
+        assert all([tx["amount"] == Decimal("2.5") for tx in unspents])
 
         # tx1 spends unspent[0] and unspent[1]
-        raw_tx = alice.createrawtransaction(inputs=[unspents[0], unspents[1]], outputs=[{bob.getnewaddress() : 50}])
-        tx1 = prove_raw_tx_pow(alice.signrawtransactionwithvault(raw_tx)['hex'], self.nodes[0])
+        raw_tx = alice.createrawtransaction(inputs=[unspents[0], unspents[1]], outputs=[{bob.getnewaddress() : 5}])
+        tx1 = prove_then_sign(alice, raw_tx, node=self.nodes[0])['hex']
 
         # tx2 spends unspent[1] and unspent[2], conflicts with tx1
-        raw_tx = alice.createrawtransaction(inputs=[unspents[1], unspents[2]], outputs=[{bob.getnewaddress() : 50}])
-        tx2 = prove_raw_tx_pow(alice.signrawtransactionwithvault(raw_tx)['hex'], self.nodes[0], target_int=(1 << 244) - 1)
+        raw_tx = alice.createrawtransaction(inputs=[unspents[1], unspents[2]], outputs=[{bob.getnewaddress() : 5}])
+        tx2 = prove_then_sign(alice, raw_tx, node=self.nodes[0], target_int=(1 << 244) - 1)['hex']
 
         # tx3 spends unspent[2], conflicts with tx2
-        raw_tx = alice.createrawtransaction(inputs=[unspents[2]], outputs=[{bob.getnewaddress() : 25}])
-        tx3 = prove_raw_tx_pow(alice.signrawtransactionwithvault(raw_tx)['hex'], self.nodes[0], target_int=(1 << 240) - 1)
+        raw_tx = alice.createrawtransaction(inputs=[unspents[2]], outputs=[{bob.getnewaddress() : Decimal("2.5")}])
+        tx3 = prove_then_sign(alice, raw_tx, node=self.nodes[0], target_int=(1 << 240) - 1)['hex']
 
         # broadcast tx1
         tx1_txid = alice.sendrawtransaction(tx1)
 
         assert_equal(alice.listunspent(), [unspents[2]])
-        assert_equal(alice.getbalance(), 25)
+        assert_equal(alice.getbalance(), Decimal("2.5"))
 
         # broadcast tx2, replaces tx1 in relaypool
         tx2_txid = alice.sendrawtransaction(tx2)
 
         # Check that unspent[0] is now available because the transaction spending it has been replaced in the relaypool
         assert_equal(alice.listunspent(), [unspents[0]])
-        assert_equal(alice.getbalance(), 25)
+        assert_equal(alice.getbalance(), Decimal("2.5"))
 
         assert_equal(alice.gettransaction(tx1_txid)["relaypoolconflicts"], [tx2_txid])
 
@@ -215,7 +211,7 @@ class TxConflicts(QuicksilverTestFramework):
         alice = self.nodes[0].get_vault_rpc("alice_2")
         bob = self.nodes[1]
 
-        self.nodes[2].send(outputs=[{alice.getnewaddress() : 25} for _ in range(3)])
+        self.nodes[2].send(outputs=[{alice.getnewaddress() : Decimal("2.5")} for _ in range(3)])
         self.generate(self.nodes[2], 1)
 
         self.log.info("Test a scenario where a transaction has both a block conflict and a relaypool conflict")
@@ -229,38 +225,38 @@ class TxConflicts(QuicksilverTestFramework):
         self.disconnect_nodes(0, 1)
 
         # Sends funds to bob
-        raw_tx = alice.createrawtransaction(inputs=[unspents[0]], outputs=[{bob.getnewaddress() : 25}])
-        raw_tx1 = prove_raw_tx_pow(alice.signrawtransactionwithvault(raw_tx)['hex'], self.nodes[1])
+        raw_tx = alice.createrawtransaction(inputs=[unspents[0]], outputs=[{bob.getnewaddress() : Decimal("2.5")}])
+        raw_tx1 = prove_then_sign(alice, raw_tx, node=self.nodes[1])['hex']
         tx1_txid = bob.sendrawtransaction(raw_tx1) # broadcast original tx spending unspents[0] only to bob
 
         # create a conflict to previous tx (also spends unspents[0]), but don't broadcast, sends funds back to alice
-        raw_tx = alice.createrawtransaction(inputs=[unspents[0], unspents[2]], outputs=[{alice.getnewaddress() : 50}])
-        tx1_conflict = prove_raw_tx_pow(alice.signrawtransactionwithvault(raw_tx)['hex'], self.nodes[1], target_int=(1 << 240) - 1)
+        raw_tx = alice.createrawtransaction(inputs=[unspents[0], unspents[2]], outputs=[{alice.getnewaddress() : 5}])
+        tx1_conflict = prove_then_sign(alice, raw_tx, node=self.nodes[1], target_int=(1 << 240) - 1)['hex']
 
         # Sends funds to bob
-        raw_tx = alice.createrawtransaction(inputs=[unspents[1]], outputs=[{bob.getnewaddress() : 25}])
-        raw_tx2 = prove_raw_tx_pow(alice.signrawtransactionwithvault(raw_tx)['hex'], self.nodes[1])
+        raw_tx = alice.createrawtransaction(inputs=[unspents[1]], outputs=[{bob.getnewaddress() : Decimal("2.5")}])
+        raw_tx2 = prove_then_sign(alice, raw_tx, node=self.nodes[1])['hex']
         tx2_txid = bob.sendrawtransaction(raw_tx2) # broadcast another original tx spending unspents[1] only to bob
 
         # create a conflict to previous tx (also spends unspents[1]), but don't broadcast, sends funds to alice
-        raw_tx = alice.createrawtransaction(inputs=[unspents[1]], outputs=[{alice.getnewaddress() : 25}])
-        tx2_conflict = prove_raw_tx_pow(alice.signrawtransactionwithvault(raw_tx)['hex'], self.nodes[0])
+        raw_tx = alice.createrawtransaction(inputs=[unspents[1]], outputs=[{alice.getnewaddress() : Decimal("2.5")}])
+        tx2_conflict = prove_then_sign(alice, raw_tx, node=self.nodes[0])['hex']
 
         bob_unspents = [{"txid" : element, "vout" : 0} for element in [tx1_txid, tx2_txid]]
 
         # tx1 and tx2 are now in bob's relaypool, and they are unconflicted, so bob has these funds
-        assert_equal(bob.getbalances()["mine"]["untrusted_pending"], Decimal("50.00000000"))
+        assert_equal(bob.getbalances()["mine"]["untrusted_pending"], Decimal("5.00000000"))
 
         # spend both of bob's unspents, child tx of tx1 and tx2
-        raw_tx = bob.createrawtransaction(inputs=[bob_unspents[0], bob_unspents[1]], outputs=[{bob.getnewaddress() : 50}])
-        raw_tx3 = prove_raw_tx_pow(bob.signrawtransactionwithvault(raw_tx)['hex'], self.nodes[1])
+        raw_tx = bob.createrawtransaction(inputs=[bob_unspents[0], bob_unspents[1]], outputs=[{bob.getnewaddress() : 5}])
+        raw_tx3 = prove_then_sign(bob, raw_tx, node=self.nodes[1])['hex']
         tx3_txid = bob.sendrawtransaction(raw_tx3) # broadcast tx only to bob
 
         # alice knows about 0 txs, bob knows about 3
         assert_equal(len(alice.getrawrelaypool()), 0)
         assert_equal(len(bob.getrawrelaypool()), 3)
 
-        assert_equal(bob.getbalances()["mine"]["untrusted_pending"], Decimal("50.00000000"))
+        assert_equal(bob.getbalances()["mine"]["untrusted_pending"], Decimal("5.00000000"))
 
         # bob broadcasts tx_1 conflict
         tx1_conflict_txid = bob.sendrawtransaction(tx1_conflict)
@@ -275,7 +271,7 @@ class TxConflicts(QuicksilverTestFramework):
         assert_equal(bob.gettransaction(tx3_txid)["relaypoolconflicts"], [tx1_conflict_txid])
 
         # check that tx3 is now conflicted, so the output from tx2 can now be spent
-        assert_equal(bob.getbalances()["mine"]["untrusted_pending"], Decimal("25.00000000"))
+        assert_equal(bob.getbalances()["mine"]["untrusted_pending"], Decimal("2.50000000"))
 
         # we will be disconnecting this block in the future
         alice.sendrawtransaction(tx2_conflict)
@@ -305,23 +301,23 @@ class TxConflicts(QuicksilverTestFramework):
         assert_equal(bob.gettransaction(tx3_txid)["confirmations"], 0)
 
         bob.sendrawtransaction(raw_tx2)
-        assert_equal(bob.getbalances()["mine"]["untrusted_pending"], Decimal("25.00000000"))
+        assert_equal(bob.getbalances()["mine"]["untrusted_pending"], Decimal("2.50000000"))
 
         # create a conflict to previous tx (also spends unspents[2]), but don't broadcast, sends funds back to alice
-        raw_tx = alice.createrawtransaction(inputs=[unspents[2]], outputs=[{alice.getnewaddress() : 25}])
-        tx1_conflict_conflict = prove_raw_tx_pow(alice.signrawtransactionwithvault(raw_tx)['hex'], self.nodes[1], target_int=(1 << 239) - 1)
+        raw_tx = alice.createrawtransaction(inputs=[unspents[2]], outputs=[{alice.getnewaddress() : Decimal("2.5")}])
+        tx1_conflict_conflict = prove_then_sign(alice, raw_tx, node=self.nodes[1], target_int=(1 << 239) - 1)['hex']
 
         bob.sendrawtransaction(tx1_conflict_conflict) # kick tx1_conflict out of the relaypool
         bob.sendrawtransaction(raw_tx1) #re-broadcast tx1 because it is no longer conflicted
 
         # tx1 and tx2 are spent by tx3, which is no longer conflicted but hasn't been re-broadcast yet.
         # tx3 is bob's own, so its output counts as pending without the relay pool (F-579): the
-        # 50 that tx3's inputs no longer count is not lost from bob's balance meanwhile.
-        assert_equal(bob.getbalances()["mine"]["untrusted_pending"], Decimal("50.00000000"))
+        # 5 that tx3's inputs no longer count is not lost from bob's balance meanwhile.
+        assert_equal(bob.getbalances()["mine"]["untrusted_pending"], Decimal("5.00000000"))
 
         bob.sendrawtransaction(raw_tx3)
         assert_equal(len(bob.getrawrelaypool()), 4) # The relaypool contains: tx1, tx2, tx1_conflict_conflict, tx3
-        assert_equal(bob.getbalances()["mine"]["untrusted_pending"], Decimal("50.00000000"))
+        assert_equal(bob.getbalances()["mine"]["untrusted_pending"], Decimal("5.00000000"))
 
         # Clean up for next test
         bob.reconsiderblock(blk)
@@ -335,7 +331,7 @@ class TxConflicts(QuicksilverTestFramework):
         self.nodes[0].createvault("alice_3")
         alice = self.nodes[0].get_vault_rpc("alice_3")
 
-        self.nodes[2].send(outputs=[{alice.getnewaddress() : 25} for _ in range(2)])
+        self.nodes[2].send(outputs=[{alice.getnewaddress() : Decimal("2.5")} for _ in range(2)])
         self.generate(self.nodes[2], 1)
 
         self.nodes[1].createvault("bob_1")
@@ -348,25 +344,25 @@ class TxConflicts(QuicksilverTestFramework):
 
         unspents = alice.listunspent()
         assert_equal(len(unspents), 2)
-        assert all([tx["amount"] == 25 for tx in unspents])
+        assert all([tx["amount"] == Decimal("2.5") for tx in unspents])
 
         assert_equal(alice.getrawrelaypool(), [])
 
         # Alice spends first utxo to bob in tx1
-        raw_tx = alice.createrawtransaction(inputs=[unspents[0]], outputs=[{bob.getnewaddress() : 25}])
-        tx1 = prove_raw_tx_pow(alice.signrawtransactionwithvault(raw_tx)['hex'], self.nodes[0])
+        raw_tx = alice.createrawtransaction(inputs=[unspents[0]], outputs=[{bob.getnewaddress() : Decimal("2.5")}])
+        tx1 = prove_then_sign(alice, raw_tx, node=self.nodes[0])['hex']
         tx1_txid = alice.sendrawtransaction(tx1)
 
         self.sync_relaypools()
 
-        assert_equal(alice.getbalance(), 25)
-        assert_equal(bob.getbalances()["mine"]["untrusted_pending"], Decimal("25.00000000"))
+        assert_equal(alice.getbalance(), Decimal("2.5"))
+        assert_equal(bob.getbalances()["mine"]["untrusted_pending"], Decimal("2.50000000"))
 
         assert_equal(bob.gettransaction(tx1_txid)["relaypoolconflicts"],  [])
 
-        raw_tx = bob.createrawtransaction(inputs=[bob.listunspent(minconf=0)[0]], outputs=[{carol.getnewaddress() : 25}])
+        raw_tx = bob.createrawtransaction(inputs=[bob.listunspent(minconf=0)[0]], outputs=[{carol.getnewaddress() : Decimal("2.5")}])
         # Bob creates a child to tx1
-        tx1_child = prove_raw_tx_pow(bob.signrawtransactionwithvault(raw_tx)['hex'], self.nodes[1])
+        tx1_child = prove_then_sign(bob, raw_tx, node=self.nodes[1])['hex']
         tx1_child_txid = bob.sendrawtransaction(tx1_child)
 
         self.sync_relaypools()
@@ -379,17 +375,17 @@ class TxConflicts(QuicksilverTestFramework):
         assert_equal(len(bob.getrawrelaypool()), 2)
 
         assert_equal(bob.getbalances()["mine"]["untrusted_pending"], 0)
-        assert_equal(carol.getbalances()["mine"]["untrusted_pending"], Decimal("25.00000000"))
+        assert_equal(carol.getbalances()["mine"]["untrusted_pending"], Decimal("2.50000000"))
 
         # Alice spends first unspent again, conflicting with tx1
-        raw_tx = alice.createrawtransaction(inputs=[unspents[0], unspents[1]], outputs=[{carol.getnewaddress() : 50}])
-        tx1_conflict = prove_raw_tx_pow(alice.signrawtransactionwithvault(raw_tx)['hex'], self.nodes[0], target_int=(1 << 245) - 1)
+        raw_tx = alice.createrawtransaction(inputs=[unspents[0], unspents[1]], outputs=[{carol.getnewaddress() : 5}])
+        tx1_conflict = prove_then_sign(alice, raw_tx, node=self.nodes[0], target_int=(1 << 245) - 1)['hex']
         tx1_conflict_txid = alice.sendrawtransaction(tx1_conflict)
 
         self.sync_relaypools()
 
         assert_equal(bob.getbalances()["mine"]["untrusted_pending"], 0)
-        assert_equal(carol.getbalances()["mine"]["untrusted_pending"], Decimal("50.00000000"))
+        assert_equal(carol.getbalances()["mine"]["untrusted_pending"], Decimal("5.00000000"))
 
         assert tx1_txid not in bob.getrawrelaypool()
         assert tx1_child_txid not in bob.getrawrelaypool()
@@ -401,8 +397,8 @@ class TxConflicts(QuicksilverTestFramework):
         assert_equal(bob.gettransaction(tx1_child_txid)["relaypoolconflicts"],  [tx1_conflict_txid])
 
         # Now create a conflict to tx1_conflict, so that it gets kicked out of the relaypool
-        raw_tx = alice.createrawtransaction(inputs=[unspents[1]], outputs=[{carol.getnewaddress() : 25}])
-        tx1_conflict_conflict = prove_raw_tx_pow(alice.signrawtransactionwithvault(raw_tx)['hex'], self.nodes[0], target_int=(1 << 244) - 1)
+        raw_tx = alice.createrawtransaction(inputs=[unspents[1]], outputs=[{carol.getnewaddress() : Decimal("2.5")}])
+        tx1_conflict_conflict = prove_then_sign(alice, raw_tx, node=self.nodes[0], target_int=(1 << 244) - 1)['hex']
         tx1_conflict_conflict_txid = alice.sendrawtransaction(tx1_conflict_conflict)
 
         self.sync_relaypools()
@@ -420,7 +416,7 @@ class TxConflicts(QuicksilverTestFramework):
 
         assert_equal(alice.getbalance(), 0)
         assert_equal(bob.getbalances()["mine"]["untrusted_pending"], 0)
-        assert_equal(carol.getbalances()["mine"]["untrusted_pending"], Decimal("25.00000000"))
+        assert_equal(carol.getbalances()["mine"]["untrusted_pending"], Decimal("2.50000000"))
 
         # Both tx1 and tx1_child can now be re-broadcasted
         bob.sendrawtransaction(tx1)

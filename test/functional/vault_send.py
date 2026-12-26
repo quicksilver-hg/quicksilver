@@ -16,6 +16,7 @@ from test_framework.util import (
     assert_greater_than_or_equal,
     assert_raises_rpc_error,
 )
+from test_framework.vault import create_deterministic_address_shg1_slhdsa
 from test_framework.vault_util import (
     calculate_input_weight,
 )
@@ -192,35 +193,16 @@ class VaultSendTest(QuicksilverTestFramework):
         self.nodes[1].createvault(vault_name="w2", blank=True)
         w2 = self.nodes[1].get_vault_rpc("w2")
         xpriv = "sqrv1wkfAGt6m8urrG6yVov7wQPehYVJZJcRzZecBjZBF7HkEzqkRXX5TNBkkJZGvKGG3dwBV1VQN2Y4CPNdx2ewwy3bs5MPtEUejkvaWzSh1wr"
-        xpub = "squb6UShJgvLuWbXjj8mPTaiLp3mGa1EidoLZsFPUFbUfP695V6X3vLfdrocvSYTVQMn5rKPXuaayeDF8GW2eYG43qvHTMiRjNqSULBF8QqhG6n"
-        w2.importdescriptors([{
-            "desc": descsum_create("wpkh(" + xpriv + "/0/0/*)"),
+        # slh() descriptors: from block 1 the vault pays and makes only slhdsa (D8).
+        res = w2.importdescriptors([{
+            "desc": descsum_create("slh(" + xpriv + "/0h/*h)"),
             "timestamp": "now",
             "range": [0, 100],
             "active": True
         },{
-            "desc": descsum_create("wpkh(" + xpriv + "/0/1/*)"),
+            "desc": descsum_create("slh(" + xpriv + "/1h/*h)"),
             "timestamp": "now",
             "range": [0, 100],
-            "active": True,
-            "internal": True
-        }])
-
-        # w3 tracks w2's scripts without holding its keys
-        self.nodes[1].createvault(vault_name="w3", disable_private_keys=True)
-        w3 = self.nodes[1].get_vault_rpc("w3")
-        # Match the privkeys in w2 for descriptors.
-        res = w3.importdescriptors([{
-            "desc": descsum_create("wpkh(" + xpub + "/0/0/*)"),
-            "timestamp": "now",
-            "range": [0, 100],
-            "keypool": True,
-            "active": True
-        },{
-            "desc": descsum_create("wpkh(" + xpub + "/0/1/*)"),
-            "timestamp": "now",
-            "range": [0, 100],
-            "keypool": True,
             "active": True,
             "internal": True
         }])
@@ -228,6 +210,20 @@ class VaultSendTest(QuicksilverTestFramework):
 
         for _ in range(3):
             a2_receive = w2.getnewaddress()
+
+        # w3 tracks w2's scripts without holding its keys. SLH-DSA keys derive only through
+        # hardened steps, so a public slh() range does not expand: w3 tracks each address's own
+        # public slh() descriptor, and its transfers name a w2 change address it tracks.
+        self.nodes[1].createvault(vault_name="w3", disable_private_keys=True)
+        w3 = self.nodes[1].get_vault_rpc("w3")
+
+        def w3_track(address):
+            res = w3.importdescriptors([{"desc": w2.getaddressinfo(address)["desc"], "timestamp": "now"}])
+            assert_equal(res, [{"success": True}])
+            return address
+
+        w3_track(a2_receive)
+        w3_change = w3_track(w2.getrawchangeaddress())
 
         w0.sendtoaddress(a2_receive, 10) # fund w3
         self.generate(self.nodes[0], 1)
@@ -253,7 +249,7 @@ class VaultSendTest(QuicksilverTestFramework):
         self.test_send(from_vault=w0, to_vault=w1, amount=1, add_to_vault=False)
 
         self.log.info("Create PSQT from tracking vault w3, sign with w2...")
-        res = self.test_send(from_vault=w3, to_vault=w1, amount=1)
+        res = self.test_send(from_vault=w3, to_vault=w1, amount=1, change_address=w3_change)
         res = w2.vaultprocesspsqt(res["psqt"])
         assert res["complete"]
         finalized = self.nodes[1].finalizepsqt(res["psqt"])
@@ -268,7 +264,8 @@ class VaultSendTest(QuicksilverTestFramework):
         self.test_send(from_vault=w0, to_vault=w1, amount=1)
         self.test_send(from_vault=w0, data="Hello World", expect_error=(-8, "Data must be hexadecimal string (not 'Hello World')"))
         self.test_send(from_vault=w0, data="23", inputs=[w0.listunspent()[0]], add_inputs=False)
-        res = self.test_send(from_vault=w3, data="23", inputs=[w3.listunspent()[0]], add_inputs=False)
+        w3_change = w3_track(w2.getrawchangeaddress())
+        res = self.test_send(from_vault=w3, data="23", inputs=[w3.listunspent()[0]], add_inputs=False, change_address=w3_change)
         res = w2.vaultprocesspsqt(res["psqt"])
         assert res["complete"]
 
@@ -295,10 +292,6 @@ class VaultSendTest(QuicksilverTestFramework):
         res = self.test_send(from_vault=w0, to_vault=w1, amount=1, add_to_vault=False, change_address=change_address, change_position=0)
         assert res["complete"]
         assert_equal(self.nodes[0].decodepsqt(res["psqt"])["tx"]["vout"][0]["output_script"]["address"], change_address)
-        res = self.test_send(from_vault=w0, to_vault=w1, amount=1, add_to_vault=False, change_type="bech32", change_position=0)
-        assert res["complete"]
-        change_output = self.nodes[0].decodepsqt(res["psqt"])["tx"]["vout"][0]["output_script"]
-        assert_equal(change_output["type"], "witness_v0_keyhash")
 
         self.log.info("Set lock time...")
         height = self.nodes[0].getblockchaininfo()["blocks"]
@@ -352,38 +345,33 @@ class VaultSendTest(QuicksilverTestFramework):
         assert res["complete"]
 
         self.log.info("External outputs")
-        privkey = self.nodes[1].get_deterministic_priv_key().key
-
         self.nodes[1].createvault("extsend")
         ext_vault = self.nodes[1].get_vault_rpc("extsend")
         self.nodes[1].createvault("extfund")
         ext_fund = self.nodes[1].get_vault_rpc("extfund")
 
-        # Make a weird but signable native P2WSH script.
-        desc = descsum_create("wsh(pkh({}))".format(privkey))
-        res = ext_fund.importdescriptors([{"desc": desc, "timestamp": "now"}])
+        # A single-key slh() coin (slhdsa-only outputs from block 1; the P2WSH script used here
+        # before, and its pubkeys/scripts solving data, went with P2WSH).
+        addr, private_desc = create_deterministic_address_shg1_slhdsa("vault_send external")
+        res = ext_fund.importdescriptors([{"desc": private_desc, "timestamp": "now"}])
         assert res[0]["success"]
-        addr = self.nodes[0].deriveaddresses(desc)[0]
-        addr_info = ext_fund.getaddressinfo(addr)
+        desc = self.nodes[0].getdescriptorinfo(private_desc)["descriptor"]
 
-        # The vault pays no P2WSH address (F-677): that coin is mined directly.
-        self.mine_outpoints(self.nodes[0], outputs=[{addr: 10}])
+        self.nodes[0].sendtoaddress(addr, 10)
         self.nodes[0].sendtoaddress(ext_vault.getnewaddress(), 10)
         self.generate(self.nodes[0], 6)
         ext_utxo = ext_fund.listunspent(addresses=[addr])[0]
 
-        # An external input without solving data should result in an error
-        self.test_send(from_vault=ext_vault, to_vault=self.nodes[0], amount=15, inputs=[ext_utxo], add_inputs=True, psqt=True, expect_error=(-4, "Not solvable pre-selected input COutPoint(%s, %s)" % (ext_utxo["txid"][0:10], ext_utxo["vout"])))
+        # (An external input without solving data was an error for the P2WSH coin. A witness v2
+        # program is its SLH-DSA public key, so an slhdsa coin's spend size is known from its
+        # script alone: that case went with P2WSH.)
 
-        # But funding should work when the solving data is provided
-        res = self.test_send(from_vault=ext_vault, to_vault=self.nodes[0], amount=15, inputs=[ext_utxo], add_inputs=True, psqt=True, spends_external=True, solving_data={"pubkeys": [addr_info['pubkey']], "scripts": [addr_info["embedded"]["output_script"]]})
-        signed = ext_vault.vaultprocesspsqt(res["psqt"])
-        signed = ext_fund.vaultprocesspsqt(res["psqt"])
-        assert signed["complete"]
-
+        # Funding works when the solving data is provided
         res = self.test_send(from_vault=ext_vault, to_vault=self.nodes[0], amount=15, inputs=[ext_utxo], add_inputs=True, psqt=True, spends_external=True, solving_data={"descriptors": [desc]})
-        signed = ext_vault.vaultprocesspsqt(res["psqt"])
+        # A witness v2 signature commits to every spent output (F-623), and the PSQT carries no
+        # UTXO for the external input until its owner processes it: ext_fund first, then ext_vault.
         signed = ext_fund.vaultprocesspsqt(res["psqt"])
+        signed = ext_vault.vaultprocesspsqt(signed["psqt"])
         assert signed["complete"]
 
         dec = self.nodes[0].decodepsqt(signed["psqt"])
@@ -415,8 +403,8 @@ class VaultSendTest(QuicksilverTestFramework):
             psqt=True,
             spends_external=True,
         )
-        signed = ext_vault.vaultprocesspsqt(res["psqt"])
         signed = ext_fund.vaultprocesspsqt(res["psqt"])
+        signed = ext_vault.vaultprocesspsqt(signed["psqt"])
         assert signed["complete"]
         testres = self.nodes[0].testrelaypoolaccept([signed["hex"]])[0]
         assert_equal(testres["allowed"], True)
@@ -431,12 +419,13 @@ class VaultSendTest(QuicksilverTestFramework):
         self.nodes[1].createvault("test_weight_limits")
         vault = self.nodes[1].get_vault_rpc("test_weight_limits")
 
-        # Generate future inputs; bech32 spends are smaller than Base58 spends,
-        # so use enough inputs to exceed the max standard tx weight.
-        oversized_inputs = 1500
+        # Generate future inputs; use enough inputs to exceed the max standard tx weight. A witness
+        # v2 input (about 8,000 WU with its SLH-DSA signature, slhdsa-only outputs from block 1)
+        # weighs about 30 P2WPKH inputs, so 60 of them (about 480,000 WU) take the place of 1500.
+        oversized_inputs = 60
         outputs = []
         for _ in range(oversized_inputs + 1):
-            outputs.append({vault.getnewaddress(address_type="bech32"): 0.1})
+            outputs.append({vault.getnewaddress(): 0.1})
         self.nodes[0].send(outputs=outputs)
         self.generate(self.nodes[0], 1)
 
@@ -450,7 +439,7 @@ class VaultSendTest(QuicksilverTestFramework):
                                 vault.send, outputs=[{vault.getnewaddress(): Decimal("0.1") * oversized_inputs}])
 
         # 3) Pre-select some inputs and let the vault fill-up the remaining amount
-        inputs = inputs[0:1000]
+        inputs = inputs[0:40]
         assert_raises_rpc_error(-4, "The combination of the pre-selected inputs and the vault automatic inputs selection exceeds the transaction maximum weight. Please try sending a smaller amount or manually consolidating your vault's UTXOs",
                                 vault.send, outputs=[{vault.getnewaddress(): Decimal("0.1") * oversized_inputs}], options={"inputs": inputs, "add_inputs": True})
 

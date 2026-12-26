@@ -4,7 +4,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <clientversion.h>
-#include <common/signmessage.h> // For MessageSign(), MessageVerify(), MESSAGE_MAGIC
+#include <common/signmessage.h> // For MessageVerify(), MESSAGE_MAGIC
 #include <hash.h> // For Hash()
 #include <key.h>  // For CKey
 #include <memusage.h>
@@ -1769,42 +1769,6 @@ BOOST_AUTO_TEST_CASE(test_tracked_vector)
     BOOST_CHECK_EQUAL(v8[2].copies, 0);
 }
 
-BOOST_AUTO_TEST_CASE(message_sign)
-{
-    const std::array<unsigned char, 32> privkey_bytes = {
-        // just some random data
-        // derived address from this private key: QQoR4YvgcH9NmeExYd6n3mRYEFa3FyQjEu
-        0xD9, 0x7F, 0x51, 0x08, 0xF1, 0x1C, 0xDA, 0x6E,
-        0xEE, 0xBA, 0xAA, 0x42, 0x0F, 0xEF, 0x07, 0x26,
-        0xB1, 0xF8, 0x98, 0x06, 0x0B, 0x98, 0x48, 0x9F,
-        0xA3, 0x09, 0x84, 0x63, 0xC0, 0x03, 0x28, 0x66
-    };
-
-    const std::string message = "Trust no one";
-
-    const std::string expected_signature =
-        "IFOUrt1HHR4/LRvDmRwQ+j3EpRHj1MtGDe1dHm/Qe8KeJEvzYoVhuob9DTKF8aeA2H62Tg69xhbOe8AsoqLh0Zo=";
-
-    CKey privkey;
-    std::string generated_signature;
-
-    BOOST_REQUIRE_MESSAGE(!privkey.IsValid(),
-        "Confirm the private key is invalid");
-
-    BOOST_CHECK_MESSAGE(!MessageSign(privkey, message, generated_signature),
-        "Sign with an invalid private key");
-
-    privkey.Set(privkey_bytes.begin(), privkey_bytes.end(), true);
-
-    BOOST_REQUIRE_MESSAGE(privkey.IsValid(),
-        "Confirm the private key is valid");
-
-    BOOST_CHECK_MESSAGE(MessageSign(privkey, message, generated_signature),
-        "Sign with a valid private key");
-
-    BOOST_CHECK_EQUAL(expected_signature, generated_signature);
-}
-
 BOOST_AUTO_TEST_CASE(message_verify)
 {
     BOOST_CHECK_EQUAL(
@@ -1814,9 +1778,18 @@ BOOST_AUTO_TEST_CASE(message_verify)
             "message too"),
         MessageVerificationResult::ERR_INVALID_ADDRESS);
 
+    // A base58 script-hash address no longer decodes (F-726 removed the P2SH address form).
     BOOST_CHECK_EQUAL(
         MessageVerify(
             "MHHoikeVBhLZibjwkcXwxApiqsMRUeS9KH",
+            "signature should be irrelevant",
+            "message too"),
+        MessageVerificationResult::ERR_INVALID_ADDRESS);
+
+    // A valid address that is not a key hash (P2WPKH) cannot carry a message signature.
+    BOOST_CHECK_EQUAL(
+        MessageVerify(
+            "hg1q2czedrf6jcuqzy445y8n5y08prw9gy5rycevh6",
             "signature should be irrelevant",
             "message too"),
         MessageVerificationResult::ERR_ADDRESS_NO_KEY);

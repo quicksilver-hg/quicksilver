@@ -57,9 +57,9 @@ std::vector<CMutableTransaction> SetupDummyInputs(FillableSigningProvider& keyst
     // Create some dummy input transactions
     dummyTransactions[0].vout.resize(2);
     dummyTransactions[0].vout[0].nValue = nValues[0];
-    dummyTransactions[0].vout[0].scriptPubKey << ToByteVector(key[0].GetPubKey()) << OP_CHECKSIG;
+    dummyTransactions[0].vout[0].scriptPubKey = GetScriptForDestination(WitnessV0KeyHash(key[0].GetPubKey()));
     dummyTransactions[0].vout[1].nValue = nValues[1];
-    dummyTransactions[0].vout[1].scriptPubKey << ToByteVector(key[1].GetPubKey()) << OP_CHECKSIG;
+    dummyTransactions[0].vout[1].scriptPubKey = GetScriptForDestination(WitnessV0KeyHash(key[1].GetPubKey()));
     AddCoins(coinsRet, CTransaction(dummyTransactions[0]), 0);
 
     dummyTransactions[1].vout.resize(2);

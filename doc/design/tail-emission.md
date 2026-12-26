@@ -49,8 +49,8 @@ reference values the unit tests check.
 
 On main and publictest `nForkSubsidy` is 5 COIN, so from `F` the subsidy falls
 from 5 COIN to 1 COIN by height 1,051,920 with no step (about 15 % a year).
-Main's fork height is 27,000. On publictest and sandbox it is never, so curve I
-does not apply there; sandbox tests set it with
+Main's fork height is 27,000. On publictest and sandbox it is block 1, so curve
+I applies from the first block; sandbox tests move it with
 `-testactivationheight=pqfork@<height>`.
 
 ## Parameters

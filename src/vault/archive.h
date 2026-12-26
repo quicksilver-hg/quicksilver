@@ -35,8 +35,8 @@ class CVault;
  * without the ability to spend.
  */
 
-//! Bumped when the archive body's layout changes.
-static constexpr uint32_t VAULT_ARCHIVE_VERSION{2};
+//! Bumped when the archive body's layout changes. v3 adds the derived keys of slh() ranges (F-734).
+static constexpr uint32_t VAULT_ARCHIVE_VERSION{3};
 
 enum class VaultArchiveTxState : uint8_t { PENDING = 0, ABANDONED = 1, CONFLICTED = 2 };
 
@@ -67,6 +67,10 @@ struct VaultArchiveDescriptor {
     int64_t range_end{0};
     bool is_range{false};
     int64_t next_index{0};
+    //! v3, an slh() range only: the derived public key at each index from range_start to
+    //! range_end. SLH-DSA has no public derivation, so the public form of an slh() range
+    //! expands only from these, and a vault without the keys could not restore it otherwise.
+    std::vector<uint256> slh_pubkeys;
 };
 
 /** One address book entry.
@@ -121,8 +125,10 @@ util::Result<VaultArchive> ReadVaultArchive(const fs::path& path,
 /** Load an archive's descriptors and history into a vault.
  *
  * The vault must be for the same chain the archive came from. Transactions already
- * present are skipped rather than overwritten, so importing twice is harmless. */
-util::Result<VaultArchiveImportResult> ImportVaultArchive(CVault& vault, const VaultArchive& archive);
+ * present are skipped rather than overwritten, so importing twice is harmless.
+ * archive_name is the archive's file name, for the error that refuses an archive
+ * holding an address of another network. */
+util::Result<VaultArchiveImportResult> ImportVaultArchive(CVault& vault, const VaultArchive& archive, const std::string& archive_name);
 
 } // namespace vault
 

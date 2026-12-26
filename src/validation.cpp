@@ -32,7 +32,6 @@
 #include <node/blockstorage.h>
 #include <policy/policy.h>
 #include <policy/replacement.h>
-#include <policy/settings.h>
 #include <crypto/cuckatoo/cuckatoo.h>
 #include <pow.h>
 #include <primitives/block.h>
@@ -283,13 +282,6 @@ void Chainstate::RemoveRelayPoolTxsFailingNextBlockRules()
         const CTransaction& tx{it->GetTx()};
         // D8: from the fork height a block may create only witness v2 and OP_RETURN outputs.
         if (pq_active && !OutputsAllowedFromPQFork(tx)) return true;
-        if (!pq_active) {
-            for (const CTxOut& txout : tx.vout) {
-                int version;
-                std::vector<unsigned char> program;
-                if (txout.scriptPubKey.IsWitnessProgram(version, program) && version == 2 && program.size() == WITNESS_V2_SLHDSA_SIZE) return true;
-            }
-        }
         CCoinsViewCache view{&view_relaypool};
         for (const CTxIn& txin : tx.vin) {
             // Mid-reorg a parent may be neither confirmed nor in the pool; the reorg handling decides.
@@ -304,7 +296,6 @@ void Chainstate::RemoveRelayPoolTxsFailingNextBlockRules()
 void Chainstate::MaybeUpdateRelayPoolForReorg(
     DisconnectedBlockTransactions& disconnectpool,
     bool fAddToRelayPool,
-    int old_tip_height,
     int fork_height)
 {
     if (!m_relaypool) return;
@@ -395,18 +386,16 @@ void Chainstate::MaybeUpdateRelayPoolForReorg(
     m_relaypool->removeForReorg(m_chain, filter_final_and_mature);
     // F-724: recheck the pool only when this reorg crossed a boundary. Crossing up through the sunset,
     // ConnectTip has already rechecked, but it skipped transactions whose parents were then in
-    // disconnected blocks; crossing back below the fork, transactions accepted under the witness v2
-    // rules (32-byte v2 outputs and spends) are no longer standard.
+    // disconnected blocks.
     const Consensus::Params& consensus{m_chainman.GetConsensus()};
     const int next_height{m_chain.Height() + 1};
     const bool crossed_sunset{!(GetStandardScriptVerifyFlags(fork_height + 1, consensus) & SCRIPT_VERIFY_NO_SECP) &&
                               (GetStandardScriptVerifyFlags(next_height, consensus) & SCRIPT_VERIFY_NO_SECP)};
-    const bool left_fork{IsPQActiveAt(old_tip_height + 1, consensus) && !IsPQActiveAt(next_height, consensus)};
     // D8: crossing up into the fork, transactions that create outputs other than witness v2 and
     // OP_RETURN can no longer be mined. ConnectTip of the block before the fork already dropped them;
     // this keeps the pool right whichever way the reorg reached the fork.
     const bool entered_fork{!IsPQActiveAt(fork_height + 1, consensus) && IsPQActiveAt(next_height, consensus)};
-    if (crossed_sunset || left_fork || entered_fork) {
+    if (crossed_sunset || entered_fork) {
         RemoveRelayPoolTxsFailingNextBlockRules();
     }
     // Re-limit relaypool size, in case we added any transactions
@@ -482,19 +471,12 @@ public:
          * the relaypool.
          */
         std::vector<COutPoint>& m_coins_to_uncache;
-        /** When true, the transaction or package will not be submitted to the relaypool. */
+        /** When true, the transaction will not be submitted to the relaypool. */
         const bool m_test_accept;
-        /** Whether we allow transactions to replace relaypool transactions. If false,
-         * any transaction spending the same inputs as a transaction in the relaypool is considered
-         * a conflict. */
-        const bool m_allow_replacement;
-        /** When true, the relaypool will not be trimmed when any transactions are submitted in
-         * Finalize(). Instead, limits should be enforced at the end to ensure the package is not
-         * partially submitted.
-         */
-        const bool m_package_submission;
-        /** Whether the child carve-out and replacement carve-out are granted. */
-        const bool m_allow_carveouts;
+        /** Whether a transaction with exactly one direct conflict is checked against the chain
+         * limits as they will stand once that conflict and its descendants are gone, so that it
+         * can replace by surplus work at the chain limit (see PreChecks). */
+        const bool m_allow_replacement_at_chain_limit;
 
         /** Parameters for single transaction relaypool validation. */
         static ATMPArgs SingleAccept(int64_t accept_time,
@@ -504,47 +486,7 @@ public:
                             /* m_bypass_limits */ bypass_limits,
                             /* m_coins_to_uncache */ coins_to_uncache,
                             /* m_test_accept */ test_accept,
-                            /* m_allow_replacement */ true,
-                            /* m_package_submission */ false,
-                            /* m_allow_carveouts */ true,
-            };
-        }
-
-        /** Parameters for test package relaypool validation through testrelaypoolaccept. */
-        static ATMPArgs PackageTestAccept(int64_t accept_time,
-                                          std::vector<COutPoint>& coins_to_uncache) {
-            return ATMPArgs{/* m_accept_time */ accept_time,
-                            /* m_bypass_limits */ false,
-                            /* m_coins_to_uncache */ coins_to_uncache,
-                            /* m_test_accept */ true,
-                            /* m_allow_replacement */ false,
-                            /* m_package_submission */ false, // not submitting to relaypool
-                            /* m_allow_carveouts */ false,
-            };
-        }
-
-        /** Parameters for child-with-unconfirmed-parents package validation. */
-        static ATMPArgs PackageChildWithParents(int64_t accept_time,
-                                                std::vector<COutPoint>& coins_to_uncache) {
-            return ATMPArgs{/* m_accept_time */ accept_time,
-                            /* m_bypass_limits */ false,
-                            /* m_coins_to_uncache */ coins_to_uncache,
-                            /* m_test_accept */ false,
-                            /* m_allow_replacement */ true,
-                            /* m_package_submission */ true,
-                            /* m_allow_carveouts */ false,
-            };
-        }
-
-        /** Parameters for a single transaction within a package. */
-        static ATMPArgs SingleInPackageAccept(const ATMPArgs& package_args) {
-            return ATMPArgs{/* m_accept_time */ package_args.m_accept_time,
-                            /* m_bypass_limits */ false,
-                            /* m_coins_to_uncache */ package_args.m_coins_to_uncache,
-                            /* m_test_accept */ package_args.m_test_accept,
-                            /* m_allow_replacement */ true,
-                            /* m_package_submission */ true, // do not LimitRelayPoolSize in Finalize()
-                            /* m_allow_carveouts */ false,
+                            /* m_allow_replacement_at_chain_limit */ true,
             };
         }
 
@@ -555,50 +497,17 @@ public:
                  bool bypass_limits,
                  std::vector<COutPoint>& coins_to_uncache,
                  bool test_accept,
-                 bool allow_replacement,
-                 bool package_submission,
-                 bool allow_carveouts)
+                 bool allow_replacement_at_chain_limit)
             : m_accept_time{accept_time},
               m_bypass_limits{bypass_limits},
               m_coins_to_uncache{coins_to_uncache},
               m_test_accept{test_accept},
-              m_allow_replacement{allow_replacement},
-              m_package_submission{package_submission},
-              m_allow_carveouts{allow_carveouts}
+              m_allow_replacement_at_chain_limit{allow_replacement_at_chain_limit}
         {}
     };
 
-    /** Clean up all non-chainstate coins from m_view and m_viewrelaypool. */
-    void CleanupTemporaryCoins() EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
-
     // Single transaction acceptance
     RelayPoolAcceptResult AcceptSingleTransaction(const CTransactionRef& ptx, ATMPArgs& args) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-
-    /**
-    * Multiple transaction acceptance. Transactions may or may not be interdependent, but must not
-    * conflict with each other, and the transactions cannot already be in the relaypool. Parents must
-    * come before children if any dependencies exist.
-    */
-    PackageRelayPoolAcceptResult AcceptMultipleTransactions(const std::vector<CTransactionRef>& txns, ATMPArgs& args) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-
-    /**
-     * Submission of a subpackage.
-     * If subpackage size == 1, calls AcceptSingleTransaction() with adjusted ATMPArgs to avoid
-     * package policy restrictions like no child carve-out (PackageRelayPoolChecks)
-     * and creates a PackageRelayPoolAcceptResult wrapping the result.
-     *
-     * If subpackage size > 1, calls AcceptMultipleTransactions() with the provided ATMPArgs.
-     *
-     * Also cleans up all non-chainstate coins from m_view at the end.
-    */
-    PackageRelayPoolAcceptResult AcceptSubPackage(const std::vector<CTransactionRef>& subpackage, ATMPArgs& args)
-        EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
-
-    /**
-     * Package (more specific than just multiple transactions) acceptance. Package must be a child
-     * with all of its unconfirmed parents, and topologically sorted.
-     */
-    PackageRelayPoolAcceptResult AcceptPackage(const Package& package, ATMPArgs& args) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 private:
     // All the intermediate state that gets passed between the various levels
@@ -632,19 +541,12 @@ private:
 
     // Run the policy checks on a given transaction, excluding any script checks.
     // Looks up inputs, computes policy metadata, considers replacement, evaluates
-    // package limits, etc. As this function can be invoked for "free" by a peer,
+    // chain limits, etc. As this function can be invoked for "free" by a peer,
     // only tests that are fast should be done here (to avoid CPU DoS).
     bool PreChecks(ATMPArgs& args, Workspace& ws) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
 
     // Run checks for relaypool replace-by-surplus-work, only used in AcceptSingleTransaction.
     bool ReplacementChecks(Workspace& ws) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
-
-    // Enforce package relaypool ancestor/descendant limits (distinct from individual
-    // ancestor/descendant limits done in PreChecks) and run Package replacement checks.
-    bool PackageRelayPoolChecks(const std::vector<CTransactionRef>& txns,
-                              std::vector<Workspace>& workspaces,
-                              int64_t total_vsize,
-                              PackageValidationState& package_state) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
 
     // Run the script checks using our policy flags. As this can be slow, we should
     // only invoke this on transactions that have otherwise passed policy checks.
@@ -657,14 +559,7 @@ private:
     bool ConsensusScriptChecks(const ATMPArgs& args, Workspace& ws) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
 
     // Try to add the transaction to the relaypool, removing any conflicts first.
-    void FinalizeSubpackage(const ATMPArgs& args) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
-
-    // Submit all transactions to the relaypool and call ConsensusScriptChecks to add to the script
-    // cache - should only be called after successful validation of all transactions in the package.
-    // Does not call LimitRelayPoolSize(), so relaypool max_size_bytes may be temporarily exceeded.
-    bool SubmitPackage(const ATMPArgs& args, std::vector<Workspace>& workspaces, PackageValidationState& package_state,
-                       std::map<Wtxid, RelayPoolAcceptResult>& results)
-         EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
+    void Finalize() EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
 
     ValidationCache& GetValidationCache()
     {
@@ -679,35 +574,25 @@ private:
 
     Chainstate& m_active_chainstate;
 
-    // Fields below are per *sub*package state and must be reset prior to subsequent
-    // AcceptSingleTransaction and AcceptMultipleTransactions invocations
-    struct SubPackageState {
-        /** Aggregated virtual size of all transactions. */
+    // State of the one AcceptSingleTransaction() evaluation this RelayPoolAccept performs.
+    struct AcceptState {
+        /** Virtual size of the transaction. */
         int64_t m_total_vsize{0};
 
         // replacement-related members
-        /** Whether the transaction(s) would replace any relaypool transactions.
+        /** Whether the transaction would replace any relaypool transactions.
          * If so, replacement rules apply. */
         bool m_replacement{false};
         /** RelayPool transactions that were replaced. */
         std::list<CTransactionRef> m_replaced_transactions;
-        /* Changeset representing adding transactions and removing their conflicts. */
+        /* Changeset representing adding the transaction and removing its conflicts. */
         std::unique_ptr<CTxRelayPool::ChangeSet> m_changeset;
 
         /** Total size (in virtual bytes) of relaypool transactions being replaced. */
         size_t m_conflicting_size{0};
     };
 
-    struct SubPackageState m_subpackage;
-
-    /** Re-set sub-package state to not leak between evaluations */
-    void ClearSubPackageState() EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs)
-    {
-        m_subpackage = SubPackageState{};
-
-        // And clean coins while at it
-        CleanupTemporaryCoins();
-    }
+    struct AcceptState m_accept;
 };
 
 bool RelayPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
@@ -805,14 +690,8 @@ bool RelayPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
 
     // Rather not work on nonstandard transactions unless the selected network permits it.
     std::string reason;
-    // Witness v2 outputs become standard with the block that activates their rules (F-724).
     const bool pq_active{IsPQActiveAt(m_active_chainstate.m_chain.Height() + 1, m_active_chainstate.m_chainman.GetConsensus())};
-    // F-677: before the fork height only P2PKH, P2WPKH and OP_RETURN outputs are relayed (and witness v2,
-    // which IsStandardTx refuses until the fork). From the fork the D8 rule below is stricter still.
-    if (m_pool.m_opts.require_standard && !pq_active && !OutputsAllowedBeforePQFork(tx)) {
-        return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "output-type-not-allowed");
-    }
-    if (m_pool.m_opts.require_standard && !IsStandardTx(tx, m_pool.m_opts.max_datacarrier_bytes, pq_active, reason)) {
+    if (m_pool.m_opts.require_standard && !IsStandardTx(tx, m_pool.m_opts.max_datacarrier_bytes, reason)) {
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, reason);
     }
     // D8: from the fork height a block may create only witness v2 and OP_RETURN outputs. Checked even
@@ -847,10 +726,6 @@ bool RelayPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     {
         const CTransaction* ptxConflicting = m_pool.GetConflictTx(txin.prevout);
         if (ptxConflicting) {
-            if (!args.m_allow_replacement) {
-                // Transaction conflicts with a relaypool tx, but we're not allowing replacements in this context.
-                return state.Invalid(TxValidationResult::TX_RELAYPOOL_POLICY, "replacement-disallowed");
-            }
             ws.m_conflicts.insert(ptxConflicting->GetHash());
         }
     }
@@ -931,11 +806,11 @@ bool RelayPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     // Set entry_sequence to 0 when bypass_limits is used; this allows txs from a block
     // reorg to be marked earlier than any child txs that were already in the relaypool.
     const uint64_t entry_sequence = bypass_limits ? 0 : m_pool.GetSequence();
-    if (!m_subpackage.m_changeset) {
-        m_subpackage.m_changeset = m_pool.GetChangeSet();
+    if (!m_accept.m_changeset) {
+        m_accept.m_changeset = m_pool.GetChangeSet();
     }
     ws.m_txwork_surplus = GetTxWorkSurplus(*ptx, tx_anchor, tx_cp);
-    ws.m_tx_handle = m_subpackage.m_changeset->StageAddition(ptx, nAcceptTime, m_active_chainstate.m_chain.Height(), entry_sequence, fSpendsCoinbase, nSigOpsCost, lock_points.value(), ws.m_txwork_surplus);
+    ws.m_tx_handle = m_accept.m_changeset->StageAddition(ptx, nAcceptTime, m_active_chainstate.m_chain.Height(), entry_sequence, fSpendsCoinbase, nSigOpsCost, lock_points.value(), ws.m_txwork_surplus);
 
     ws.m_vsize = ws.m_tx_handle->GetTxSize();
 
@@ -946,39 +821,28 @@ bool RelayPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
 
     ws.m_iters_conflicting = m_pool.GetIterSet(ws.m_conflicts);
 
-    // Note that these modifications are only applicable to single transaction scenarios;
-    // carve-outs are disabled for multi-transaction evaluations.
     CTxRelayPool::Limits maybe_replacement_limits = m_pool.m_opts.limits;
 
     // Calculate in-relaypool ancestors, up to a limit.
-    if (ws.m_conflicts.size() == 1 && args.m_allow_carveouts) {
-        // In general, when we receive a replacement transaction with relaypool conflicts, we want to know whether we
-        // would meet the chain limits after the conflicts have been removed. However, there isn't a practical
-        // way to do this short of calculating the ancestor and descendant sets with an overlay cache of
-        // changed relaypool entries. Due to both implementation and runtime complexity concerns, this isn't
-        // very realistic, thus we only ensure a limited set of transactions are replaceable despite relaypool
-        // conflicts here. Importantly, we need to ensure that some transactions which were accepted using
-        // the below carve-out are able to be replaced, without impacting the security the carve-out provides
-        // for off-chain contract systems (see link in the comment below).
+    if (ws.m_conflicts.size() == 1 && args.m_allow_replacement_at_chain_limit) {
+        // Replacement by surplus work must still work at the chain limit. A transaction whose
+        // conflict sits at the end of a full chain would otherwise be refused: the ancestor
+        // calculation below counts it as one more descendant of each ancestor, as if its
+        // conflict were not about to leave. Working out the limits as they will stand after the
+        // conflicts are removed would need an overlay of the changed relaypool entries, which is
+        // not worth its complexity, so only one narrow case is allowed instead.
         //
-        // Specifically, the subset of replacement transactions which we allow despite chain limits are those which
-        // conflict directly with exactly one other transaction (but may evict children of said transaction),
-        // and which are not adding any new relaypool dependencies. Note that the "no new relay pool dependencies"
-        // check is accomplished later, so we don't bother doing anything about it here, but if our
-        // policy changes, we may need to move that check to here instead of removing it wholesale.
+        // That case is a transaction which conflicts directly with exactly one other transaction
+        // (it may evict that transaction's descendants) and adds no new relaypool dependency
+        // (checked later by ReplacementChecks, "replacement-adds-unconfirmed"; if that check ever
+        // goes, this allowance must check it here). Such a transaction merges no existing chains,
+        // so it can only take the place of what it replaces.
         //
-        // Such transactions are clearly not merging any existing packages, so we are only concerned with
-        // ensuring that (a) no package is growing past the package size (not count) limits and (b) we are
-        // not allowing something to effectively use the (below) carve-out spot when it shouldn't be allowed
-        // to.
-        //
-        // To check these we first check if we meet the replacement criteria, above, and increment the descendant
-        // limits by the direct conflict and its descendants (as these are recalculated in
-        // CalculateRelayPoolAncestors by assuming the new transaction being added is a new descendant, with no
-        // removals, of each parent's existing dependent set). The ancestor count limits are unmodified (as
-        // the ancestor limits should be the same for both our new transaction and any conflicts).
-        // We don't bother incrementing m_limit_descendants by the full removal count as that limit never comes
-        // into force here (as we're only adding a single transaction).
+        // For it, the descendant limits are raised by the direct conflict and its descendants, as
+        // CalculateRelayPoolAncestors() counts the new transaction as an added descendant of each
+        // ancestor without the removals. The ancestor limits are unchanged: the replacement has
+        // the same ancestors as its conflict. The descendant count is raised by one only, because
+        // a single transaction is being added.
         assert(ws.m_iters_conflicting.size() == 1);
         CTxRelayPool::txiter conflict = *ws.m_iters_conflicting.begin();
 
@@ -986,41 +850,10 @@ bool RelayPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         maybe_replacement_limits.descendant_size_vbytes += conflict->GetSizeWithDescendants();
     }
 
-    if (auto ancestors{m_subpackage.m_changeset->CalculateRelayPoolAncestors(ws.m_tx_handle, maybe_replacement_limits)}) {
+    if (auto ancestors{m_accept.m_changeset->CalculateRelayPoolAncestors(ws.m_tx_handle, maybe_replacement_limits)}) {
         ws.m_ancestors = std::move(*ancestors);
     } else {
-        // If CalculateRelayPoolAncestors fails second time, we want the original error string.
-        const auto error_message{util::ErrorString(ancestors).original};
-
-        // Carve-out is not allowed in this context; fail
-        if (!args.m_allow_carveouts) {
-            return state.Invalid(TxValidationResult::TX_RELAYPOOL_POLICY, "too-long-relaypool-chain", error_message);
-        }
-
-        // Contracting/payment channels child carve-out:
-        // If the new transaction is relatively small (up to 40k weight)
-        // and has at most one ancestor (ie ancestor limit of 2, including
-        // the new transaction), allow it if its parent has exactly the
-        // descendant limit descendants.
-        //
-        // This allows protocols which rely on distrusting counterparties
-        // being able to broadcast descendants of an unconfirmed transaction
-        // to be secure by simply only having two immediately-spendable
-        // outputs - one for each counterparty.
-        CTxRelayPool::Limits child_carve_out_limits{
-            .ancestor_count = 2,
-            .ancestor_size_vbytes = maybe_replacement_limits.ancestor_size_vbytes,
-            .descendant_count = maybe_replacement_limits.descendant_count + 1,
-            .descendant_size_vbytes = maybe_replacement_limits.descendant_size_vbytes + EXTRA_DESCENDANT_TX_SIZE_LIMIT,
-        };
-        if (ws.m_vsize > EXTRA_DESCENDANT_TX_SIZE_LIMIT) {
-            return state.Invalid(TxValidationResult::TX_RELAYPOOL_POLICY, "too-long-relaypool-chain", error_message);
-        }
-        if (auto ancestors_retry{m_subpackage.m_changeset->CalculateRelayPoolAncestors(ws.m_tx_handle, child_carve_out_limits)}) {
-            ws.m_ancestors = std::move(*ancestors_retry);
-        } else {
-            return state.Invalid(TxValidationResult::TX_RELAYPOOL_POLICY, "too-long-relaypool-chain", error_message);
-        }
+        return state.Invalid(TxValidationResult::TX_RELAYPOOL_POLICY, "too-long-relaypool-chain", util::ErrorString(ancestors).original);
     }
 
     // A transaction that spends outputs that would be replaced by it is invalid. Now
@@ -1033,8 +866,8 @@ bool RelayPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-spends-conflicting-tx", *err_string);
     }
 
-    // We want to detect conflicts in any tx in a package to trigger package replacement logic
-    m_subpackage.m_replacement |= !ws.m_conflicts.empty();
+    // A transaction with conflicts goes through the replacement rules.
+    m_accept.m_replacement = !ws.m_conflicts.empty();
     return true;
 }
 
@@ -1056,8 +889,7 @@ bool RelayPoolAccept::ReplacementChecks(Workspace& ws)
     // every direct conflict in surplus-work rate (surplus/vsize) — the same 5c-2
     // by_txwork_rate key used for eviction/mining, so replacement and eviction agree.
     if (const auto err_string{PaysMoreWorkThanConflicts(ws.m_iters_conflicting, ws.m_txwork_surplus, ws.m_vsize, hash)}) {
-        // TX_RECONSIDERABLE because validating in a package may change the result.
-        return state.Invalid(TxValidationResult::TX_RECONSIDERABLE,
+        return state.Invalid(TxValidationResult::TX_RELAYPOOL_POLICY,
                              "insufficient surplus work", *err_string);
     }
 
@@ -1083,48 +915,15 @@ bool RelayPoolAccept::ReplacementChecks(Workspace& ws)
         conflicting_surplus_sum += it->GetTxWorkSurplusValue();
     }
     if (const auto err_string{PaysMoreWorkForReplacement(conflicting_surplus_sum, ws.m_txwork_surplus, hash)}) {
-        // Result may change in a package context
-        return state.Invalid(TxValidationResult::TX_RECONSIDERABLE,
+        return state.Invalid(TxValidationResult::TX_RELAYPOOL_POLICY,
                              "insufficient surplus work", *err_string);
     }
 
     // Add all the to-be-removed transactions to the changeset.
     for (auto it : all_conflicts) {
-        m_subpackage.m_changeset->StageRemoval(it);
+        m_accept.m_changeset->StageRemoval(it);
     }
     return true;
-}
-
-bool RelayPoolAccept::PackageRelayPoolChecks(const std::vector<CTransactionRef>& txns,
-                                         std::vector<Workspace>& workspaces,
-                                         const int64_t total_vsize,
-                                         PackageValidationState& package_state)
-{
-    AssertLockHeld(cs_main);
-    AssertLockHeld(m_pool.cs);
-
-    // CheckPackageLimits expects the package transactions to not already be in the relaypool.
-    assert(std::all_of(txns.cbegin(), txns.cend(), [this](const auto& tx)
-                       { return !m_pool.exists(GenTxid::Txid(tx->GetHash()));}));
-
-    assert(txns.size() == workspaces.size());
-
-    auto result = m_pool.CheckPackageLimits(txns, total_vsize);
-    if (!result) {
-        // This is a package-wide error, separate from an individual transaction error.
-        return package_state.Invalid(PackageValidationResult::PCKG_POLICY, "package-relaypool-limits", util::ErrorString(result).original);
-    }
-
-    // No conflicts means we're finished. Further checks are all replacement-only.
-    if (!m_subpackage.m_replacement) return true;
-
-    // #6: package replacement would aggregate parent+child surplus into one workrate
-    // decision. Per-tx surplus-work replacement (the single-tx ReplacementChecks path)
-    // is the only replacement mechanism, so package-level replacement is unsupported
-    // in the feeless policy.
-    return package_state.Invalid(PackageValidationResult::PCKG_POLICY,
-                                 "package-replacement-unsupported-feeless",
-                                 "package replacement is not supported in the feeless per-tx-work policy");
 }
 
 bool RelayPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
@@ -1134,7 +933,7 @@ bool RelayPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     const CTransaction& tx = *ws.m_ptx;
     TxValidationState& state = ws.m_state;
 
-    // Policy flags for the next block, including the F-724 height rules (witness v2, secp256k1 sunset).
+    // Policy flags for the next block, including the F-724 height rule (the secp256k1 sunset).
     const unsigned int scriptVerifyFlags{GetStandardScriptVerifyFlags(m_active_chainstate.m_chain.Height() + 1, m_active_chainstate.m_chainman.GetConsensus())};
 
     // Check input scripts and signatures.
@@ -1203,114 +1002,34 @@ bool RelayPoolAccept::ConsensusScriptChecks(const ATMPArgs& args, Workspace& ws)
     return true;
 }
 
-void RelayPoolAccept::FinalizeSubpackage(const ATMPArgs& args)
+void RelayPoolAccept::Finalize()
 {
     AssertLockHeld(cs_main);
     AssertLockHeld(m_pool.cs);
 
-    if (!m_subpackage.m_changeset->GetRemovals().empty()) Assume(args.m_allow_replacement);
+    Assume(m_accept.m_changeset->GetTxCount() == 1);
+    const CTransaction& tx = m_accept.m_changeset->GetAddedTxn(0);
     // Remove conflicting transactions from the relaypool
-    for (CTxRelayPool::txiter it : m_subpackage.m_changeset->GetRemovals())
+    for (CTxRelayPool::txiter it : m_accept.m_changeset->GetRemovals())
     {
-        std::string log_string = strprintf("replacing relay pool tx %s (wtxid=%s, vsize=%s). ",
-                                      it->GetTx().GetHash().ToString(),
-                                      it->GetTx().GetWitnessHash().ToString(),
-                                      it->GetTxSize());
-        uint256 tx_or_package_hash{};
-        const bool replaced_with_tx{m_subpackage.m_changeset->GetTxCount() == 1};
-        if (replaced_with_tx) {
-            const CTransaction& tx = m_subpackage.m_changeset->GetAddedTxn(0);
-            tx_or_package_hash = tx.GetHash().ToUint256();
-            log_string += strprintf("New tx %s (wtxid=%s, vsize=%s)",
-                                    tx.GetHash().ToString(),
-                                    tx.GetWitnessHash().ToString(),
-                                    m_subpackage.m_total_vsize);
-        } else {
-            tx_or_package_hash = GetPackageHash(m_subpackage.m_changeset->GetAddedTxns());
-            log_string += strprintf("New package %s with %lu txs, vsize=%s",
-                                    tx_or_package_hash.ToString(),
-                                    m_subpackage.m_changeset->GetTxCount(),
-                                    m_subpackage.m_total_vsize);
-
-        }
-        LogDebug(HgLog::RELAYPOOL, "%s\n", log_string);
+        LogDebug(HgLog::RELAYPOOL, "replacing relay pool tx %s (wtxid=%s, vsize=%s). New tx %s (wtxid=%s, vsize=%s)\n",
+                 it->GetTx().GetHash().ToString(),
+                 it->GetTx().GetWitnessHash().ToString(),
+                 it->GetTxSize(),
+                 tx.GetHash().ToString(),
+                 tx.GetWitnessHash().ToString(),
+                 m_accept.m_total_vsize);
         TRACEPOINT(relaypool, replaced,
                 it->GetTx().GetHash().data(),
                 it->GetTxSize(),
                 std::chrono::duration_cast<std::chrono::duration<std::uint64_t>>(it->GetTime()).count(),
-                tx_or_package_hash.data(),
-                m_subpackage.m_total_vsize,
-                replaced_with_tx
+                tx.GetHash().data(),
+                m_accept.m_total_vsize
         );
-        m_subpackage.m_replaced_transactions.push_back(it->GetSharedTx());
+        m_accept.m_replaced_transactions.push_back(it->GetSharedTx());
     }
-    m_subpackage.m_changeset->Apply();
-    m_subpackage.m_changeset.reset();
-}
-
-bool RelayPoolAccept::SubmitPackage(const ATMPArgs& args, std::vector<Workspace>& workspaces,
-                                  PackageValidationState& package_state,
-                                  std::map<Wtxid, RelayPoolAcceptResult>& results)
-{
-    AssertLockHeld(cs_main);
-    AssertLockHeld(m_pool.cs);
-    // Sanity check: none of the transactions should be in the relaypool, and none of the transactions
-    // should have a same-txid-different-witness equivalent in the relaypool.
-    assert(std::all_of(workspaces.cbegin(), workspaces.cend(), [this](const auto& ws){
-        return !m_pool.exists(GenTxid::Txid(ws.m_ptx->GetHash())); }));
-
-    bool all_submitted = true;
-    FinalizeSubpackage(args);
-    // ConsensusScriptChecks adds to the script cache and is therefore consensus-critical;
-    // CheckInputsFromRelayPoolAndCache asserts that transactions only spend coins available from the
-    // relaypool or UTXO set. Submit each transaction to the relaypool immediately after calling
-    // ConsensusScriptChecks to make the outputs available for subsequent transactions.
-    for (Workspace& ws : workspaces) {
-        if (!ConsensusScriptChecks(args, ws)) {
-            results.emplace(ws.m_ptx->GetWitnessHash(), RelayPoolAcceptResult::Failure(ws.m_state));
-            // Since PolicyScriptChecks() passed, this should never fail.
-            Assume(false);
-            all_submitted = false;
-            package_state.Invalid(PackageValidationResult::PCKG_RELAYPOOL_ERROR,
-                                  strprintf("BUG! PolicyScriptChecks succeeded but ConsensusScriptChecks failed: %s",
-                                            ws.m_ptx->GetHash().ToString()));
-            // Remove the transaction from the relaypool.
-            if (!m_subpackage.m_changeset) m_subpackage.m_changeset = m_pool.GetChangeSet();
-            m_subpackage.m_changeset->StageRemoval(m_pool.GetIter(ws.m_ptx->GetHash()).value());
-        }
-    }
-    if (!all_submitted) {
-        Assume(m_subpackage.m_changeset);
-        // This code should be unreachable; it's here as belt-and-suspenders
-        // to try to ensure we have no consensus-invalid transactions in the
-        // relaypool.
-        m_subpackage.m_changeset->Apply();
-        m_subpackage.m_changeset.reset();
-        return false;
-    }
-
-    std::vector<Wtxid> all_package_wtxids;
-    all_package_wtxids.reserve(workspaces.size());
-    std::transform(workspaces.cbegin(), workspaces.cend(), std::back_inserter(all_package_wtxids),
-                   [](const auto& ws) { return ws.m_ptx->GetWitnessHash(); });
-
-    if (!m_subpackage.m_replaced_transactions.empty()) {
-        LogDebug(HgLog::RELAYPOOL, "replaced %u relay pool transactions with %u new one(s), %d delta bytes\n",
-                 m_subpackage.m_replaced_transactions.size(), workspaces.size(),
-                 m_subpackage.m_total_vsize - static_cast<int>(m_subpackage.m_conflicting_size));
-    }
-
-    // Add successful results. The returned results may change later if LimitRelayPoolSize() evicts them.
-    for (Workspace& ws : workspaces) {
-        const auto package_wtxids = args.m_package_submission ? all_package_wtxids :
-            std::vector<Wtxid>{ws.m_ptx->GetWitnessHash()};
-        results.emplace(ws.m_ptx->GetWitnessHash(),
-                        RelayPoolAcceptResult::Success(std::move(m_subpackage.m_replaced_transactions), ws.m_vsize,
-                                         package_wtxids));
-        if (!m_pool.m_opts.signals) continue;
-        m_pool.m_opts.signals->TransactionAddedToRelayPool(ws.m_ptx, m_pool.GetAndIncrementSequence());
-    }
-    return all_submitted;
+    m_accept.m_changeset->Apply();
+    m_accept.m_changeset.reset();
 }
 
 RelayPoolAcceptResult RelayPoolAccept::AcceptSingleTransaction(const CTransactionRef& ptx, ATMPArgs& args)
@@ -1319,15 +1038,14 @@ RelayPoolAcceptResult RelayPoolAccept::AcceptSingleTransaction(const CTransactio
     LOCK(m_pool.cs); // relaypool "read lock" (held through m_pool.m_opts.signals->TransactionAddedToRelayPool())
 
     Workspace ws(ptx);
-    const std::vector<Wtxid> single_wtxid{ws.m_ptx->GetWitnessHash()};
 
     if (!PreChecks(args, ws)) {
         return RelayPoolAcceptResult::Failure(ws.m_state);
     }
 
-    m_subpackage.m_total_vsize = ws.m_vsize;
+    m_accept.m_total_vsize = ws.m_vsize;
 
-    if (m_subpackage.m_replacement && !ReplacementChecks(ws)) {
+    if (m_accept.m_replacement && !ReplacementChecks(ws)) {
         return RelayPoolAcceptResult::Failure(ws.m_state);
     }
 
@@ -1339,19 +1057,16 @@ RelayPoolAcceptResult RelayPoolAccept::AcceptSingleTransaction(const CTransactio
 
     // Tx was accepted, but not added
     if (args.m_test_accept) {
-        return RelayPoolAcceptResult::Success(std::move(m_subpackage.m_replaced_transactions), ws.m_vsize,
-                                            single_wtxid);
+        return RelayPoolAcceptResult::Success(std::move(m_accept.m_replaced_transactions), ws.m_vsize);
     }
 
-    FinalizeSubpackage(args);
+    Finalize();
 
     // Limit the relaypool, if appropriate.
-    if (!args.m_package_submission && !args.m_bypass_limits) {
+    if (!args.m_bypass_limits) {
         LimitRelayPoolSize(m_pool, m_active_chainstate.CoinsTip());
         if (!m_pool.exists(GenTxid::Txid(ws.m_hash))) {
-            // A child cannot supply work for its parent (see package_no_work_subsidy_tests),
-            // so a trimmed tx is not acceptable in a 1p1c package. Same result as the
-            // package-submission LimitRelayPoolSize path below.
+            // Trimming the pool to its size limit evicted the transaction straight away.
             ws.m_state.Invalid(TxValidationResult::TX_RELAYPOOL_POLICY, "relaypool full");
             return RelayPoolAcceptResult::Failure(ws.m_state);
         }
@@ -1361,334 +1076,13 @@ RelayPoolAcceptResult RelayPoolAccept::AcceptSingleTransaction(const CTransactio
         m_pool.m_opts.signals->TransactionAddedToRelayPool(ws.m_ptx, m_pool.GetAndIncrementSequence());
     }
 
-    if (!m_subpackage.m_replaced_transactions.empty()) {
+    if (!m_accept.m_replaced_transactions.empty()) {
         LogDebug(HgLog::RELAYPOOL, "replaced %u relay pool transactions with 1 new transaction, %d delta bytes\n",
-                 m_subpackage.m_replaced_transactions.size(),
-                 ws.m_vsize - static_cast<int>(m_subpackage.m_conflicting_size));
+                 m_accept.m_replaced_transactions.size(),
+                 ws.m_vsize - static_cast<int>(m_accept.m_conflicting_size));
     }
 
-    return RelayPoolAcceptResult::Success(std::move(m_subpackage.m_replaced_transactions), ws.m_vsize,
-                                        single_wtxid);
-}
-
-PackageRelayPoolAcceptResult RelayPoolAccept::AcceptMultipleTransactions(const std::vector<CTransactionRef>& txns, ATMPArgs& args)
-{
-    AssertLockHeld(cs_main);
-
-    // These context-free package limits can be done before taking the relaypool lock.
-    PackageValidationState package_state;
-    if (!IsWellFormedPackage(txns, package_state, /*require_sorted=*/true)) return PackageRelayPoolAcceptResult(package_state, {});
-
-    std::vector<Workspace> workspaces{};
-    workspaces.reserve(txns.size());
-    std::transform(txns.cbegin(), txns.cend(), std::back_inserter(workspaces),
-                   [](const auto& tx) { return Workspace(tx); });
-    std::map<Wtxid, RelayPoolAcceptResult> results;
-
-    LOCK(m_pool.cs);
-
-    // Do all PreChecks first and fail fast to avoid running expensive script checks when unnecessary.
-    for (Workspace& ws : workspaces) {
-        if (!PreChecks(args, ws)) {
-            package_state.Invalid(PackageValidationResult::PCKG_TX, "transaction failed");
-            // Exit early to avoid doing pointless work. Update the failed tx result; the rest are unfinished.
-            results.emplace(ws.m_ptx->GetWitnessHash(), RelayPoolAcceptResult::Failure(ws.m_state));
-            return PackageRelayPoolAcceptResult(package_state, std::move(results));
-        }
-
-        // Make the coins created by this transaction available for subsequent transactions in the
-        // package to spend. If there are no conflicts within the package, no transaction can spend a coin
-        // needed by another transaction in the package. We also need to make sure that no package
-        // tx replaces (or replaces the ancestor of) the parent of another package tx. As long as we
-        // check these two things, we don't need to track the coins spent.
-        // If a package tx conflicts with a relaypool tx, PackageRelayPoolChecks() ensures later that any package replacement attempt
-        // has *no* in-relaypool ancestors, so we don't have to worry about subsequent transactions in
-        // same package spending the same in-relaypool outpoints. This needs to be revisited for general
-        // package replacement.
-        m_viewrelaypool.PackageAddTransaction(ws.m_ptx);
-    }
-
-    // Package replacement is rejected below, and normal package handling only
-    // needs total vsize for ancestor/descendant limits.
-    m_subpackage.m_total_vsize = std::accumulate(workspaces.cbegin(), workspaces.cend(), int64_t{0},
-        [](int64_t sum, auto& ws) { return sum + ws.m_vsize; });
-    std::vector<Wtxid> all_package_wtxids;
-    all_package_wtxids.reserve(workspaces.size());
-    std::transform(workspaces.cbegin(), workspaces.cend(), std::back_inserter(all_package_wtxids),
-                   [](const auto& ws) { return ws.m_ptx->GetWitnessHash(); });
-    // Apply package relaypool ancestor/descendant limits. Skip if there is only one transaction,
-    // because it's unnecessary.
-    if (txns.size() > 1 && !PackageRelayPoolChecks(txns, workspaces, m_subpackage.m_total_vsize, package_state)) {
-        return PackageRelayPoolAcceptResult(package_state, std::move(results));
-    }
-
-    for (Workspace& ws : workspaces) {
-        if (!PolicyScriptChecks(args, ws)) {
-            // Exit early to avoid doing pointless work. Update the failed tx result; the rest are unfinished.
-            package_state.Invalid(PackageValidationResult::PCKG_TX, "transaction failed");
-            results.emplace(ws.m_ptx->GetWitnessHash(), RelayPoolAcceptResult::Failure(ws.m_state));
-            return PackageRelayPoolAcceptResult(package_state, std::move(results));
-        }
-        if (args.m_test_accept) {
-            const auto package_wtxids = args.m_package_submission ? all_package_wtxids :
-                std::vector<Wtxid>{ws.m_ptx->GetWitnessHash()};
-            results.emplace(ws.m_ptx->GetWitnessHash(),
-                            RelayPoolAcceptResult::Success(std::move(m_subpackage.m_replaced_transactions),
-                                                         ws.m_vsize, package_wtxids));
-        }
-    }
-
-    if (args.m_test_accept) return PackageRelayPoolAcceptResult(package_state, std::move(results));
-
-    if (!SubmitPackage(args, workspaces, package_state, results)) {
-        // PackageValidationState filled in by SubmitPackage().
-        return PackageRelayPoolAcceptResult(package_state, std::move(results));
-    }
-
-    return PackageRelayPoolAcceptResult(package_state, std::move(results));
-}
-
-void RelayPoolAccept::CleanupTemporaryCoins()
-{
-    // There are 3 kinds of coins in m_view:
-    // (1) Temporary coins from the transactions in subpackage, constructed by m_viewrelaypool.
-    // (2) RelayPool coins from transactions in the relaypool, constructed by m_viewrelaypool.
-    // (3) Confirmed coins fetched from our current UTXO set.
-    //
-    // (1) Temporary coins need to be removed, regardless of whether the transaction was submitted.
-    // If the transaction was submitted to the relaypool, m_viewrelaypool will be able to fetch them from
-    // there. If it wasn't submitted to relaypool, it is incorrect to keep them - future calls may try
-    // to spend those coins that don't actually exist.
-    // (2) RelayPool coins also need to be removed. If the relaypool contents have changed as a result
-    // of submitting or replacing transactions, coins previously fetched from relaypool may now be
-    // spent or nonexistent. Those coins need to be deleted from m_view.
-    // (3) Confirmed coins don't need to be removed. The chainstate has not changed (we are
-    // holding cs_main and no blocks have been processed) so the confirmed tx cannot disappear like
-    // a relaypool tx can. The coin may now be spent after we submitted a tx to relaypool, but
-    // we have already checked that the package does not have 2 transactions spending the same coin.
-    // Keeping them in m_view is an optimization to not re-fetch confirmed coins if we later look up
-    // inputs for this transaction again.
-    for (const auto& outpoint : m_viewrelaypool.GetNonBaseCoins()) {
-        // In addition to resetting m_viewrelaypool, we also need to manually delete these coins from
-        // m_view because it caches copies of the coins it fetched from m_viewrelaypool previously.
-        m_view.Uncache(outpoint);
-    }
-    // This deletes the temporary and relaypool coins.
-    m_viewrelaypool.Reset();
-}
-
-PackageRelayPoolAcceptResult RelayPoolAccept::AcceptSubPackage(const std::vector<CTransactionRef>& subpackage, ATMPArgs& args)
-{
-    AssertLockHeld(::cs_main);
-    AssertLockHeld(m_pool.cs);
-    auto result = [&]() EXCLUSIVE_LOCKS_REQUIRED(::cs_main, m_pool.cs) {
-        if (subpackage.size() > 1) {
-            return AcceptMultipleTransactions(subpackage, args);
-        }
-        const auto& tx = subpackage.front();
-        ATMPArgs single_args = ATMPArgs::SingleInPackageAccept(args);
-        const auto single_res = AcceptSingleTransaction(tx, single_args);
-        PackageValidationState package_state_wrapped;
-        if (single_res.m_result_type != RelayPoolAcceptResult::ResultType::VALID) {
-            package_state_wrapped.Invalid(PackageValidationResult::PCKG_TX, "transaction failed");
-        }
-        return PackageRelayPoolAcceptResult(package_state_wrapped, {{tx->GetWitnessHash(), single_res}});
-    }();
-
-    // Clean up m_view and m_viewrelaypool so that other subpackage evaluations don't have access to
-    // coins they shouldn't. Keep some coins in order to minimize re-fetching coins from the UTXO set.
-    // Clean up package policy and replacement calculations.
-    ClearSubPackageState();
-
-    return result;
-}
-
-PackageRelayPoolAcceptResult RelayPoolAccept::AcceptPackage(const Package& package, ATMPArgs& args)
-{
-    Assert(!package.empty());
-    AssertLockHeld(cs_main);
-    // Used if returning a PackageRelayPoolAcceptResult directly from this function.
-    PackageValidationState package_state_quit_early;
-
-    // There are two topologies we are able to handle through this function:
-    // (1) A single transaction
-    // (2) A child-with-unconfirmed-parents package.
-    // Check that the package is well-formed. If it isn't, we won't try to validate any of the
-    // transactions and thus won't return any RelayPoolAcceptResults, just a package-wide error.
-
-    // Context-free package checks.
-    if (!IsWellFormedPackage(package, package_state_quit_early, /*require_sorted=*/true)) {
-        return PackageRelayPoolAcceptResult(package_state_quit_early, {});
-    }
-
-    if (package.size() > 1) {
-        // All transactions in the package must be a parent of the last transaction. This is just an
-        // opportunity for us to fail fast on a context-free check without taking the relaypool lock.
-        if (!IsChildWithParents(package)) {
-            package_state_quit_early.Invalid(PackageValidationResult::PCKG_POLICY, "package-not-child-with-parents");
-            return PackageRelayPoolAcceptResult(package_state_quit_early, {});
-        }
-
-        // IsChildWithParents() guarantees the package is > 1 transactions.
-        assert(package.size() > 1);
-        // The package must be 1 child with all of its unconfirmed parents. The package is expected to
-        // be sorted, so the last transaction is the child.
-        const auto& child = package.back();
-        std::unordered_set<Txid, SaltedTxidHasher> unconfirmed_parent_txids;
-        std::transform(package.cbegin(), package.cend() - 1,
-                       std::inserter(unconfirmed_parent_txids, unconfirmed_parent_txids.end()),
-                       [](const auto& tx) { return tx->GetHash(); });
-
-        // All child inputs must refer to a preceding package transaction or a confirmed UTXO. The only
-        // way to verify this is to look up the child's inputs in our current coins view (not including
-        // relaypool), and enforce that all parents not present in the package be available at chain tip.
-        // Since this check can bring new coins into the coins cache, keep track of these coins and
-        // uncache them if we don't end up submitting this package to the relaypool.
-        const CCoinsViewCache& coins_tip_cache = m_active_chainstate.CoinsTip();
-        for (const auto& input : child->vin) {
-            if (!coins_tip_cache.HaveCoinInCache(input.prevout)) {
-                args.m_coins_to_uncache.push_back(input.prevout);
-            }
-        }
-        // Using the RelayPoolAccept m_view cache allows us to look up these same coins faster later.
-        // This should be connecting directly to CoinsTip, not to m_viewrelaypool, because we specifically
-        // require inputs to be confirmed if they aren't in the package.
-        m_view.SetBackend(m_active_chainstate.CoinsTip());
-        const auto package_or_confirmed = [this, &unconfirmed_parent_txids](const auto& input) {
-             return unconfirmed_parent_txids.count(input.prevout.hash) > 0 || m_view.HaveCoin(input.prevout);
-        };
-        if (!std::all_of(child->vin.cbegin(), child->vin.cend(), package_or_confirmed)) {
-            package_state_quit_early.Invalid(PackageValidationResult::PCKG_POLICY, "package-not-child-with-unconfirmed-parents");
-            return PackageRelayPoolAcceptResult(package_state_quit_early, {});
-        }
-        // Protect against bugs where we pull more inputs from disk that miss being added to
-        // coins_to_uncache. The backend will be connected again when needed in PreChecks.
-        m_view.SetBackend(m_dummy);
-    }
-
-    LOCK(m_pool.cs);
-    // Stores results from which we will create the returned PackageRelayPoolAcceptResult.
-    // A result may be changed if a relaypool transaction is evicted later due to LimitRelayPoolSize().
-    std::map<Wtxid, RelayPoolAcceptResult> results_final;
-    // Results from individual validation which will be returned if no other result is available for
-    // this transaction. "Nonfinal" because if a transaction fails by itself but succeeds later
-    // (i.e. when evaluated with a parent or child package), the result in this map may be discarded.
-    std::map<Wtxid, RelayPoolAcceptResult> individual_results_nonfinal;
-    // Tracks whether we think package submission could result in successful entry to the relaypool
-    bool quit_early{false};
-    std::vector<CTransactionRef> txns_package_eval;
-    for (const auto& tx : package) {
-        const auto& wtxid = tx->GetWitnessHash();
-        const auto& txid = tx->GetHash();
-        // There are 3 possibilities: already in relaypool, same-txid-diff-wtxid already in relaypool,
-        // or not in relaypool. An already confirmed tx is treated as one not in relaypool, because all
-        // we know is that the inputs aren't available.
-        if (m_pool.exists(GenTxid::Wtxid(wtxid))) {
-            // Exact transaction already exists in the relaypool.
-            // Node operators are free to set their relaypool policies however they please, nodes may receive
-            // transactions in different orders, and malicious counterparties may try to take advantage of
-            // policy differences to pin or delay propagation of transactions. As such, it's possible for
-            // some package transaction(s) to already be in the relaypool, and we don't want to reject the
-            // entire package in that case (as that could be a censorship vector). De-duplicate the
-            // transactions that are already in the relaypool, and only call AcceptMultipleTransactions() with
-            // the new transactions. This ensures we don't double-count transaction counts and sizes when
-            // checking ancestor/descendant limits.
-            const auto& entry{*Assert(m_pool.GetEntry(txid))};
-            results_final.emplace(wtxid, RelayPoolAcceptResult::RelayPoolTx(entry.GetTxSize()));
-        } else if (m_pool.exists(GenTxid::Txid(txid))) {
-            // Transaction with the same non-witness data but different witness (same txid,
-            // different wtxid) already exists in the relaypool.
-            //
-            // We don't allow replacement transactions right now, so just swap the package
-            // transaction for the relaypool one. Note that we are ignoring the validity of the
-            // package transaction passed in.
-            // TODO: allow witness replacement in packages.
-            const auto& entry{*Assert(m_pool.GetEntry(txid))};
-            // Provide the wtxid of the relaypool tx so that the caller can look it up in the relaypool.
-            results_final.emplace(wtxid, RelayPoolAcceptResult::RelayPoolTxDifferentWitness(entry.GetTx().GetWitnessHash()));
-        } else {
-            // Transaction does not already exist in the relaypool.
-            // Try submitting the transaction on its own.
-            const auto single_package_res = AcceptSubPackage({tx}, args);
-            const auto& single_res = single_package_res.m_tx_results.at(wtxid);
-            if (single_res.m_result_type == RelayPoolAcceptResult::ResultType::VALID) {
-                // The transaction succeeded on its own and is now in the relaypool. Don't include it
-                // in package validation again.
-                assert(m_pool.exists(GenTxid::Wtxid(wtxid)));
-                results_final.emplace(wtxid, single_res);
-            } else if (package.size() == 1 || // If there is only one transaction, no need to retry it "as a package"
-                       (single_res.m_state.GetResult() != TxValidationResult::TX_RECONSIDERABLE &&
-                       single_res.m_state.GetResult() != TxValidationResult::TX_MISSING_INPUTS)) {
-                // Package validation policy only differs from individual policy in its treatment
-                // of package context. For example, if a transaction fails here due to violation of a
-                // consensus rule, the result will not change when it is submitted as part of a
-                // package. To minimize the amount of repeated work, unless the transaction fails
-                // due to missing inputs or other package-reconsiderable state (its parent is a previous
-                // transaction in the package), don't run package validation. Note that this
-                // decision might not make sense if different types of packages are allowed in the
-                // future.  Continue individually validating the rest of the transactions, because
-                // some of them may still be valid.
-                quit_early = true;
-                package_state_quit_early.Invalid(PackageValidationResult::PCKG_TX, "transaction failed");
-                individual_results_nonfinal.emplace(wtxid, single_res);
-            } else {
-                individual_results_nonfinal.emplace(wtxid, single_res);
-                txns_package_eval.push_back(tx);
-            }
-        }
-    }
-
-    auto multi_submission_result = quit_early || txns_package_eval.empty() ? PackageRelayPoolAcceptResult(package_state_quit_early, {}) :
-        AcceptSubPackage(txns_package_eval, args);
-    PackageValidationState& package_state_final = multi_submission_result.m_state;
-
-    // This is invoked by AcceptSubPackage() already, so this is just here for
-    // clarity (since it's not permitted to invoke LimitRelayPoolSize() while a
-    // changeset is outstanding).
-    ClearSubPackageState();
-
-    // Make sure we haven't exceeded max relaypool size.
-    // Package transactions that were submitted to relaypool or already in relaypool may be evicted.
-    LimitRelayPoolSize(m_pool, m_active_chainstate.CoinsTip());
-
-    for (const auto& tx : package) {
-        const auto& wtxid = tx->GetWitnessHash();
-        if (multi_submission_result.m_tx_results.count(wtxid) > 0) {
-            // We shouldn't have re-submitted if the tx result was already in results_final.
-            Assume(results_final.count(wtxid) == 0);
-            // If it was submitted, check to see if the tx is still in the relaypool. It could have
-            // been evicted due to LimitRelayPoolSize() above.
-            const auto& txresult = multi_submission_result.m_tx_results.at(wtxid);
-            if (txresult.m_result_type == RelayPoolAcceptResult::ResultType::VALID && !m_pool.exists(GenTxid::Wtxid(wtxid))) {
-                package_state_final.Invalid(PackageValidationResult::PCKG_TX, "transaction failed");
-                TxValidationState relaypool_full_state;
-                relaypool_full_state.Invalid(TxValidationResult::TX_RELAYPOOL_POLICY, "relaypool full");
-                results_final.emplace(wtxid, RelayPoolAcceptResult::Failure(relaypool_full_state));
-            } else {
-                results_final.emplace(wtxid, txresult);
-            }
-        } else if (const auto it{results_final.find(wtxid)}; it != results_final.end()) {
-            // Already-in-relaypool transaction. Check to see if it's still there, as it could have
-            // been evicted when LimitRelayPoolSize() was called.
-            Assume(it->second.m_result_type != RelayPoolAcceptResult::ResultType::INVALID);
-            Assume(individual_results_nonfinal.count(wtxid) == 0);
-            // Query by txid to include the same-txid-different-witness ones.
-            if (!m_pool.exists(GenTxid::Txid(tx->GetHash()))) {
-                package_state_final.Invalid(PackageValidationResult::PCKG_TX, "transaction failed");
-                TxValidationState relaypool_full_state;
-                relaypool_full_state.Invalid(TxValidationResult::TX_RELAYPOOL_POLICY, "relaypool full");
-                // Replace the previous result.
-                results_final.erase(wtxid);
-                results_final.emplace(wtxid, RelayPoolAcceptResult::Failure(relaypool_full_state));
-            }
-        } else if (const auto it{individual_results_nonfinal.find(wtxid)}; it != individual_results_nonfinal.end()) {
-            Assume(it->second.m_result_type == RelayPoolAcceptResult::ResultType::INVALID);
-            // Interesting result from previous processing.
-            results_final.emplace(wtxid, it->second);
-        }
-    }
-    Assume(results_final.size() == package.size());
-    return PackageRelayPoolAcceptResult(package_state_final, std::move(results_final));
+    return RelayPoolAcceptResult::Success(std::move(m_accept.m_replaced_transactions), ws.m_vsize);
 }
 
 } // anon namespace
@@ -1717,37 +1111,6 @@ RelayPoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CT
         );
     }
     // After we've (potentially) uncached entries, ensure our coins cache is still within its size limits
-    BlockValidationState state_dummy;
-    active_chainstate.FlushStateToDisk(state_dummy, FlushStateMode::PERIODIC);
-    return result;
-}
-
-PackageRelayPoolAcceptResult ProcessNewPackage(Chainstate& active_chainstate, CTxRelayPool& pool,
-                                                   const Package& package, bool test_accept)
-{
-    AssertLockHeld(cs_main);
-    assert(!package.empty());
-    assert(std::all_of(package.cbegin(), package.cend(), [](const auto& tx){return tx != nullptr;}));
-
-    std::vector<COutPoint> coins_to_uncache;
-    auto result = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
-        AssertLockHeld(cs_main);
-        if (test_accept) {
-            auto args = RelayPoolAccept::ATMPArgs::PackageTestAccept(GetTime<std::chrono::seconds>().count(), coins_to_uncache);
-            return RelayPoolAccept(pool, active_chainstate).AcceptMultipleTransactions(package, args);
-        } else {
-            auto args = RelayPoolAccept::ATMPArgs::PackageChildWithParents(GetTime<std::chrono::seconds>().count(), coins_to_uncache);
-            return RelayPoolAccept(pool, active_chainstate).AcceptPackage(package, args);
-        }
-    }();
-
-    // Uncache coins pertaining to transactions that were not submitted to the relaypool.
-    if (test_accept || result.m_state.IsInvalid()) {
-        for (const COutPoint& hashTx : coins_to_uncache) {
-            active_chainstate.CoinsTip().Uncache(hashTx);
-        }
-    }
-    // Ensure the coins cache is still within limits.
     BlockValidationState state_dummy;
     active_chainstate.FlushStateToDisk(state_dummy, FlushStateMode::PERIODIC);
     return result;
@@ -2288,62 +1651,21 @@ DisconnectResult Chainstate::DisconnectBlock(const CBlock& block, const CBlockIn
     return fClean ? DISCONNECT_OK : DISCONNECT_UNCLEAN;
 }
 
-/**
- * Threshold condition checker that triggers when unknown versionbits are seen on the network.
- */
-class WarningBitsConditionChecker : public AbstractThresholdConditionChecker
-{
-private:
-    const ChainstateManager& m_chainman;
-    int m_bit;
-
-public:
-    explicit WarningBitsConditionChecker(const ChainstateManager& chainman, int bit) : m_chainman{chainman}, m_bit(bit) {}
-
-    int64_t BeginTime(const Consensus::Params& params) const override { return 0; }
-    int64_t EndTime(const Consensus::Params& params) const override { return std::numeric_limits<int64_t>::max(); }
-    int Period(const Consensus::Params& params) const override { return params.nMinerConfirmationWindow; }
-    int Threshold(const Consensus::Params& params) const override { return params.nRuleChangeActivationThreshold; }
-
-    bool Condition(const CBlockIndex* pindex, const Consensus::Params& params) const override
-    {
-        return pindex->nHeight >= params.MinBIP9WarningHeight &&
-               ((pindex->nVersion & VERSIONBITS_TOP_MASK) == VERSIONBITS_TOP_BITS) &&
-               ((pindex->nVersion >> m_bit) & 1) != 0 &&
-               ((m_chainman.m_versionbitscache.ComputeBlockVersion(pindex->pprev, params) >> m_bit) & 1) == 0;
-    }
-};
-
 static unsigned int GetBlockScriptFlags(const CBlockIndex& block_index, const ChainstateManager& chainman)
 {
-    // Quicksilver enforces P2SH, witness and Taproot on every block.
-    uint32_t flags{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_TAPROOT};
+    // Quicksilver enforces witness (P2WPKH) on every block. P2SH, Taproot, CHECKLOCKTIMEVERIFY,
+    // CHECKSEQUENCEVERIFY and NULLDUMMY have no flag: their scripts and opcodes fail at every height,
+    // and outputs of those types can never be spent (F-726, Consensus::IsSpendableOutputScript).
+    uint32_t flags{SCRIPT_VERIFY_WITNESS};
 
-    // Enforce the DERSIG (BIP66) rule
-    if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_DERSIG)) {
+    // Strict DER signatures (BIP66) on every block above genesis. Genesis is never script-validated
+    // (ConnectBlock skips it); it is reached here only as the relaypool's tip at height 0.
+    if (block_index.nHeight >= 1) {
         flags |= SCRIPT_VERIFY_DERSIG;
     }
 
-    // Enforce CHECKLOCKTIMEVERIFY (BIP65)
-    if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_CLTV)) {
-        flags |= SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY;
-    }
-
-    // Enforce CHECKSEQUENCEVERIFY (BIP112)
-    if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_CSV)) {
-        flags |= SCRIPT_VERIFY_CHECKSEQUENCEVERIFY;
-    }
-
-    // Enforce BIP147 NULLDUMMY (activated simultaneously with segwit)
-    if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_SEGWIT)) {
-        flags |= SCRIPT_VERIFY_NULLDUMMY;
-    }
-
-    // F-724: witness v2 (SLH-DSA) rules from the fork height, and the secp256k1 sunset after it.
+    // F-724: the secp256k1 sunset. Witness v2 (SLH-DSA) has no flag: it is verified at every height.
     const Consensus::Params& consensus{chainman.GetConsensus()};
-    if (block_index.nHeight >= consensus.nPQForkHeight) {
-        flags |= SCRIPT_VERIFY_PQ;
-    }
     if (block_index.nHeight >= consensus.nSecpSunsetHeight) {
         flags |= SCRIPT_VERIFY_NO_SECP;
     }
@@ -2393,8 +1715,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     // may have let in a block that violates the rule prior to updating the
     // software, and we would NOT be enforcing the rule here. Fully solving
     // upgrade from one software version to the next after a consensus rule
-    // change is potentially tricky and issue-specific (see NeedsRedownload()
-    // for one approach that was used for BIP 141 deployment).
+    // change is potentially tricky and issue-specific.
     // Also, currently the rule against blocks more than 2 hours in the future
     // is enforced in ContextualCheckBlockHeader(); we wouldn't want to
     // re-enforce that rule here (at least until we make it impossible for
@@ -2501,11 +1822,8 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         }
     }
 
-    // Enforce BIP68 (sequence locks)
-    int nLockTimeFlags = 0;
-    if (DeploymentActiveAt(*pindex, m_chainman, Consensus::DEPLOYMENT_CSV)) {
-        nLockTimeFlags |= LOCKTIME_VERIFY_SEQUENCE;
-    }
+    // Enforce BIP68 (sequence locks). Every block reaching here is above genesis, which returned above.
+    const int nLockTimeFlags{LOCKTIME_VERIFY_SEQUENCE};
 
     // Get the script flags for this block
     unsigned int flags{GetBlockScriptFlags(*pindex, m_chainman)};
@@ -2898,21 +2216,19 @@ static void UpdateTipLog(
     const ChainstateManager& chainman,
     const CCoinsViewCache& coins_tip,
     const CBlockIndex* tip,
-    const std::string& chainstate,
-    const std::string& warning_messages) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    const std::string& chainstate) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
 
     AssertLockHeld(::cs_main);
 
     // Disable rate limiting in LogPrintLevel_ so this source location may log during IBD.
-    LogPrintLevel_(HgLog::LogFlags::LEDGER, HgLog::Level::Info, /*should_ratelimit=*/false, "advanced tip=%s height=%d chainstate=%s version=0x%08x log2_work=%f tx=%lu date=%s progress=%f cache_mib=%.1f cache_txo=%u%s\n",
+    LogPrintLevel_(HgLog::LogFlags::LEDGER, HgLog::Level::Info, /*should_ratelimit=*/false, "advanced tip=%s height=%d chainstate=%s version=0x%08x log2_work=%f tx=%lu date=%s progress=%f cache_mib=%.1f cache_txo=%u\n",
                    tip->GetBlockHash().ToString(), tip->nHeight, chainstate, tip->nVersion,
                    log(tip->nChainWork.getdouble()) / log(2.0), tip->m_chain_tx_count,
                    FormatISO8601DateTime(tip->GetBlockTime()),
                    chainman.GuessVerificationProgress(tip),
                    coins_tip.DynamicMemoryUsage() * (1.0 / (1 << 20)),
-                   coins_tip.GetCacheSize(),
-                   !warning_messages.empty() ? strprintf(" warning='%s'", warning_messages) : "");
+                   coins_tip.GetCacheSize());
 }
 
 void Chainstate::UpdateTip(const CBlockIndex* pindexNew)
@@ -2925,24 +2241,7 @@ void Chainstate::UpdateTip(const CBlockIndex* pindexNew)
         m_relaypool->AddTransactionsUpdated(1);
     }
 
-    std::vector<bilingual_str> warning_messages;
-    if (!m_chainman.IsInitialBlockDownload()) {
-        const CBlockIndex* pindex = pindexNew;
-        for (int bit = 0; bit < VERSIONBITS_NUM_BITS; bit++) {
-            WarningBitsConditionChecker checker(m_chainman, bit);
-            ThresholdState state = checker.GetStateFor(pindex, m_chainman.GetConsensus(), m_chainman.m_warningcache.at(bit));
-            if (state == ThresholdState::ACTIVE || state == ThresholdState::LOCKED_IN) {
-                const bilingual_str warning = strprintf(_("Unknown new rules activated (versionbit %i)"), bit);
-                if (state == ThresholdState::ACTIVE) {
-                    m_chainman.GetNotifications().warningSet(kernel::Warning::UNKNOWN_NEW_RULES_ACTIVATED, warning);
-                } else {
-                    warning_messages.push_back(warning);
-                }
-            }
-        }
-    }
-    UpdateTipLog(m_chainman, coins_tip, pindexNew, "active",
-                 util::Join(warning_messages, Untranslated(", ")).original);
+    UpdateTipLog(m_chainman, coins_tip, pindexNew, "active");
 }
 
 /** Disconnect m_chain's tip.
@@ -3256,7 +2555,6 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex*
     const CBlockIndex* pindexOldTip = m_chain.Tip();
     const CBlockIndex* pindexFork = m_chain.FindFork(pindexMostWork);
     // For the F-724 relay pool rechecks after a reorg.
-    const int old_tip_height{m_chain.Height()};
     const int fork_height{pindexFork ? pindexFork->nHeight : -1};
 
     // Disconnect active blocks which are no longer in the best chain.
@@ -3266,7 +2564,7 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex*
         if (!DisconnectTip(state, &disconnectpool)) {
             // This is likely a fatal error, but keep the relaypool consistent,
             // just in case. Only remove from the relaypool in this case.
-            MaybeUpdateRelayPoolForReorg(disconnectpool, false, old_tip_height, m_chain.Height());
+            MaybeUpdateRelayPoolForReorg(disconnectpool, false, m_chain.Height());
 
             // If we're unable to disconnect a block during normal operation,
             // then that is a failure of our local system -- we should abort
@@ -3310,7 +2608,7 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex*
                     // A system error occurred (disk space, database error, ...).
                     // Make the relaypool consistent with the current tip, just in case
                     // any observers try to use it before shutdown.
-                    MaybeUpdateRelayPoolForReorg(disconnectpool, false, old_tip_height, fork_height);
+                    MaybeUpdateRelayPoolForReorg(disconnectpool, false, fork_height);
                     return false;
                 }
             } else {
@@ -3327,7 +2625,7 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex*
     if (fBlocksDisconnected) {
         // If any blocks were disconnected, disconnectpool may be non empty.  Add
         // any disconnected transactions back to the relaypool.
-        MaybeUpdateRelayPoolForReorg(disconnectpool, true, old_tip_height, fork_height);
+        MaybeUpdateRelayPoolForReorg(disconnectpool, true, fork_height);
     }
     if (m_relaypool) m_relaypool->check(this->CoinsTip(), this->m_chain.Height() + 1);
 
@@ -3601,7 +2899,7 @@ bool Chainstate::InvalidateBlock(BlockValidationState& state, CBlockIndex* pinde
         // and we're not doing a very deep invalidation (in which case
         // keeping the relaypool up to date is probably futile anyway).
         MaybeUpdateRelayPoolForReorg(disconnectpool, /* fAddToRelayPool = */ (++disconnected <= 10) && ret,
-                                     /*old_tip_height=*/invalid_walk_tip->nHeight, /*fork_height=*/m_chain.Height());
+                                     /*fork_height=*/m_chain.Height());
         if (!ret) return false;
         assert(invalid_walk_tip->pprev == m_chain.Tip());
 
@@ -3760,7 +3058,10 @@ void ChainstateManager::ReceivedBlockTransactions(const CBlock& block, CBlockInd
     pindexNew->nDataPos = pos.nPos;
     pindexNew->nUndoPos = 0;
     pindexNew->nStatus |= BLOCK_HAVE_DATA;
-    if (DeploymentActiveAt(*pindexNew, *this, Consensus::DEPLOYMENT_SEGWIT)) {
+    // Every block above genesis is stored by a witness-enforcing client: no Quicksilver node ever
+    // stored one without its witness data, so nothing reads this bit. It is still set, as it always
+    // was, because it is part of the stored block index; the bit is never to be reused.
+    if (pindexNew->pprev != nullptr) {
         pindexNew->nStatus |= BLOCK_OPT_WITNESS;
     }
     pindexNew->RaiseValidity(BLOCK_VALID_TRANSACTIONS);
@@ -3955,7 +3256,7 @@ void ChainstateManager::UpdateUncommittedBlockStructures(CBlock& block, const CB
 {
     int commitpos = GetWitnessCommitmentIndex(block);
     static const std::vector<unsigned char> nonce(32, 0x00);
-    if (commitpos != NO_WITNESS_COMMITMENT && DeploymentActiveAfter(pindexPrev, *this, Consensus::DEPLOYMENT_SEGWIT) && !block.vtx[0]->HasWitness()) {
+    if (commitpos != NO_WITNESS_COMMITMENT && pindexPrev != nullptr && !block.vtx[0]->HasWitness()) {
         CMutableTransaction tx(*block.vtx[0]);
         tx.vin[0].scriptWitness.stack.resize(1);
         tx.vin[0].scriptWitness.stack[0] = nonce;
@@ -4082,10 +3383,9 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
         return state.Invalid(BlockValidationResult::BLOCK_TIME_FUTURE, "time-too-new", "block timestamp too far in the future");
     }
 
-    // Reject blocks with outdated version
-    if ((block.nVersion < 2 && DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_HEIGHTINCB)) ||
-        (block.nVersion < 3 && DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_DERSIG)) ||
-        (block.nVersion < 4 && DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_CLTV))) {
+    // Reject blocks with outdated version (BIP34, BIP66, BIP65 version floors). pindexPrev is
+    // never null here: the genesis header is accepted without contextual checks.
+    if (block.nVersion < MIN_BLOCK_VERSION) {
             return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, strprintf("bad-version(0x%08x)", block.nVersion),
                                  strprintf("rejected nVersion=0x%08x block", block.nVersion));
     }
@@ -4099,18 +3399,12 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
  *  in ConnectBlock().
  *  Note that -reindex-chainstate skips the validation that happens here!
  */
-static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& state, const ChainstateManager& chainman, const CBlockIndex* pindexPrev)
+static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& state, const CBlockIndex* pindexPrev)
 {
     const int nHeight = pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1;
 
-    // Enforce BIP113 (Median Time Past).
-    bool enforce_locktime_median_time_past{false};
-    if (DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_CSV)) {
-        assert(pindexPrev != nullptr);
-        enforce_locktime_median_time_past = true;
-    }
-
-    const int64_t nLockTimeCutoff{enforce_locktime_median_time_past ?
+    // Enforce BIP113 (Median Time Past) on every block above genesis.
+    const int64_t nLockTimeCutoff{pindexPrev != nullptr ?
                                       pindexPrev->GetMedianTimePast() :
                                       block.GetBlockTime()};
 
@@ -4121,8 +3415,8 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
         }
     }
 
-    // Enforce rule that the coinbase starts with serialized block height
-    if (DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_HEIGHTINCB))
+    // Enforce rule that the coinbase starts with serialized block height (BIP34), above genesis
+    if (pindexPrev != nullptr)
     {
         CScript expect = CScript() << nHeight;
         if (block.vtx[0]->vin[0].scriptSig.size() < expect.size() ||
@@ -4139,7 +3433,8 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     // * There must be at least one output whose scriptPubKey is a single 36-byte push, the first 4 bytes of which are
     //   {0xaa, 0x21, 0xa9, 0xed}, and the following 32 bytes are SHA256^2(witness root, witness reserved value). In case there are
     //   multiple, the last one is used.
-    if (!CheckWitnessMalleation(block, DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_SEGWIT), state)) {
+    // Every block above genesis may commit to witness data. Genesis has no commitment and no witness.
+    if (!CheckWitnessMalleation(block, /*expect_witness_commitment=*/pindexPrev != nullptr, state)) {
         return false;
     }
 
@@ -4376,7 +3671,7 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
     const CChainParams& params{GetParams()};
 
     if (!CheckBlock(block, state, params.GetConsensus()) ||
-        !ContextualCheckBlock(block, state, *this, pindex->pprev)) {
+        !ContextualCheckBlock(block, state, pindex->pprev)) {
         if (state.IsInvalid() && state.GetResult() != BlockValidationResult::BLOCK_MUTATED) {
             pindex->nStatus |= BLOCK_FAILED_VALID;
             m_blockman.m_dirty_blockindex.insert(pindex);
@@ -4507,7 +3802,7 @@ bool TestBlockValidity(BlockValidationState& state,
         LogError(HgLog::LEDGER, "%s: Consensus::CheckBlock: %s\n", __func__, state.ToString());
         return false;
     }
-    if (!ContextualCheckBlock(block, state, chainstate.m_chainman, pindexPrev)) {
+    if (!ContextualCheckBlock(block, state, pindexPrev)) {
         LogError(HgLog::LEDGER, "%s: Consensus::ContextualCheckBlock: %s\n", __func__, state.ToString());
         return false;
     }
@@ -4805,24 +4100,6 @@ bool Chainstate::ReplayBlocks()
     cache.Flush();
     m_chainman.GetNotifications().progress(bilingual_str{}, 100, false);
     return true;
-}
-
-bool Chainstate::NeedsRedownload() const
-{
-    AssertLockHeld(cs_main);
-
-    // At and above m_params.SegwitHeight, segwit consensus rules must be validated
-    CBlockIndex* block{m_chain.Tip()};
-
-    while (block != nullptr && DeploymentActiveAt(*block, m_chainman, Consensus::DEPLOYMENT_SEGWIT)) {
-        if (!(block->nStatus & BLOCK_OPT_WITNESS)) {
-            // block is insufficiently validated for a segwit client
-            return true;
-        }
-        block = block->pprev;
-    }
-
-    return false;
 }
 
 void Chainstate::ClearBlockIndexCandidates()
@@ -5468,12 +4745,7 @@ ChainstateManager::ChainstateManager(const util::SignalInterrupt& interrupt, Opt
 {
 }
 
-ChainstateManager::~ChainstateManager()
-{
-    LOCK(::cs_main);
-
-    m_versionbitscache.Clear();
-}
+ChainstateManager::~ChainstateManager() = default;
 
 void ChainstateManager::RecalculateBestHeader()
 {

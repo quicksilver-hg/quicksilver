@@ -146,7 +146,7 @@ int CalculateMaximumSignedInputSize(const CTxOut& txout, const SigningProvider* 
 
     if (const auto desc = InferDescriptor(txout.scriptPubKey, *provider)) {
         if (const auto size = MaxInputSize(*desc, {}, coin_control, true, can_grind_r)) {
-            return static_cast<int>(GetVirtualTransactionSize(size->weight, 0, 0));
+            return static_cast<int>(GetVirtualTransactionSize(size->weight));
         }
     }
 
@@ -167,7 +167,7 @@ static int SelectionInputBytes(const CTxOut& txout, const SigningProvider* provi
     if (const auto desc = InferDescriptor(txout.scriptPubKey, *provider)) {
         spends_witness = IsSegwit(*desc);
         if (const auto size = MaxInputSize(*desc, {}, coin_control, /*tx_is_segwit=*/spends_witness, can_grind_r)) {
-            return static_cast<int>(GetVirtualTransactionSize(size->weight, 0, 0));
+            return static_cast<int>(GetVirtualTransactionSize(size->weight));
         }
     }
 
@@ -344,28 +344,18 @@ void CoinsResult::Add(OutputType type, const COutput& out)
     total_amount += out.txout.nValue;
 }
 
-bool IsSpendableAfterSecpSunset(const CScript& script)
+bilingual_str OnlySLHDSACoinsError()
 {
-    std::vector<std::vector<unsigned char>> solutions;
-    return Solver(script, solutions) == TxoutType::WITNESS_V2_SLHDSA;
+    return _("This input is a secp256k1 coin, which cannot be spent: only slhdsa coins can be spent.");
 }
 
-bilingual_str SecpSunsetError()
-{
-    return _("Insufficient funds: only slhdsa coins can be spent.");
-}
-
-static OutputType GetOutputType(TxoutType type, bool is_from_p2sh)
+static OutputType GetOutputType(TxoutType type)
 {
     switch (type) {
-        case TxoutType::WITNESS_V1_TAPROOT:
-            return OutputType::BECH32M;
         case TxoutType::WITNESS_V2_SLHDSA:
             return OutputType::SLHDSA;
         case TxoutType::WITNESS_V0_KEYHASH:
-        case TxoutType::WITNESS_V0_SCRIPTHASH:
-            return is_from_p2sh ? OutputType::BASE58 : OutputType::BECH32;
-        case TxoutType::SCRIPTHASH:
+            return OutputType::BECH32;
         case TxoutType::PUBKEYHASH:
             return OutputType::BASE58;
         default:
@@ -385,7 +375,7 @@ util::Result<PreSelectedInputs> FetchSelectedInputs(const CVault& vault, const C
         // A supplied weight says nothing about a witness, so the transaction is assumed to carry one.
         bool spends_witness{true};
         if (input_bytes != -1) {
-            input_bytes = GetVirtualTransactionSize(input_bytes, 0, 0);
+            input_bytes = GetVirtualTransactionSize(input_bytes);
         }
         CTxOut txout;
         if (auto ptr_wtx = vault.GetVaultTx(outpoint.hash)) {
@@ -493,6 +483,11 @@ CoinsResult AvailableCoins(const CVault& vault,
                 continue;
             }
 
+            // D8: a secp256k1 coin can never be spent, so it is never offered for selection.
+            if (!params.include_unspendable && !IsSpendableAfterSecpSunset(output.scriptPubKey)) {
+                continue;
+            }
+
             std::unique_ptr<SigningProvider> provider = vault.GetSolvingProvider(output.scriptPubKey);
 
             bool spends_witness{false};
@@ -502,20 +497,9 @@ CoinsResult AvailableCoins(const CVault& vault,
             bool solvable = input_bytes > -1;
             // Obtain script type
             std::vector<std::vector<uint8_t>> script_solutions;
-            TxoutType type = Solver(output.scriptPubKey, script_solutions);
+            const TxoutType type = Solver(output.scriptPubKey, script_solutions);
 
-            // If the output is P2SH and solvable, inspect its redeemScript to
-            // classify the underlying base58 script. If the output is not solvable, it will be classified
-            // as a base58 P2SH, since we have no way of knowing otherwise without the redeemScript
-            bool is_from_p2sh{false};
-            if (type == TxoutType::SCRIPTHASH && solvable) {
-                CScript script;
-                if (!provider->GetCScript(CScriptID(uint160(script_solutions[0])), script)) continue;
-                type = Solver(script, script_solutions);
-                is_from_p2sh = true;
-            }
-
-            result.Add(GetOutputType(type, is_from_p2sh),
+            result.Add(GetOutputType(type),
                        COutput(outpoint, output, nDepth, input_bytes, solvable, safeTx, wtx.GetTxTime(), tx_from_me, spends_witness));
 
             // Checks the sum amount of all UTXO's.
@@ -570,12 +554,7 @@ std::map<CTxDestination, std::vector<COutput>> ListCoins(const CVault& vault)
         CTxDestination address;
         if (coin.solvable) {
             if (!ExtractDestination(FindNonChangeParentOutput(vault, coin.outpoint).scriptPubKey, address)) {
-                // Group bare P2PK outputs by the address of their public key.
-                if (auto pk_dest = std::get_if<PubKeyDestination>(&address)) {
-                    address = PKHash(pk_dest->GetPubKey());
-                } else {
-                    continue;
-                }
+                continue;
             }
             result[address].emplace_back(coin);
         }
@@ -618,11 +597,23 @@ FilteredOutputGroups GroupOutputs(const CVault& vault,
     }
 
     // We want to combine COutputs that have the same scriptPubKey into single OutputGroups
-    // except when there are more than OUTPUT_GROUP_MAX_ENTRIES COutputs grouped in an OutputGroup.
+    // except when an OutputGroup is full: it holds OUTPUT_GROUP_MAX_ENTRIES COutputs, or the next
+    // COutput would take its inputs past the weight one transaction with change has room for (F-735).
     // To do this, we maintain a map where the key is the scriptPubKey and the value is a vector of OutputGroups.
     // For each COutput, we check if the scriptPubKey is in the map, and if it is, the COutput is added
-    // to the last OutputGroup in the vector for the scriptPubKey. When the last OutputGroup has
-    // OUTPUT_GROUP_MAX_ENTRIES COutputs, a new OutputGroup is added to the end of the vector.
+    // to the last OutputGroup in the vector for the scriptPubKey. When the last OutputGroup is full,
+    // a new OutputGroup is added to the end of the vector.
+    //
+    // F-735: a group is spent whole, so a group that cannot fit in one transaction can never be spent.
+    // 100 small (secp256k1) inputs fit, but 100 witness v2 (SLH-DSA) inputs weigh about 800,000, twice
+    // MAX_STANDARD_TX_WEIGHT, so for them the weight closes a group first; for small inputs the
+    // count still does, as before. The trade-off is the one the count cap already made: an address
+    // whose coins fill more than one group is spent over more than one transaction, and the partial
+    // (last) group is left out unless the filter includes partial groups. It does not weaken
+    // avoid_reuse: a spent address is marked used per script (IsSpentKey), not per group, so once one
+    // group is spent the coins left at that address count as reused and are not selected again while
+    // avoid_reuse is on.
+    const int max_group_weight{MaxSelectionWeightWithChange(coin_sel_params)};
     typedef std::map<std::pair<CScript, OutputType>, std::vector<OutputGroup>> ScriptPubKeyToOutgroup;
     const auto& insert_output = [&](
             const std::shared_ptr<COutput>& output, OutputType type, size_t ancestors, size_t descendants,
@@ -638,9 +629,15 @@ FilteredOutputGroups GroupOutputs(const CVault& vault,
         // A pointer is used here so that group can be reassigned later if it is full.
         OutputGroup* group = &groups.back();
 
-        // Check if this OutputGroup is full. We limit to OUTPUT_GROUP_MAX_ENTRIES when using -avoidpartialspends
-        // to avoid building an oversized transaction from one reused script.
-        if (group->m_outputs.size() >= OUTPUT_GROUP_MAX_ENTRIES) {
+        // Check if this OutputGroup is full. We limit to OUTPUT_GROUP_MAX_ENTRIES, and to the weight of
+        // inputs one transaction with change can hold, when using -avoidpartialspends to avoid building
+        // an oversized transaction from one reused script. A coin heavier than that limit on its own
+        // still gets a group: it cannot be spent either way, and selection reports the weight.
+        const int coin_weight{std::max(output->input_bytes, 0) * WITNESS_SCALE_FACTOR};
+        const bool over_weight{SelectionWeight(group->m_weight + coin_weight,
+                                               group->m_witness_inputs + (output->spends_witness ? 1 : 0),
+                                               group->m_plain_inputs + (output->spends_witness ? 0 : 1)) > max_group_weight};
+        if (!group->m_outputs.empty() && (group->m_outputs.size() >= OUTPUT_GROUP_MAX_ENTRIES || over_weight)) {
             // The last output group is full, add a new group to the vector and use that group for the insertion
             groups.emplace_back();
             group = &groups.back();
@@ -750,16 +747,23 @@ util::Result<SelectionResult> AttemptSelection(const CAmount& nTargetValue, Outp
     return util::Error();
 };
 
+int MaxSelectionWeightNoChange(const CoinSelectionParams& coin_selection_params)
+{
+    return coin_selection_params.m_max_tx_weight.value_or(MAX_STANDARD_TX_WEIGHT) - coin_selection_params.tx_noinputs_size * WITNESS_SCALE_FACTOR;
+}
+
+int MaxSelectionWeightWithChange(const CoinSelectionParams& coin_selection_params)
+{
+    return MaxSelectionWeightNoChange(coin_selection_params) - coin_selection_params.change_output_size * WITNESS_SCALE_FACTOR;
+}
+
 util::Result<SelectionResult> ChooseSelectionResult(const CAmount& nTargetValue, Groups& groups, const CoinSelectionParams& coin_selection_params)
 {
-    int max_transaction_weight = coin_selection_params.m_max_tx_weight.value_or(MAX_STANDARD_TX_WEIGHT);
-    int tx_weight_no_input = coin_selection_params.tx_noinputs_size * WITNESS_SCALE_FACTOR;
-    int no_change_selection_weight = max_transaction_weight - tx_weight_no_input;
+    int no_change_selection_weight = MaxSelectionWeightNoChange(coin_selection_params);
     if (no_change_selection_weight <= 0) {
         return util::Error{_("Maximum transaction weight is less than transaction weight without inputs")};
     }
-    const int change_weight{coin_selection_params.change_output_size * WITNESS_SCALE_FACTOR};
-    const int fallback_selection_weight{no_change_selection_weight - change_weight};
+    const int fallback_selection_weight{MaxSelectionWeightWithChange(coin_selection_params)};
 
     return SelectCoinsExactOrLargest(groups.positive_group, nTargetValue, no_change_selection_weight, fallback_selection_weight);
 }
@@ -821,9 +825,18 @@ util::Result<SelectionResult> AutomaticCoinSelection(const CVault& vault, CoinsR
 
     // Cases where we have 101+ outputs all pointing to the same destination may result in
     // privacy leaks as they will potentially be deterministically sorted. We solve that by
-    // explicitly shuffling the outputs before processing
-    if (coin_selection_params.m_avoid_partial_spends && available_coins.Size() > OUTPUT_GROUP_MAX_ENTRIES) {
-        available_coins.Shuffle(coin_selection_params.rng_fast);
+    // explicitly shuffling the outputs before processing. F-735: a group also closes on weight,
+    // so fewer heavy (witness v2) outputs can split one destination too; shuffle for those as well.
+    if (coin_selection_params.m_avoid_partial_spends) {
+        bool may_split{available_coins.Size() > OUTPUT_GROUP_MAX_ENTRIES};
+        if (!may_split) {
+            int64_t total_weight{0};
+            for (const auto& [type, outputs] : available_coins.coins) {
+                for (const COutput& output : outputs) total_weight += int64_t{std::max(output.input_bytes, 0)} * WITNESS_SCALE_FACTOR;
+            }
+            may_split = total_weight > MaxSelectionWeightWithChange(coin_selection_params);
+        }
+        if (may_split) available_coins.Shuffle(coin_selection_params.rng_fast);
     }
 
     // Coin selection attempts exact raw-value funding first, then largest-first funding with
@@ -1352,25 +1365,14 @@ static util::Result<BuiltTransaction> BuildTransactionForProof(
     coin_selection_params.tx_noinputs_size = 9 + TX_POW_TAIL_SIZE + GetSizeOfCompactSize(vecSend.size()); // bytes for output count
 
     CAmount recipients_sum = 0;
-    const OutputType change_type = vault.TransactionChangeType(coin_control.m_change_type ? *coin_control.m_change_type : vault.m_default_change_type, vecSend);
-    // F-724: before the post-quantum fork height a witness v2 output is non-standard, and anyone could
-    // take it until the rules activate, so the vault makes none: neither a payment nor change.
-    // Only an explicit change type or a v2 recipient can ask for one here; the defaults never do.
-    if (auto refusal{vault.RefuseSLHDSABeforeFork()}) {
-        const bool v2_recipient{std::any_of(vecSend.begin(), vecSend.end(), [](const CRecipient& r) { return std::holds_alternative<WitnessV2SLHDSA>(r.dest); })};
-        const bool v2_change{change_type == OutputType::SLHDSA && std::get_if<CNoDestination>(&coin_control.destChange)};
-        const bool v2_change_address{std::holds_alternative<WitnessV2SLHDSA>(coin_control.destChange)};
-        if (v2_recipient || v2_change || v2_change_address) return util::Error{*refusal};
-    }
-    // D8: from the post-quantum fork height a block may create only witness v2 (slhdsa) and OP_RETURN
-    // outputs, so every payment and the change must be one of those. F-677: before it, only P2PKH,
-    // P2WPKH and OP_RETURN outputs are relayed, and the vault makes no Taproot change.
+    // D8: change is always slhdsa, and every payment and the change must be witness v2 (slhdsa) or
+    // OP_RETURN, the only outputs a block may create from the post-quantum fork height.
+    const OutputType change_type{OutputType::SLHDSA};
     for (const auto& recipient : vecSend) {
         if (auto refusal{vault.RefuseOutput(GetScriptForDestination(recipient.dest))}) return util::Error{*refusal};
     }
     if (coin_control.m_change_type) {
-        if (auto refusal{vault.RefuseTypeFromFork(*coin_control.m_change_type)}) return util::Error{*refusal};
-        if (auto refusal{vault.RefuseBech32m(*coin_control.m_change_type)}) return util::Error{*refusal};
+        if (auto refusal{vault.RefuseType(*coin_control.m_change_type)}) return util::Error{*refusal};
     }
     if (!std::get_if<CNoDestination>(&coin_control.destChange)) {
         if (auto refusal{vault.RefuseOutput(GetScriptForDestination(coin_control.destChange))}) return util::Error{*refusal};
@@ -1433,29 +1435,16 @@ static util::Result<BuiltTransaction> BuildTransactionForProof(
         preset_inputs = *res_fetch_inputs;
     }
 
-    // F-724: from the secp256k1 sunset height only witness v2 (SLH-DSA) coins can be spent.
-    const bool secp_sunset{vault.IsSecpSunsetActive()};
-    if (secp_sunset) {
-        for (const auto& coin : preset_inputs.coins) {
-            if (!IsSpendableAfterSecpSunset(coin->txout.scriptPubKey)) return util::Error{SecpSunsetError()};
-        }
+    // D8: only witness v2 (slhdsa) coins can be spent. AvailableCoins leaves the others out.
+    for (const auto& coin : preset_inputs.coins) {
+        if (!IsSpendableAfterSecpSunset(coin->txout.scriptPubKey)) return util::Error{OnlySLHDSACoinsError()};
     }
 
     // Fetch vault available coins if "other inputs" are
     // allowed (coins automatically selected by the vault)
     CoinsResult available_coins;
-    bool sunset_removed_coins{false};
     if (coin_control.m_allow_other_inputs) {
         available_coins = AvailableCoins(vault, &coin_control);
-        if (secp_sunset) {
-            std::unordered_set<COutPoint, SaltedOutpointHasher> secp_locked;
-            for (const auto& [type, outputs] : available_coins.coins) {
-                if (type == OutputType::SLHDSA) continue;
-                for (const COutput& output : outputs) secp_locked.insert(output.outpoint);
-            }
-            sunset_removed_coins = !secp_locked.empty();
-            available_coins.Erase(secp_locked);
-        }
     }
 
     // Choose coins to use
@@ -1463,7 +1452,6 @@ static util::Result<BuiltTransaction> BuildTransactionForProof(
     if (!select_coins_res) {
         // 'SelectCoins' either returns a specific error message or, if empty, means a general "Insufficient funds".
         const bilingual_str& err = util::ErrorString(select_coins_res);
-        if (err.empty() && sunset_removed_coins) return util::Error{SecpSunsetError()};
         return util::Error{err.empty() ?_("Insufficient funds") : err};
     }
     const SelectionResult& result = *select_coins_res;
@@ -1868,8 +1856,8 @@ util::Result<CreatedTransactionResult> FundTransaction(CVault& vault, const CMut
     return res;
 }
 
-// The allotment key A of a slh(A) funding descriptor, or nullopt for anything else. Allotments made
-// for the removed co-sign flow have a tr(V,multi_a(2,A,C)) descriptor and are refused.
+// The allotment key A of a slh(A) funding descriptor, or nullopt for anything else. A stored
+// allotment is always slh() (F-726, 8a: the load drops any other).
 static std::optional<uint256> AgentKeyFromFundingDescriptor(const std::string& funding_descriptor)
 {
     const std::string prefix{"slh("};
@@ -1918,7 +1906,7 @@ util::Result<AgentAllotmentPolicyBundle> CVault::ExportAgentAllotmentPolicyBundl
     }
     const auto agent_pubkey{AgentKeyFromFundingDescriptor(metadata->funding_descriptor)};
     if (!agent_pubkey) {
-        return util::Error{Untranslated("This allotment was made for the co-sign flow, which this version no longer has. Its coins can be moved with an ordinary send from this vault: open coin control, unlock its outputs, and send them to an address of this vault.")};
+        return util::Error{Untranslated("Agent allotment funding descriptor could not be parsed.")};
     }
     // A locked vault yields no private keys, which would surface below as missing key
     // metadata or a missing agent key; say what the user has to do instead (S0192-A-09).

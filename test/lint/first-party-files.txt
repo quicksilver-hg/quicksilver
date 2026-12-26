@@ -202,6 +202,7 @@ src/test/mint_tests.cpp
 src/test/outputtype_tests.cpp
 src/test/slhdsa_tests.cpp
 src/test/solverstub.cpp
+src/test/spent_output_type_tests.cpp
 src/test/subsidy_curve_i_tests.cpp
 src/test/torstub.cpp
 src/test/txpow_tests.cpp
@@ -222,6 +223,7 @@ test/functional/feature_blockfilter_agreement.py
 test/functional/feature_generated_docs.py
 test/functional/feature_gpu_device_args.py
 test/functional/feature_minivault_utxo.py
+test/functional/feature_pq_default_activation.py
 test/functional/feature_quicksilver_agent.py
 test/functional/feature_quicksilver_bringup.py
 test/functional/feature_quicksilver_congestion.py
@@ -238,12 +240,16 @@ test/functional/mining_service.py
 test/functional/mining_zero_claim.py
 test/functional/p2p_handshake_failure_warning.py
 test/functional/p2p_txpow_anchor_no_ban.py
+test/functional/rpc_psqt_slhdsa_analyze.py
 test/functional/rpc_relaypool_names.py
 test/functional/rpc_signmessage.py
 test/functional/test_framework/cuckatoo.py
 test/functional/test_framework/txpow.py
 test/functional/tool_qscalibrate.py
+test/functional/vault_address_book_drop.py
 test/functional/vault_archive.py
+test/functional/vault_archive_pq.py
+test/functional/vault_tr_descriptor_drop.py
 test/functional/vault_txpow_race.py
 test/lint/check-doc-links.py
 test/lint/lint-boost-silent-skip.py
@@ -288,10 +294,12 @@ tools/calibration/test_model.py
 test/functional/mining_waits_for_peer_headers.py
 src/test/fuzz/crypto_slhdsa.cpp
 src/test/fuzz/util/txpow.h
+src/test/fuzz/util/pq_txgraph.h
 src/test/kernel_coverage_tests.cpp
 src/test/pq_chain_tests.cpp
 src/test/pq_tests.cpp
 src/test/util/pq.h
+src/test/util/pq_chain.h
 src/test/util_coverage_tests.cpp
 test/functional/feature_pq_witness.py
 test/functional/test_framework/slhdsa.py
@@ -301,8 +309,6 @@ src/test/slhdsakey_tests.cpp
 src/vault/test/vault_pq_tests.cpp
 src/vault/test/vault_allotment_tests.cpp
 test/functional/vault_pq.py
-src/vault/migration.cpp
-src/vault/migration.h
-src/vault/rpc/migration.cpp
-src/vault/test/migration_tests.cpp
-test/functional/vault_pq_migration.py
+test/functional/vault_pq_history.py
+test/functional/vault_groups_pq.py
+test/functional/p2p_pq_blocks.py

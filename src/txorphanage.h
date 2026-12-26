@@ -69,10 +69,6 @@ public:
     /** Does this peer have any work to do? */
     bool HaveTxToReconsider(NodeId peer);
 
-    /** Get all children that spend from this tx and were received from nodeid. Sorted from most
-     * recent to least recent. */
-    std::vector<CTransactionRef> GetChildrenFromSamePeer(const CTransactionRef& parent, NodeId nodeid) const;
-
     /** Return how many entries exist in the orphange */
     size_t Size() const
     {

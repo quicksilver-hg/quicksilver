@@ -59,14 +59,16 @@ class GetblockstatsTest(QuicksilverTestFramework):
         address = vault.getnewaddress()
         self.generatetoaddress(self.nodes[0], COINBASE_MATURITY + 1, address)
 
-        vault.sendtoaddress(address=address, amount=10)
+        # F-726: a tenth of the amounts (they were 10, 10, 10, 1 and 1 Hg): with the Curve I subsidy
+        # from block 1 the one mature coinbase holds 5 Hg (it held 50).
+        vault.sendtoaddress(address=address, amount=1)
         self.generate(self.nodes[0], 1)
 
-        vault.sendtoaddress(address=address, amount=10)
-        vault.sendtoaddress(address=address, amount=10)
         vault.sendtoaddress(address=address, amount=1)
+        vault.sendtoaddress(address=address, amount=1)
+        vault.sendtoaddress(address=address, amount=0.1)
         # Send to OP_RETURN output to test its exclusion from statistics
-        vault.send(outputs=[{address: 1}, {"data": "21"}])
+        vault.send(outputs=[{address: 0.1}, {"data": "21"}])
         self.sync_all()
         self.generate(self.nodes[0], 1)
 
@@ -208,7 +210,7 @@ class GetblockstatsTest(QuicksilverTestFramework):
         assert_greater_than(tip_stats["utxo_size_inc"], tip_stats["utxo_size_inc_actual"])
 
         self.log.info("Test when only header is known")
-        block = self.generateblock(self.nodes[0], output="raw(55)", transactions=[], submit=False)
+        block = self.generateblock(self.nodes[0], output="raw(6a)", transactions=[], submit=False)
         self.nodes[0].submitheader(block["hex"])
         assert_raises_rpc_error(-1, "Block not available (not fully downloaded)", lambda: self.nodes[0].getblockstats(block['hash']))
 

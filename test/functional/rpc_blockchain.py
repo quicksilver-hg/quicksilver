@@ -7,7 +7,6 @@
 
 Test the following RPCs:
     - getblockchaininfo
-    - getdeploymentinfo
     - getchaintxstats
     - gettxoutsetinfo
     - gettxout
@@ -38,6 +37,7 @@ from test_framework.blocktools import (
     create_coinbase,
     create_tx_with_script,
     nbits_str,
+    quicksilver_sandbox_subsidy,
     target_str,
 )
 from test_framework.messages import (
@@ -110,7 +110,6 @@ class BlockchainTest(QuicksilverTestFramework):
         self._test_waitforblock() # also tests waitfornewblock
         self._test_waitforblockheight()
         self._test_getblock()
-        self._test_getdeploymentinfo()
         self._test_y2106()
         # This test runs MiniVault transactions under -txpownocycle=1, so level
         # 4's full script/tx-PoW replay would reject the deliberately cheap
@@ -198,8 +197,8 @@ class BlockchainTest(QuicksilverTestFramework):
             expected_msg='Error: Invalid name (name@2) for -testactivationheight=name@height.',
         )
         self.nodes[0].assert_start_raises_init_error(
-            extra_args=['-testactivationheight=bip34@-2'],
-            expected_msg='Error: Invalid height value (bip34@-2) for -testactivationheight=name@height.',
+            extra_args=['-testactivationheight=pqfork@-2'],
+            expected_msg='Error: Invalid height value (pqfork@-2) for -testactivationheight=name@height.',
         )
         self.nodes[0].assert_start_raises_init_error(
             extra_args=['-testactivationheight='],
@@ -223,80 +222,6 @@ class BlockchainTest(QuicksilverTestFramework):
 
         assert_equal(res['bits'], nbits_str(SANDBOX_N_BITS))
         assert_equal(res['target'], target_str(SANDBOX_TARGET))
-
-    def check_signalling_deploymentinfo_result(self, gdi_result, height, blockhash, status_next):
-        assert height >= 144 and height <= 287
-
-        assert_equal(gdi_result, {
-          "hash": blockhash,
-          "height": height,
-          "deployments": {
-            'bip34': {'type': 'buried', 'active': True, 'height': 2},
-            'bip66': {'type': 'buried', 'active': True, 'height': 3},
-            'bip65': {'type': 'buried', 'active': True, 'height': 4},
-            'csv': {'type': 'buried', 'active': True, 'height': 5},
-            'segwit': {'type': 'buried', 'active': True, 'height': 6},
-            'testdummy': {
-                'type': 'bip9',
-                'bip9': {
-                    'bit': 28,
-                    'start_time': 0,
-                    'timeout': 0x7fffffffffffffff,  # testdummy does not have a timeout so is set to the max int64 value
-                    'min_activation_height': 0,
-                    'status': 'started',
-                    'status_next': status_next,
-                    'since': 144,
-                    'statistics': {
-                        'period': 144,
-                        'threshold': 108,
-                        'elapsed': height - 143,
-                        'count': height - 143,
-                        'possible': True,
-                    },
-                    'signalling': '#'*(height-143),
-                },
-                'active': False
-            },
-            'taproot': {
-                'type': 'bip9',
-                'bip9': {
-                    'start_time': -1,
-                    'timeout': 9223372036854775807,
-                    'min_activation_height': 0,
-                    'status': 'active',
-                    'status_next': 'active',
-                    'since': 0,
-                },
-                'height': 0,
-                'active': True
-            }
-          }
-        })
-
-    def _test_getdeploymentinfo(self):
-        # Note: continues past -stopatheight height, so must be invoked
-        # after _test_stopatheight
-
-        self.log.info("Test getdeploymentinfo")
-        self.stop_node(0)
-        self.start_node(0, extra_args=self.node_args(
-            '-testactivationheight=bip34@2',
-            '-testactivationheight=dersig@3',
-            '-testactivationheight=cltv@4',
-            '-testactivationheight=csv@5',
-            '-testactivationheight=segwit@6',
-        ))
-
-        gbci207 = self.nodes[0].getblockchaininfo()
-        self.check_signalling_deploymentinfo_result(self.nodes[0].getdeploymentinfo(), gbci207["blocks"], gbci207["bestblockhash"], "started")
-
-        # block just prior to lock in
-        self.generate(self.vault, 287 - gbci207["blocks"])
-        gbci287 = self.nodes[0].getblockchaininfo()
-        self.check_signalling_deploymentinfo_result(self.nodes[0].getdeploymentinfo(), gbci287["blocks"], gbci287["bestblockhash"], "locked_in")
-
-        # calling with an explicit hash works
-        self.check_signalling_deploymentinfo_result(self.nodes[0].getdeploymentinfo(gbci207["bestblockhash"]), gbci207["blocks"], gbci207["bestblockhash"], "started")
 
     def _test_y2106(self):
         self.log.info("Check that block timestamps work until year 2106")
@@ -364,12 +289,14 @@ class BlockchainTest(QuicksilverTestFramework):
         node = self.nodes[0]
         res = node.gettxoutsetinfo()
 
-        assert_equal(res['total_amount'], Decimal('3850.50000050'))
+        # F-726: the Curve I subsidy from block 1 (it was the ramp).
+        assert_equal(res['total_amount'], sum(quicksilver_sandbox_subsidy(h) for h in range(1, HEIGHT + 1)))
         assert_equal(res['transactions'], HEIGHT)
         assert_equal(res['height'], HEIGHT)
         assert_equal(res['txouts'], HEIGHT)
-        # 200 coins of 50 + 22 bytes: the test chain's coinbases pay a P2WPKH script (was P2TR, 34 bytes; F-677).
-        assert_equal(res['bogosize'], 14400),
+        # 200 coins of 50 + 34 bytes: the test chain's coinbases pay a witness v2 script (was P2WPKH,
+        # 22 bytes): from block 1 a block pays only witness v2 and OP_RETURN outputs (D8, F-726).
+        assert_equal(res['bogosize'], 16800),
         assert_equal(res['bestblock'], node.getblockhash(HEIGHT))
         size = res['disk_size']
         assert size > 6400

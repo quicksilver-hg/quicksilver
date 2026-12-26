@@ -235,11 +235,6 @@ static PartiallySignedQuicksilverTransaction ProcessPSQT(const std::string& psqt
         SignPSQTInput(provider, psqtx, /*index=*/i, &txdata, sighash_type, /*out_sigdata=*/nullptr, finalize);
     }
 
-    // Update script/keypath information using descriptor data.
-    for (unsigned int i = 0; i < psqtx.tx->vout.size(); ++i) {
-        UpdatePSQTOutput(provider, psqtx, i);
-    }
-
     RemoveUnnecessaryTransactions(psqtx, /*sighash_type=*/1);
 
     return psqtx;
@@ -488,17 +483,6 @@ static RPCHelpMan decodescript()
                 {RPCResult::Type::STR, "desc", "Inferred descriptor for the script"},
                 {RPCResult::Type::STR, "type", "The output type (e.g. " + GetAllOutputTypes() + ")"},
                 {RPCResult::Type::STR, "address", /*optional=*/true, "The Quicksilver address (only if a well-defined address exists)"},
-                {RPCResult::Type::STR, "p2sh", /*optional=*/true,
-                 "address of P2SH script wrapping this redeem script (not returned for types that should not be wrapped)"},
-                {RPCResult::Type::OBJ, "witness", /*optional=*/true,
-                 "Result of a witness output script wrapping this redeem script (not returned for types that should not be wrapped)",
-                 {
-                     {RPCResult::Type::STR, "asm", "Disassembly of the output script"},
-                     {RPCResult::Type::STR_HEX, "hex", "The raw output script bytes, hex-encoded"},
-                     {RPCResult::Type::STR, "type", "The type of the output script (e.g. witness_v0_keyhash or witness_v0_scripthash)"},
-                     {RPCResult::Type::STR, "address", /*optional=*/true, "The Quicksilver address (only if a well-defined address exists)"},
-                     {RPCResult::Type::STR, "desc", "Inferred descriptor for the script"},
-                 }},
             },
         },
         RPCExamples{
@@ -517,281 +501,7 @@ static RPCHelpMan decodescript()
     }
     ScriptToUniv(script, /*out=*/r, /*include_hex=*/false, /*include_address=*/true);
 
-    std::vector<std::vector<unsigned char>> solutions_data;
-    const TxoutType which_type{Solver(script, solutions_data)};
-
-    const bool can_wrap{[&] {
-        switch (which_type) {
-        case TxoutType::MULTISIG:
-        case TxoutType::NONSTANDARD:
-        case TxoutType::PUBKEY:
-        case TxoutType::PUBKEYHASH:
-            // Can be wrapped if the checks below pass
-            break;
-        case TxoutType::NULL_DATA:
-        case TxoutType::SCRIPTHASH:
-        case TxoutType::WITNESS_UNKNOWN:
-        case TxoutType::WITNESS_V0_KEYHASH:
-        case TxoutType::WITNESS_V0_SCRIPTHASH:
-        case TxoutType::WITNESS_V1_TAPROOT:
-        case TxoutType::WITNESS_V2_SLHDSA:
-            // Should not be wrapped
-            return false;
-        } // no default case, so the compiler can warn about missing cases
-        if (!script.HasValidOps() || script.IsUnspendable()) {
-            return false;
-        }
-        for (CScript::const_iterator it{script.begin()}; it != script.end();) {
-            opcodetype op;
-            CHECK_NONFATAL(script.GetOp(it, op));
-            if (op == OP_CHECKSIGADD || IsOpSuccess(op)) {
-                return false;
-            }
-        }
-        return true;
-    }()};
-
-    if (can_wrap) {
-        r.pushKV("p2sh", EncodeDestination(ScriptHash(script)));
-        // P2SH and witness programs cannot be wrapped in P2WSH.
-        const bool can_wrap_P2WSH{[&] {
-            switch (which_type) {
-            case TxoutType::MULTISIG:
-            case TxoutType::PUBKEY:
-            // Uncompressed pubkeys cannot be used with witness checksigs.
-            // If the script contains an uncompressed pubkey, skip encoding of a witness program.
-                for (const auto& solution : solutions_data) {
-                    if ((solution.size() != 1) && !CPubKey(solution).IsCompressed()) {
-                        return false;
-                    }
-                }
-                return true;
-            case TxoutType::NONSTANDARD:
-            case TxoutType::PUBKEYHASH:
-                // Can be P2WSH wrapped
-                return true;
-            case TxoutType::NULL_DATA:
-            case TxoutType::SCRIPTHASH:
-            case TxoutType::WITNESS_UNKNOWN:
-            case TxoutType::WITNESS_V0_KEYHASH:
-            case TxoutType::WITNESS_V0_SCRIPTHASH:
-            case TxoutType::WITNESS_V1_TAPROOT:
-            case TxoutType::WITNESS_V2_SLHDSA:
-                // Should not be wrapped
-                return false;
-            } // no default case, so the compiler can warn about missing cases
-            NONFATAL_UNREACHABLE();
-        }()};
-        if (can_wrap_P2WSH) {
-            UniValue sr(UniValue::VOBJ);
-            CScript witness_script;
-            FlatSigningProvider provider;
-            if (which_type == TxoutType::PUBKEY) {
-                witness_script = GetScriptForDestination(WitnessV0KeyHash(Hash160(solutions_data[0])));
-            } else if (which_type == TxoutType::PUBKEYHASH) {
-                witness_script = GetScriptForDestination(WitnessV0KeyHash(uint160{solutions_data[0]}));
-            } else {
-                // Scripts that are not fit for P2WPKH are encoded as P2WSH.
-                provider.scripts[CScriptID(script)] = script;
-                witness_script = GetScriptForDestination(WitnessV0ScriptHash(script));
-            }
-            ScriptToUniv(witness_script, /*out=*/sr, /*include_hex=*/true, /*include_address=*/true, /*provider=*/&provider);
-            r.pushKV("witness", std::move(sr));
-        }
-    }
-
     return r;
-},
-    };
-}
-
-static RPCHelpMan combinerawtransaction()
-{
-    return RPCHelpMan{"combinerawtransaction",
-                "\nCombine multiple partially signed transactions into one transaction.\n"
-                "The combined transaction may be another partially signed transaction or a \n"
-                "fully signed transaction.",
-                {
-                    {"txs", RPCArg::Type::ARR, RPCArg::Optional::NO, "The hex strings of partially signed transactions",
-                        {
-                            {"hexstring", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "A hex-encoded raw transaction"},
-                        },
-                        },
-                },
-                RPCResult{
-                    RPCResult::Type::STR, "", "The hex-encoded raw transaction with signature(s)"
-                },
-                RPCExamples{
-                    HelpExampleCli("combinerawtransaction", R"('["myhex1", "myhex2", "myhex3"]')")
-                },
-        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
-{
-
-    UniValue txs = request.params[0].get_array();
-    std::vector<CMutableTransaction> txVariants(txs.size());
-
-    for (unsigned int idx = 0; idx < txs.size(); idx++) {
-        if (!DecodeHexTx(txVariants[idx], txs[idx].get_str())) {
-            throw JSONRPCError(RPC_DESERIALIZATION_ERROR, strprintf("TX decode failed for tx %d. Make sure the tx has at least one input.", idx));
-        }
-    }
-
-    if (txVariants.empty()) {
-        throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "Missing transactions");
-    }
-
-    // mergedTx will end up with all the signatures; it
-    // starts as a clone of the rawtx:
-    CMutableTransaction mergedTx(txVariants[0]);
-
-    // Fetch previous transactions (inputs):
-    CCoinsView viewDummy;
-    CCoinsViewCache view(&viewDummy);
-    {
-        NodeContext& node = EnsureAnyNodeContext(request.context);
-        const CTxRelayPool& relaypool = EnsureRelayPool(node);
-        ChainstateManager& chainman = EnsureChainman(node);
-        LOCK2(cs_main, relaypool.cs);
-        CCoinsViewCache &viewChain = chainman.ActiveChainstate().CoinsTip();
-        CCoinsViewRelayPool viewRelayPool(&viewChain, relaypool);
-        view.SetBackend(viewRelayPool); // temporarily switch cache backend to db+relaypool view
-
-        for (const CTxIn& txin : mergedTx.vin) {
-            view.AccessCoin(txin.prevout); // Load entries from viewChain into view; can fail.
-        }
-
-        view.SetBackend(viewDummy); // switch back to avoid locking relaypool for too long
-    }
-
-    // Use CTransaction for the constant parts of the
-    // transaction to avoid rehashing.
-    const CTransaction txConst(mergedTx);
-    // Sign what we can:
-    for (unsigned int i = 0; i < mergedTx.vin.size(); i++) {
-        CTxIn& txin = mergedTx.vin[i];
-        const Coin& coin = view.AccessCoin(txin.prevout);
-        if (coin.IsSpent()) {
-            throw JSONRPCError(RPC_VERIFY_ERROR, "Input not found or already spent");
-        }
-        SignatureData sigdata;
-
-        // ... and merge in other signatures:
-        for (const CMutableTransaction& txv : txVariants) {
-            if (txv.vin.size() > i) {
-                sigdata.MergeSignatureData(DataFromTransaction(txv, i, coin.out));
-            }
-        }
-        ProduceSignature(DUMMY_SIGNING_PROVIDER, MutableTransactionSignatureCreator(mergedTx, i, coin.out.nValue, 1), coin.out.scriptPubKey, sigdata);
-
-        UpdateInput(txin, sigdata);
-    }
-
-    return EncodeHexTx(CTransaction(mergedTx));
-},
-    };
-}
-
-static RPCHelpMan signrawtransactionwithkey()
-{
-    return RPCHelpMan{"signrawtransactionwithkey",
-                "\nSign inputs for raw transaction (serialized, hex-encoded).\n"
-                "The second argument is an array of base58-encoded private\n"
-                "keys that will be the only keys used to sign the transaction.\n"
-                "The third optional argument (may be null) is an array of previous transaction outputs that\n"
-                "this transaction depends on but may not yet be in the block chain.\n",
-                {
-                    {"hexstring", RPCArg::Type::STR, RPCArg::Optional::NO, "The transaction hex string"},
-                    {"privkeys", RPCArg::Type::ARR, RPCArg::Optional::NO, "The base58-encoded private keys for signing",
-                        {
-                            {"privatekey", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "private key in base58 encoding"},
-                        },
-                        },
-                    {"prevtxs", RPCArg::Type::ARR, RPCArg::Optional::OMITTED, "The previous dependent transaction outputs",
-                        {
-                            {"", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "",
-                                {
-                                    {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The transaction id"},
-                                    {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The output number"},
-                                    {"output_script", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "output script"},
-                                    {"redeem_script", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "(required for P2SH) redeem script"},
-                                    {"witness_script", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "(required for P2WSH) witness script"},
-                                    {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::OMITTED, "(required for Segwit inputs) the amount spent"},
-                                },
-                                },
-                        },
-                        },
-                    {"sighashtype", RPCArg::Type::STR, RPCArg::Default{"DEFAULT for Taproot, ALL otherwise"}, "The signature hash type. Must be one of:\n"
-            "       \"DEFAULT\"\n"
-            "       \"ALL\"\n"
-            "       \"NONE\"\n"
-            "       \"SINGLE\"\n"
-            "       \"ALL|ANYONECANPAY\"\n"
-            "       \"NONE|ANYONECANPAY\"\n"
-            "       \"SINGLE|ANYONECANPAY\"\n"
-                    },
-                },
-                RPCResult{
-                    RPCResult::Type::OBJ, "", "",
-                    {
-                        {RPCResult::Type::STR_HEX, "hex", "The hex-encoded raw transaction with signature(s)"},
-                        {RPCResult::Type::BOOL, "complete", "If the transaction has a complete set of signatures"},
-                        {RPCResult::Type::ARR, "errors", /*optional=*/true, "Script verification errors (if there are any)",
-                        {
-                            {RPCResult::Type::OBJ, "", "",
-                            {
-                                {RPCResult::Type::STR_HEX, "txid", "The hash of the referenced, previous transaction"},
-                                {RPCResult::Type::NUM, "vout", "The index of the output to spent and used as input"},
-                                {RPCResult::Type::ARR, "witness", "",
-                                {
-                                    {RPCResult::Type::STR_HEX, "witness", ""},
-                                }},
-                                {RPCResult::Type::STR_HEX, "input_script", "The hex-encoded input script"},
-                                {RPCResult::Type::NUM, "sequence", "Script sequence number"},
-                                {RPCResult::Type::STR, "error", "Verification or signing error related to the input"},
-                            }},
-                        }},
-                    }
-                },
-                RPCExamples{
-                    HelpExampleCli("signrawtransactionwithkey", "\"myhex\" \"[\\\"key1\\\",\\\"key2\\\"]\"")
-            + HelpExampleRpc("signrawtransactionwithkey", "\"myhex\", \"[\\\"key1\\\",\\\"key2\\\"]\"")
-                },
-        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
-{
-    CMutableTransaction mtx;
-    if (!DecodeHexTx(mtx, request.params[0].get_str())) {
-        throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "TX decode failed. Make sure the tx has at least one input.");
-    }
-
-    FlatSigningProvider keystore;
-    const UniValue& keys = request.params[1].get_array();
-    for (unsigned int idx = 0; idx < keys.size(); ++idx) {
-        UniValue k = keys[idx];
-        CKey key = DecodeSecret(k.get_str());
-        if (!key.IsValid()) {
-            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid private key");
-        }
-
-        CPubKey pubkey = key.GetPubKey();
-        CKeyID key_id = pubkey.GetID();
-        keystore.pubkeys.emplace(key_id, pubkey);
-        keystore.keys.emplace(key_id, key);
-    }
-
-    // Fetch previous transactions (inputs):
-    std::map<COutPoint, Coin> coins;
-    for (const CTxIn& txin : mtx.vin) {
-        coins[txin.prevout]; // Create empty map entry keyed by prevout.
-    }
-    NodeContext& node = EnsureAnyNodeContext(request.context);
-    FindCoins(node, coins);
-
-    // Parse the prevtxs array
-    ParsePrevouts(request.params[2], &keystore, coins);
-
-    UniValue result(UniValue::VOBJ);
-    SignTransaction(mtx, &keystore, coins, request.params[3], result);
-    return result;
 },
     };
 }
@@ -817,32 +527,7 @@ const RPCResult decodepsqt_inputs{
                     {RPCResult::Type::STR, "address", /*optional=*/true, "The Quicksilver address (only if a well-defined address exists)"},
                 }},
             }},
-            {RPCResult::Type::OBJ_DYN, "partial_signatures", /*optional=*/true, "",
-            {
-                {RPCResult::Type::STR, "pubkey", "The public key and signature that corresponds to it."},
-            }},
             {RPCResult::Type::STR, "sighash", /*optional=*/true, "The sighash type to be used"},
-            {RPCResult::Type::OBJ, "redeem_script", /*optional=*/true, "",
-            {
-                {RPCResult::Type::STR, "asm", "Disassembly of the redeem script"},
-                {RPCResult::Type::STR_HEX, "hex", "The raw redeem script bytes, hex-encoded"},
-                {RPCResult::Type::STR, "type", "The type, eg 'pubkeyhash'"},
-            }},
-            {RPCResult::Type::OBJ, "witness_script", /*optional=*/true, "",
-            {
-                {RPCResult::Type::STR, "asm", "Disassembly of the witness script"},
-                {RPCResult::Type::STR_HEX, "hex", "The raw witness script bytes, hex-encoded"},
-                {RPCResult::Type::STR, "type", "The type, eg 'pubkeyhash'"},
-            }},
-            {RPCResult::Type::ARR, "bip32_derivs", /*optional=*/true, "",
-            {
-                {RPCResult::Type::OBJ, "", "",
-                {
-                    {RPCResult::Type::STR, "pubkey", "The public key with the derivation path as the value."},
-                    {RPCResult::Type::STR, "master_fingerprint", "The fingerprint of the master key"},
-                    {RPCResult::Type::STR, "path", "The path"},
-                }},
-            }},
             {RPCResult::Type::OBJ, "final_scriptSig", /*optional=*/true, "",
             {
                 {RPCResult::Type::STR, "asm", "Disassembly of the final signature script"},
@@ -852,60 +537,7 @@ const RPCResult decodepsqt_inputs{
             {
                 {RPCResult::Type::STR_HEX, "", "hex-encoded witness data (if any)"},
             }},
-            {RPCResult::Type::OBJ_DYN, "ripemd160_preimages", /*optional=*/ true, "",
-            {
-                {RPCResult::Type::STR, "hash", "The hash and preimage that corresponds to it."},
-            }},
-            {RPCResult::Type::OBJ_DYN, "sha256_preimages", /*optional=*/ true, "",
-            {
-                {RPCResult::Type::STR, "hash", "The hash and preimage that corresponds to it."},
-            }},
-            {RPCResult::Type::OBJ_DYN, "hash160_preimages", /*optional=*/ true, "",
-            {
-                {RPCResult::Type::STR, "hash", "The hash and preimage that corresponds to it."},
-            }},
-            {RPCResult::Type::OBJ_DYN, "hash256_preimages", /*optional=*/ true, "",
-            {
-                {RPCResult::Type::STR, "hash", "The hash and preimage that corresponds to it."},
-            }},
-            {RPCResult::Type::STR_HEX, "taproot_key_path_sig", /*optional=*/ true, "hex-encoded signature for the Taproot key path spend"},
             {RPCResult::Type::STR_HEX, "slhdsa_sig", /*optional=*/ true, "hex-encoded witness v2 (SLH-DSA) signature"},
-            {RPCResult::Type::ARR, "taproot_script_path_sigs", /*optional=*/ true, "",
-            {
-                {RPCResult::Type::OBJ, "signature", /*optional=*/ true, "The signature for the pubkey and leaf hash combination",
-                {
-                    {RPCResult::Type::STR, "pubkey", "The x-only pubkey for this signature"},
-                    {RPCResult::Type::STR, "leaf_hash", "The leaf hash for this signature"},
-                    {RPCResult::Type::STR, "sig", "The signature itself"},
-                }},
-            }},
-            {RPCResult::Type::ARR, "taproot_scripts", /*optional=*/ true, "",
-            {
-                {RPCResult::Type::OBJ, "", "",
-                {
-                    {RPCResult::Type::STR_HEX, "script", "A leaf script"},
-                    {RPCResult::Type::NUM, "leaf_ver", "The version number for the leaf script"},
-                    {RPCResult::Type::ARR, "control_blocks", "The control blocks for this script",
-                    {
-                        {RPCResult::Type::STR_HEX, "control_block", "A hex-encoded control block for this script"},
-                    }},
-                }},
-            }},
-            {RPCResult::Type::ARR, "taproot_bip32_derivs", /*optional=*/ true, "",
-            {
-                {RPCResult::Type::OBJ, "", "",
-                {
-                    {RPCResult::Type::STR, "pubkey", "The x-only public key this path corresponds to"},
-                    {RPCResult::Type::STR, "master_fingerprint", "The fingerprint of the master key"},
-                    {RPCResult::Type::STR, "path", "The path"},
-                    {RPCResult::Type::ARR, "leaf_hashes", "The hashes of the leaves this pubkey appears in",
-                    {
-                        {RPCResult::Type::STR_HEX, "hash", "The hash of a leaf this pubkey appears in"},
-                    }},
-                }},
-            }},
-            {RPCResult::Type::STR_HEX, "taproot_internal_key", /*optional=*/ true, "The hex-encoded Taproot x-only internal key"},
-            {RPCResult::Type::STR_HEX, "taproot_merkle_root", /*optional=*/ true, "The hex-encoded Taproot merkle root"},
             {RPCResult::Type::OBJ_DYN, "unknown", /*optional=*/ true, "The unknown input fields",
             {
                 {RPCResult::Type::STR_HEX, "key", "(key-value pair) An unknown key-value pair"},
@@ -929,50 +561,6 @@ const RPCResult decodepsqt_outputs{
     {
         {RPCResult::Type::OBJ, "", "",
         {
-            {RPCResult::Type::OBJ, "redeem_script", /*optional=*/true, "",
-            {
-                {RPCResult::Type::STR, "asm", "Disassembly of the redeem script"},
-                {RPCResult::Type::STR_HEX, "hex", "The raw redeem script bytes, hex-encoded"},
-                {RPCResult::Type::STR, "type", "The type, eg 'pubkeyhash'"},
-            }},
-            {RPCResult::Type::OBJ, "witness_script", /*optional=*/true, "",
-            {
-                {RPCResult::Type::STR, "asm", "Disassembly of the witness script"},
-                {RPCResult::Type::STR_HEX, "hex", "The raw witness script bytes, hex-encoded"},
-                {RPCResult::Type::STR, "type", "The type, eg 'pubkeyhash'"},
-            }},
-            {RPCResult::Type::ARR, "bip32_derivs", /*optional=*/true, "",
-            {
-                {RPCResult::Type::OBJ, "", "",
-                {
-                    {RPCResult::Type::STR, "pubkey", "The public key this path corresponds to"},
-                    {RPCResult::Type::STR, "master_fingerprint", "The fingerprint of the master key"},
-                    {RPCResult::Type::STR, "path", "The path"},
-                }},
-            }},
-            {RPCResult::Type::STR_HEX, "taproot_internal_key", /*optional=*/ true, "The hex-encoded Taproot x-only internal key"},
-            {RPCResult::Type::ARR, "taproot_tree", /*optional=*/ true, "The tuples that make up the Taproot tree, in depth first search order",
-            {
-                {RPCResult::Type::OBJ, "tuple", /*optional=*/ true, "A single leaf script in the taproot tree",
-                {
-                    {RPCResult::Type::NUM, "depth", "The depth of this element in the tree"},
-                    {RPCResult::Type::NUM, "leaf_ver", "The version of this leaf"},
-                    {RPCResult::Type::STR, "script", "The hex-encoded script itself"},
-                }},
-            }},
-            {RPCResult::Type::ARR, "taproot_bip32_derivs", /*optional=*/ true, "",
-            {
-                {RPCResult::Type::OBJ, "", "",
-                {
-                    {RPCResult::Type::STR, "pubkey", "The x-only public key this path corresponds to"},
-                    {RPCResult::Type::STR, "master_fingerprint", "The fingerprint of the master key"},
-                    {RPCResult::Type::STR, "path", "The path"},
-                    {RPCResult::Type::ARR, "leaf_hashes", "The hashes of the leaves this pubkey appears in",
-                    {
-                        {RPCResult::Type::STR_HEX, "hash", "The hash of a leaf this pubkey appears in"},
-                    }},
-                }},
-            }},
             {RPCResult::Type::OBJ_DYN, "unknown", /*optional=*/true, "The unknown output fields",
             {
                 {RPCResult::Type::STR_HEX, "key", "(key-value pair) An unknown key-value pair"},
@@ -1118,44 +706,9 @@ static RPCHelpMan decodepsqt()
 
         }
 
-        // Partial sigs
-        if (!input.partial_sigs.empty()) {
-            UniValue partial_sigs(UniValue::VOBJ);
-            for (const auto& sig : input.partial_sigs) {
-                partial_sigs.pushKV(HexStr(sig.second.first), HexStr(sig.second.second));
-            }
-            in.pushKV("partial_signatures", std::move(partial_sigs));
-        }
-
         // Sighash
         if (input.sighash_type != std::nullopt) {
             in.pushKV("sighash", SighashToStr((unsigned char)*input.sighash_type));
-        }
-
-        // Redeem script and witness script
-        if (!input.redeem_script.empty()) {
-            UniValue r(UniValue::VOBJ);
-            ScriptToUniv(input.redeem_script, /*out=*/r);
-            in.pushKV("redeem_script", std::move(r));
-        }
-        if (!input.witness_script.empty()) {
-            UniValue r(UniValue::VOBJ);
-            ScriptToUniv(input.witness_script, /*out=*/r);
-            in.pushKV("witness_script", std::move(r));
-        }
-
-        // keypaths
-        if (!input.hd_keypaths.empty()) {
-            UniValue keypaths(UniValue::VARR);
-            for (auto entry : input.hd_keypaths) {
-                UniValue keypath(UniValue::VOBJ);
-                keypath.pushKV("pubkey", HexStr(entry.first));
-
-                keypath.pushKV("master_fingerprint", strprintf("%08x", ReadBE32(entry.second.fingerprint)));
-                keypath.pushKV("path", WriteHDKeypath(entry.second.path));
-                keypaths.push_back(std::move(keypath));
-            }
-            in.pushKV("bip32_derivs", std::move(keypaths));
         }
 
         // Final scriptSig and scriptwitness
@@ -1173,109 +726,9 @@ static RPCHelpMan decodepsqt()
             in.pushKV("final_scriptwitness", std::move(txinwitness));
         }
 
-        // Ripemd160 hash preimages
-        if (!input.ripemd160_preimages.empty()) {
-            UniValue ripemd160_preimages(UniValue::VOBJ);
-            for (const auto& [hash, preimage] : input.ripemd160_preimages) {
-                ripemd160_preimages.pushKV(HexStr(hash), HexStr(preimage));
-            }
-            in.pushKV("ripemd160_preimages", std::move(ripemd160_preimages));
-        }
-
-        // Sha256 hash preimages
-        if (!input.sha256_preimages.empty()) {
-            UniValue sha256_preimages(UniValue::VOBJ);
-            for (const auto& [hash, preimage] : input.sha256_preimages) {
-                sha256_preimages.pushKV(HexStr(hash), HexStr(preimage));
-            }
-            in.pushKV("sha256_preimages", std::move(sha256_preimages));
-        }
-
-        // Hash160 hash preimages
-        if (!input.hash160_preimages.empty()) {
-            UniValue hash160_preimages(UniValue::VOBJ);
-            for (const auto& [hash, preimage] : input.hash160_preimages) {
-                hash160_preimages.pushKV(HexStr(hash), HexStr(preimage));
-            }
-            in.pushKV("hash160_preimages", std::move(hash160_preimages));
-        }
-
-        // Hash256 hash preimages
-        if (!input.hash256_preimages.empty()) {
-            UniValue hash256_preimages(UniValue::VOBJ);
-            for (const auto& [hash, preimage] : input.hash256_preimages) {
-                hash256_preimages.pushKV(HexStr(hash), HexStr(preimage));
-            }
-            in.pushKV("hash256_preimages", std::move(hash256_preimages));
-        }
-
-        // Taproot key path signature
-        if (!input.m_tap_key_sig.empty()) {
-            in.pushKV("taproot_key_path_sig", HexStr(input.m_tap_key_sig));
-        }
+        // Witness v2 (SLH-DSA) signature
         if (!input.m_slhdsa_sig.empty()) {
             in.pushKV("slhdsa_sig", HexStr(input.m_slhdsa_sig));
-        }
-
-        // Taproot script path signatures
-        if (!input.m_tap_script_sigs.empty()) {
-            UniValue script_sigs(UniValue::VARR);
-            for (const auto& [pubkey_leaf, sig] : input.m_tap_script_sigs) {
-                const auto& [xonly, leaf_hash] = pubkey_leaf;
-                UniValue sigobj(UniValue::VOBJ);
-                sigobj.pushKV("pubkey", HexStr(xonly));
-                sigobj.pushKV("leaf_hash", HexStr(leaf_hash));
-                sigobj.pushKV("sig", HexStr(sig));
-                script_sigs.push_back(std::move(sigobj));
-            }
-            in.pushKV("taproot_script_path_sigs", std::move(script_sigs));
-        }
-
-        // Taproot leaf scripts
-        if (!input.m_tap_scripts.empty()) {
-            UniValue tap_scripts(UniValue::VARR);
-            for (const auto& [leaf, control_blocks] : input.m_tap_scripts) {
-                const auto& [script, leaf_ver] = leaf;
-                UniValue script_info(UniValue::VOBJ);
-                script_info.pushKV("script", HexStr(script));
-                script_info.pushKV("leaf_ver", leaf_ver);
-                UniValue control_blocks_univ(UniValue::VARR);
-                for (const auto& control_block : control_blocks) {
-                    control_blocks_univ.push_back(HexStr(control_block));
-                }
-                script_info.pushKV("control_blocks", std::move(control_blocks_univ));
-                tap_scripts.push_back(std::move(script_info));
-            }
-            in.pushKV("taproot_scripts", std::move(tap_scripts));
-        }
-
-        // Taproot bip32 keypaths
-        if (!input.m_tap_bip32_paths.empty()) {
-            UniValue keypaths(UniValue::VARR);
-            for (const auto& [xonly, leaf_origin] : input.m_tap_bip32_paths) {
-                const auto& [leaf_hashes, origin] = leaf_origin;
-                UniValue path_obj(UniValue::VOBJ);
-                path_obj.pushKV("pubkey", HexStr(xonly));
-                path_obj.pushKV("master_fingerprint", strprintf("%08x", ReadBE32(origin.fingerprint)));
-                path_obj.pushKV("path", WriteHDKeypath(origin.path));
-                UniValue leaf_hashes_arr(UniValue::VARR);
-                for (const auto& leaf_hash : leaf_hashes) {
-                    leaf_hashes_arr.push_back(HexStr(leaf_hash));
-                }
-                path_obj.pushKV("leaf_hashes", std::move(leaf_hashes_arr));
-                keypaths.push_back(std::move(path_obj));
-            }
-            in.pushKV("taproot_bip32_derivs", std::move(keypaths));
-        }
-
-        // Taproot internal key
-        if (!input.m_tap_internal_key.IsNull()) {
-            in.pushKV("taproot_internal_key", HexStr(input.m_tap_internal_key));
-        }
-
-        // Write taproot merkle root
-        if (!input.m_tap_merkle_root.IsNull()) {
-            in.pushKV("taproot_merkle_root", HexStr(input.m_tap_merkle_root));
         }
 
         // Proprietary
@@ -1310,68 +763,6 @@ static RPCHelpMan decodepsqt()
     for (unsigned int i = 0; i < psqtx.outputs.size(); ++i) {
         const PSQTOutput& output = psqtx.outputs[i];
         UniValue out(UniValue::VOBJ);
-        // Redeem script and witness script
-        if (!output.redeem_script.empty()) {
-            UniValue r(UniValue::VOBJ);
-            ScriptToUniv(output.redeem_script, /*out=*/r);
-            out.pushKV("redeem_script", std::move(r));
-        }
-        if (!output.witness_script.empty()) {
-            UniValue r(UniValue::VOBJ);
-            ScriptToUniv(output.witness_script, /*out=*/r);
-            out.pushKV("witness_script", std::move(r));
-        }
-
-        // keypaths
-        if (!output.hd_keypaths.empty()) {
-            UniValue keypaths(UniValue::VARR);
-            for (auto entry : output.hd_keypaths) {
-                UniValue keypath(UniValue::VOBJ);
-                keypath.pushKV("pubkey", HexStr(entry.first));
-                keypath.pushKV("master_fingerprint", strprintf("%08x", ReadBE32(entry.second.fingerprint)));
-                keypath.pushKV("path", WriteHDKeypath(entry.second.path));
-                keypaths.push_back(std::move(keypath));
-            }
-            out.pushKV("bip32_derivs", std::move(keypaths));
-        }
-
-        // Taproot internal key
-        if (!output.m_tap_internal_key.IsNull()) {
-            out.pushKV("taproot_internal_key", HexStr(output.m_tap_internal_key));
-        }
-
-        // Taproot tree
-        if (!output.m_tap_tree.empty()) {
-            UniValue tree(UniValue::VARR);
-            for (const auto& [depth, leaf_ver, script] : output.m_tap_tree) {
-                UniValue elem(UniValue::VOBJ);
-                elem.pushKV("depth", (int)depth);
-                elem.pushKV("leaf_ver", (int)leaf_ver);
-                elem.pushKV("script", HexStr(script));
-                tree.push_back(std::move(elem));
-            }
-            out.pushKV("taproot_tree", std::move(tree));
-        }
-
-        // Taproot bip32 keypaths
-        if (!output.m_tap_bip32_paths.empty()) {
-            UniValue keypaths(UniValue::VARR);
-            for (const auto& [xonly, leaf_origin] : output.m_tap_bip32_paths) {
-                const auto& [leaf_hashes, origin] = leaf_origin;
-                UniValue path_obj(UniValue::VOBJ);
-                path_obj.pushKV("pubkey", HexStr(xonly));
-                path_obj.pushKV("master_fingerprint", strprintf("%08x", ReadBE32(origin.fingerprint)));
-                path_obj.pushKV("path", WriteHDKeypath(origin.path));
-                UniValue leaf_hashes_arr(UniValue::VARR);
-                for (const auto& leaf_hash : leaf_hashes) {
-                    leaf_hashes_arr.push_back(HexStr(leaf_hash));
-                }
-                path_obj.pushKV("leaf_hashes", std::move(leaf_hashes_arr));
-                keypaths.push_back(std::move(path_obj));
-            }
-            out.pushKV("taproot_bip32_derivs", std::move(keypaths));
-        }
-
         // Proprietary
         if (!output.m_proprietary.empty()) {
             UniValue proprietary(UniValue::VARR);
@@ -1783,10 +1174,8 @@ static RPCHelpMan analyzepsqt()
                                 }},
                                 {RPCResult::Type::ARR, "signatures", /*optional=*/true, "",
                                 {
-                                    {RPCResult::Type::STR_HEX, "keyid", "Public key ID, hash160 of the public key, of a public key whose signature is missing"},
+                                    {RPCResult::Type::STR_HEX, "keyid", "Public key ID, hash160 of the public key, of a public key whose signature is missing; for a witness v2 (SLH-DSA) input, the SLH-DSA public key itself (its witness program)"},
                                 }},
-                                {RPCResult::Type::STR_HEX, "redeemscript", /*optional=*/true, "Hash160 of the redeem script that is missing"},
-                                {RPCResult::Type::STR_HEX, "witnessscript", /*optional=*/true, "SHA256 of the witness script that is missing"},
                             }},
                             {RPCResult::Type::STR, "next", /*optional=*/true, "Role of the next person that this input needs to go to"},
                         }},
@@ -1827,15 +1216,12 @@ static RPCHelpMan analyzepsqt()
             }
             missing.pushKV("pubkeys", std::move(missing_pubkeys_univ));
         }
-        if (!input.missing_redeem_script.IsNull()) {
-            missing.pushKV("redeemscript", HexStr(input.missing_redeem_script));
-        }
-        if (!input.missing_witness_script.IsNull()) {
-            missing.pushKV("witnessscript", HexStr(input.missing_witness_script));
-        }
-        if (!input.missing_sigs.empty()) {
+        if (!input.missing_sigs.empty() || !input.missing_slhdsa_sigs.empty()) {
             UniValue missing_sigs_univ(UniValue::VARR);
             for (const CKeyID& pubkey : input.missing_sigs) {
+                missing_sigs_univ.push_back(HexStr(pubkey));
+            }
+            for (const uint256& pubkey : input.missing_slhdsa_sigs) {
                 missing_sigs_univ.push_back(HexStr(pubkey));
             }
             missing.pushKV("signatures", std::move(missing_sigs_univ));
@@ -1874,7 +1260,7 @@ static RPCHelpMan descriptorprocesspsqt()
                              {"range", RPCArg::Type::RANGE, RPCArg::Default{1000}, "Up to what index HD chains should be explored (either end or [begin,end])"},
                         }},
                     }},
-                    {"sighashtype", RPCArg::Type::STR, RPCArg::Default{"DEFAULT for Taproot, ALL otherwise"}, "The signature hash type to sign with if not specified by the PSQT. Must be one of\n"
+                    {"sighashtype", RPCArg::Type::STR, RPCArg::Default{"DEFAULT for witness v2 (SLH-DSA), ALL otherwise"}, "The signature hash type to sign with if not specified by the PSQT. Must be one of\n"
             "       \"DEFAULT\"\n"
             "       \"ALL\"\n"
             "       \"NONE\"\n"
@@ -1882,7 +1268,6 @@ static RPCHelpMan descriptorprocesspsqt()
             "       \"ALL|ANYONECANPAY\"\n"
             "       \"NONE|ANYONECANPAY\"\n"
             "       \"SINGLE|ANYONECANPAY\""},
-                    {"bip32derivs", RPCArg::Type::BOOL, RPCArg::Default{true}, "Include BIP 32 derivation paths for public keys if we know them"},
                     {"finalize", RPCArg::Type::BOOL, RPCArg::Default{true}, "Also finalize inputs if possible"},
                 },
                 RPCResult{
@@ -1908,13 +1293,12 @@ static RPCHelpMan descriptorprocesspsqt()
     }
 
     int sighash_type = ParseSighashString(request.params[2]);
-    bool bip32derivs = request.params[3].isNull() ? true : request.params[3].get_bool();
-    bool finalize = request.params[4].isNull() ? true : request.params[4].get_bool();
+    bool finalize = request.params[3].isNull() ? true : request.params[3].get_bool();
 
     const PartiallySignedQuicksilverTransaction& psqtx = ProcessPSQT(
         request.params[0].get_str(),
         request.context,
-        HidingSigningProvider(&provider, /*hide_secret=*/false, !bip32derivs),
+        HidingSigningProvider(&provider, /*hide_secret=*/false, /*hide_origin=*/false),
         sighash_type,
         finalize);
 
@@ -1951,8 +1335,6 @@ void RegisterRawTransactionRPCCommands(CRPCTable& t)
         {"rawtransactions", &createrawtransaction},
         {"rawtransactions", &decoderawtransaction},
         {"rawtransactions", &decodescript},
-        {"rawtransactions", &combinerawtransaction},
-        {"rawtransactions", &signrawtransactionwithkey},
         {"rawtransactions", &decodepsqt},
         {"rawtransactions", &combinepsqt},
         {"rawtransactions", &finalizepsqt},

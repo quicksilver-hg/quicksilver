@@ -35,7 +35,8 @@
 enum class OutputType {
     BASE58 = 0,
     BECH32 = 1,
-    BECH32M = 2,
+    // 2 was BECH32M (Taproot), removed by F-726. Not reused: pre-F-726 vaults hold it in
+    // their active-ScriptPubKeyMan records, which the vault drops on load with their tr() descriptors.
     UNKNOWN = 3,
     SLHDSA = 4, //!< Witness v2: an SLH-DSA-SHA2-128s public key (F-724), bech32m-encoded
 };
@@ -43,7 +44,6 @@ enum class OutputType {
 static constexpr auto OUTPUT_TYPES = std::array{
     OutputType::BASE58,
     OutputType::BECH32,
-    OutputType::BECH32M,
     OutputType::SLHDSA,
 };
 

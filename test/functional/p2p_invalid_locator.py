@@ -17,7 +17,7 @@ class InvalidLocatorTest(QuicksilverTestFramework):
 
     def run_test(self):
         node = self.nodes[0]  # convenience reference to the node
-        self.generatetoaddress(node, 1, node.get_deterministic_priv_key().address)  # Get node out of IBD
+        self.generatetoaddress(node, 1, node.get_deterministic_payout_address())  # Get node out of IBD
 
         self.log.info('Test max locator size')
         block_count = node.getblockcount()

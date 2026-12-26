@@ -119,6 +119,11 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock()
 {
     const auto time_start{SteadyClock::now()};
 
+    // F-690: the caller names the coinbase output script; there is no placeholder.
+    if (m_options.coinbase_output_script.empty()) {
+        throw std::runtime_error(strprintf("%s: no coinbase output script", __func__));
+    }
+
     resetBlock();
 
     pblocktemplate.reset(new CBlockTemplate());
@@ -133,7 +138,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock()
     assert(pindexPrev != nullptr);
     nHeight = pindexPrev->nHeight + 1;
 
-    pblock->nVersion = m_chainstate.m_chainman.m_versionbitscache.ComputeBlockVersion(pindexPrev, chainparams.GetConsensus());
+    pblock->nVersion = BLOCK_VERSION;
     // -sandbox only: allow overriding block.nVersion with
     // -blockversion=N to test forking scenarios
     if (chainparams.MineBlocksOnDemand()) {

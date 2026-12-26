@@ -46,7 +46,7 @@ class MiningWaitsForPeerHeadersTest(QuicksilverTestFramework):
 
     def run_test(self):
         node0, node1 = self.nodes
-        addr = node0.get_deterministic_priv_key().address
+        addr = node0.get_deterministic_payout_address()
 
         self.log.info("A node behind the network does not mine on its stale tip")
         # node1 is the network: five blocks node0 has not seen.

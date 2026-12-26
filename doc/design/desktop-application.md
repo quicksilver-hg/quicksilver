@@ -364,13 +364,11 @@ guardrail inputs, and the acceptance checkbox. Once the form is complete,
 "Create agent allotment" asks to unlock an encrypted vault, imports the
 allotment's descriptor, records the user's acceptance, requested guardrails and
 funding address in the vault database, and clears the vault's backup-recorded
-state. Creating one is refused before the post-quantum fork. Each allotment's row
+state. Each allotment's row
 shows its funding state. An allotment can hand off to the normal transfer
 screen with its funding address and remaining requested amount prefilled; a
 partially funded allotment offers only the shortfall, and a fully funded one shows
-completion. An allotment made for the removed co-sign flow
-(`tr(V,multi_a(2,A,C))`) still loads; its row says so, offers no funding, bundle or
-receipts, and points to a coin-control send to take its coins back. Funding confirmation
+completion. Funding confirmation
 fails closed to zero when pre-consensus header state is not available for output
 enumeration. Once the address has the requested funding, the row can copy the
 agent's bundle, save the current funding outputs as receipts into the local

@@ -5,11 +5,13 @@
 
 #include <chainparams.h>
 #include <consensus/validation.h>
+#include <crypto/slhdsa/slhdsa.h>
 #include <key.h>
 #include <random.h>
 #include <script/sigcache.h>
 #include <script/sign.h>
 #include <script/signingprovider.h>
+#include <test/util/pq.h>
 #include <test/util/setup_common.h>
 #include <txrelaypool.h>
 #include <util/chaintype.h>
@@ -17,9 +19,9 @@
 
 #include <boost/test/unit_test.hpp>
 
-struct Dersig100Setup : public TestChain100Setup {
-    Dersig100Setup()
-        : TestChain100Setup{ChainType::SANDBOX, {.extra_args = {"-testactivationheight=dersig@102"}}}
+struct TxValidationCacheSetup : public TestChain100Setup {
+    explicit TxValidationCacheSetup(std::vector<const char*> extra_args = {})
+        : TestChain100Setup{ChainType::SANDBOX, {.extra_args = std::move(extra_args)}}
     {
         const_cast<Consensus::Params&>(Params().GetConsensus()).fTxPowNoCycle = true;
     }
@@ -31,6 +33,13 @@ struct Dersig100Setup : public TestChain100Setup {
     }
 };
 
+//! F-726: the historic (pre-fork) mainnet shapes, P2PKH and P2WPKH spends, validated with the post-quantum
+//! fork off.
+struct PreForkSetup : public TxValidationCacheSetup {
+    PreForkSetup()
+        : TxValidationCacheSetup{{"-testactivationheight=pqfork@never"}} {}
+};
+
 bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
                        const CCoinsViewCache& inputs, unsigned int flags, bool cacheSigStore,
                        bool cacheFullScriptStore, PrecomputedTransactionData& txdata,
@@ -39,13 +48,14 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
 
 BOOST_AUTO_TEST_SUITE(txvalidationcache_tests)
 
-BOOST_FIXTURE_TEST_CASE(tx_relaypool_block_doublespend, Dersig100Setup)
+BOOST_FIXTURE_TEST_CASE(tx_relaypool_block_doublespend, TxValidationCacheSetup)
 {
     // Make sure skipping validation of transactions that were
     // validated going into the memory pool does not allow
     // double-spends in blocks to pass validation when they should not.
 
-    CScript scriptPubKey = CScript() <<  ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    // F-726: the coinbases pay coinbasePQKey's witness v2 script from block 1 (D8).
+    const CScript scriptPubKey{pq_test::V2Script(coinbasePQKey)};
 
     const auto ToRelayPool = [this](const CMutableTransaction& tx) {
         LOCK(cs_main);
@@ -65,17 +75,15 @@ BOOST_FIXTURE_TEST_CASE(tx_relaypool_block_doublespend, Dersig100Setup)
         spends[i].vin[0].prevout.n = 0;
         spends[i].vout.resize(1);
         spends[i].vout[0].nValue = m_coinbase_txns[0]->vout[0].nValue;
-        // Distinct outputs make two distinct spends; P2PK is no longer relayed (F-677), so spend 0 pays P2WPKH.
-        spends[i].vout[0].scriptPubKey = GetScriptForDestination(WitnessV0KeyHash(coinbaseKey.GetPubKey()));
-        if (i == 1) spends[i].vout[0].scriptPubKey = GetScriptForDestination(PKHash(coinbaseKey.GetPubKey()));
+        // Distinct outputs make two distinct spends; from the fork every output is witness v2 (D8).
+        spends[i].vout[0].scriptPubKey = pq_test::V2Script(pq_test::MakePQKey(/*tweak=*/static_cast<unsigned char>(2 + i)));
 
-        // Sign:
-        std::vector<unsigned char> vchSig;
-        uint256 hash = SignatureHash(scriptPubKey, spends[i], 0, SIGHASH_ALL, 0, SigVersion::BASE);
-        BOOST_CHECK(coinbaseKey.Sign(hash, vchSig));
-        vchSig.push_back((unsigned char)SIGHASH_ALL);
-        spends[i].vin[0].scriptSig << vchSig;
+        // Prove over a placeholder witness of the signature's size, then sign with SLH-DSA: the
+        // signature commits the PoW tail (SIGHASH_DEFAULT, F-623).
+        spends[i].vin[0].scriptWitness.stack = {std::vector<unsigned char>(slhdsa::SIGNATURE_SIZE)};
         ProveTxPowAtTip(spends[i]);
+        const COutPoint prevout{m_coinbase_txns[0]->GetHash(), 0};
+        BOOST_REQUIRE_EQUAL(SignPQInputs(spends[i], {{prevout, Coin{m_coinbase_txns[0]->vout[0], /*nHeightIn=*/1, /*fCoinBaseIn=*/true}}}).size(), 1U);
     }
     BOOST_REQUIRE(spends[0].GetHash() != spends[1].GetHash());
 
@@ -152,13 +160,9 @@ static void ValidateCheckInputsForAllFlags(const CTransaction &tx, uint32_t fail
 
         // Filter out incompatible flag choices
         if ((test_flags & SCRIPT_VERIFY_CLEANSTACK)) {
-            // CLEANSTACK requires P2SH and WITNESS, see VerifyScript() in
+            // CLEANSTACK requires WITNESS, see VerifyScript() in
             // script/interpreter.cpp
-            test_flags |= SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS;
-        }
-        if ((test_flags & SCRIPT_VERIFY_WITNESS)) {
-            // WITNESS requires P2SH
-            test_flags |= SCRIPT_VERIFY_P2SH;
+            test_flags |= SCRIPT_VERIFY_WITNESS;
         }
         bool ret = CheckInputScripts(tx, state, &active_coins_tip, test_flags, true, add_to_cache, txdata, validation_cache, nullptr);
         // CheckInputScripts should succeed iff test_flags doesn't intersect with
@@ -182,161 +186,107 @@ static void ValidateCheckInputsForAllFlags(const CTransaction &tx, uint32_t fail
     }
 }
 
-BOOST_FIXTURE_TEST_CASE(checkinputs_test, Dersig100Setup)
+BOOST_FIXTURE_TEST_CASE(checkinputs_test, PreForkSetup)
 {
     // Test that passing CheckInputScripts with one set of script flags doesn't imply
     // that we would pass again with a different set of flags.
-    CScript p2pk_scriptPubKey = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
-    CScript p2sh_scriptPubKey = GetScriptForDestination(ScriptHash(p2pk_scriptPubKey));
+    //
+    // F-726: historic. Before the fork, mainnet holds only P2PKH, P2WPKH and OP_RETURN outputs, so
+    // this case runs with the fork off and is shrunk to those shapes. Its P2SH, bare CHECKLOCKTIMEVERIFY
+    // and bare CHECKSEQUENCEVERIFY sub-cases are deleted: those outputs are refused from the fork (D8)
+    // and never occur in mainnet history, and the plan removes P2SH and OP_CLTV/OP_CSV evaluation
+    // (Task 10). The non-DER signature is on a P2PKH spend. The pre-fork fixture coinbase pays P2PKH
+    // (P2PK is not a spendable output type, F-726).
     CScript p2pkh_scriptPubKey = GetScriptForDestination(PKHash(coinbaseKey.GetPubKey()));
     CScript p2wpkh_scriptPubKey = GetScriptForDestination(WitnessV0KeyHash(coinbaseKey.GetPubKey()));
+    BOOST_REQUIRE(m_coinbase_txns[0]->vout[0].scriptPubKey == p2pkh_scriptPubKey); // the pre-fork fixture coinbase
 
     FillableSigningProvider keystore;
     BOOST_CHECK(keystore.AddKey(coinbaseKey));
-    BOOST_CHECK(keystore.AddCScript(p2pk_scriptPubKey));
 
-    // flags to test: SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY, SCRIPT_VERIFY_CHECKSEQUENCE_VERIFY, SCRIPT_VERIFY_NULLDUMMY, uncompressed pubkey thing
-
-    // Create 2 outputs that match the three scripts above, spending the first
-    // coinbase tx.
+    // Fund a P2PKH output, a P2WPKH output and a P2PKH remainder from the first coinbase tx.
     CMutableTransaction spend_tx;
 
     spend_tx.version = 1;
     spend_tx.vin.resize(1);
     spend_tx.vin[0].prevout.hash = m_coinbase_txns[0]->GetHash();
     spend_tx.vin[0].prevout.n = 0;
-    spend_tx.vout.resize(5);
+    spend_tx.vout.resize(3);
     spend_tx.vout[0].nValue = 11*CENT;
-    spend_tx.vout[0].scriptPubKey = p2sh_scriptPubKey;
+    spend_tx.vout[0].scriptPubKey = p2pkh_scriptPubKey;
     spend_tx.vout[1].nValue = 11*CENT;
     spend_tx.vout[1].scriptPubKey = p2wpkh_scriptPubKey;
-    spend_tx.vout[2].nValue = 11*CENT;
-    spend_tx.vout[2].scriptPubKey = CScript() << OP_CHECKLOCKTIMEVERIFY << OP_DROP << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
-    spend_tx.vout[3].nValue = 11*CENT;
-    spend_tx.vout[3].scriptPubKey = CScript() << OP_CHECKSEQUENCEVERIFY << OP_DROP << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
-    spend_tx.vout[4].nValue = m_coinbase_txns[0]->vout[0].nValue - 44*CENT;
-    spend_tx.vout[4].scriptPubKey = p2pk_scriptPubKey;
+    spend_tx.vout[2].nValue = m_coinbase_txns[0]->vout[0].nValue - 22*CENT;
+    spend_tx.vout[2].scriptPubKey = p2pkh_scriptPubKey;
 
-    // Sign, with a non-DER signature
+    // Sign (DER)
     {
         std::vector<unsigned char> vchSig;
-        uint256 hash = SignatureHash(p2pk_scriptPubKey, spend_tx, 0, SIGHASH_ALL, 0, SigVersion::BASE);
+        uint256 hash = SignatureHash(p2pkh_scriptPubKey, spend_tx, 0, SIGHASH_ALL, 0, SigVersion::BASE);
         BOOST_CHECK(coinbaseKey.Sign(hash, vchSig));
-        vchSig.push_back((unsigned char) 0); // padding byte makes this non-DER
         vchSig.push_back((unsigned char)SIGHASH_ALL);
-        spend_tx.vin[0].scriptSig << vchSig;
+        spend_tx.vin[0].scriptSig << vchSig << ToByteVector(coinbaseKey.GetPubKey());
     }
     ProveTxPowAtTip(spend_tx);
 
+    CBlock block;
+    block = CreateAndProcessBlock({spend_tx}, p2pkh_scriptPubKey);
+    {
+        LOCK(cs_main);
+        BOOST_CHECK(m_node.chainman->ActiveChain().Tip()->GetBlockHash() == block.GetHash());
+    }
+
+    // Spend the P2PKH output with a non-DER signature.
+    CMutableTransaction non_der_tx;
+    non_der_tx.version = 1;
+    non_der_tx.vin.resize(1);
+    non_der_tx.vin[0].prevout.hash = spend_tx.GetHash();
+    non_der_tx.vin[0].prevout.n = 0;
+    non_der_tx.vout.resize(1);
+    non_der_tx.vout[0].nValue = 11*CENT;
+    non_der_tx.vout[0].scriptPubKey = p2pkh_scriptPubKey;
+    {
+        std::vector<unsigned char> vchSig;
+        uint256 hash = SignatureHash(p2pkh_scriptPubKey, non_der_tx, 0, SIGHASH_ALL, 0, SigVersion::BASE);
+        BOOST_CHECK(coinbaseKey.Sign(hash, vchSig));
+        vchSig.push_back((unsigned char) 0); // padding byte makes this non-DER
+        vchSig.push_back((unsigned char)SIGHASH_ALL);
+        non_der_tx.vin[0].scriptSig << vchSig << ToByteVector(coinbaseKey.GetPubKey());
+    }
+    ProveTxPowAtTip(non_der_tx);
+
     // Test that invalidity under a set of flags doesn't preclude validity
     // under other (eg consensus) flags.
-    // spend_tx is invalid according to DERSIG
+    // non_der_tx is invalid according to DERSIG
     {
         LOCK(cs_main);
 
         TxValidationState state;
-        PrecomputedTransactionData ptd_spend_tx;
+        PrecomputedTransactionData ptd_non_der_tx;
 
-        BOOST_CHECK(!CheckInputScripts(CTransaction(spend_tx), state, &m_node.chainman->ActiveChainstate().CoinsTip(), SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_DERSIG, true, true, ptd_spend_tx, m_node.chainman->m_validation_cache, nullptr));
+        BOOST_CHECK(!CheckInputScripts(CTransaction(non_der_tx), state, &m_node.chainman->ActiveChainstate().CoinsTip(), SCRIPT_VERIFY_DERSIG, true, true, ptd_non_der_tx, m_node.chainman->m_validation_cache, nullptr));
 
         // If we call again asking for scriptchecks (as happens in
         // ConnectBlock), we should add a script check object for this -- we're
         // not caching invalidity (if that changes, delete this test case).
         std::vector<CScriptCheck> scriptchecks;
-        BOOST_CHECK(CheckInputScripts(CTransaction(spend_tx), state, &m_node.chainman->ActiveChainstate().CoinsTip(), SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_DERSIG, true, true, ptd_spend_tx, m_node.chainman->m_validation_cache, &scriptchecks));
+        BOOST_CHECK(CheckInputScripts(CTransaction(non_der_tx), state, &m_node.chainman->ActiveChainstate().CoinsTip(), SCRIPT_VERIFY_DERSIG, true, true, ptd_non_der_tx, m_node.chainman->m_validation_cache, &scriptchecks));
         BOOST_CHECK_EQUAL(scriptchecks.size(), 1U);
 
         // Test that CheckInputScripts returns true iff DERSIG-enforcing flags are
         // not present.  Don't add these checks to the cache, so that we can
         // test later that block validation works fine in the absence of cached
         // successes.
-        ValidateCheckInputsForAllFlags(CTransaction(spend_tx), SCRIPT_VERIFY_DERSIG | SCRIPT_VERIFY_LOW_S | SCRIPT_VERIFY_STRICTENC, false, m_node.chainman->ActiveChainstate().CoinsTip(), m_node.chainman->m_validation_cache);
+        ValidateCheckInputsForAllFlags(CTransaction(non_der_tx), SCRIPT_VERIFY_DERSIG | SCRIPT_VERIFY_LOW_S | SCRIPT_VERIFY_STRICTENC, false, m_node.chainman->ActiveChainstate().CoinsTip(), m_node.chainman->m_validation_cache);
     }
 
-    // And if we produce a block with this tx, it should be valid (DERSIG not
-    // enabled yet), even though there's no cache entry.
-    CBlock block;
-
-    block = CreateAndProcessBlock({spend_tx}, p2pk_scriptPubKey);
+    // And a block with this tx is invalid: DERSIG applies to every block above genesis
+    // (F-726), and the block's script checks run with no cache entry to lean on.
+    const CBlock non_der_block{CreateAndProcessBlock({non_der_tx}, p2pkh_scriptPubKey, /*chainstate=*/nullptr, /*require_processed=*/false)};
     LOCK(cs_main);
     BOOST_CHECK(m_node.chainman->ActiveChain().Tip()->GetBlockHash() == block.GetHash());
     BOOST_CHECK(m_node.chainman->ActiveChainstate().CoinsTip().GetBestBlock() == block.GetHash());
-
-    // Test P2SH: construct a transaction that is valid without P2SH, and
-    // then test validity with P2SH.
-    {
-        CMutableTransaction invalid_under_p2sh_tx;
-        invalid_under_p2sh_tx.version = 1;
-        invalid_under_p2sh_tx.vin.resize(1);
-        invalid_under_p2sh_tx.vin[0].prevout.hash = spend_tx.GetHash();
-        invalid_under_p2sh_tx.vin[0].prevout.n = 0;
-        invalid_under_p2sh_tx.vout.resize(1);
-        invalid_under_p2sh_tx.vout[0].nValue = 11*CENT;
-        invalid_under_p2sh_tx.vout[0].scriptPubKey = p2pk_scriptPubKey;
-        std::vector<unsigned char> vchSig2(p2pk_scriptPubKey.begin(), p2pk_scriptPubKey.end());
-        invalid_under_p2sh_tx.vin[0].scriptSig << vchSig2;
-
-        ValidateCheckInputsForAllFlags(CTransaction(invalid_under_p2sh_tx), SCRIPT_VERIFY_P2SH, true, m_node.chainman->ActiveChainstate().CoinsTip(), m_node.chainman->m_validation_cache);
-    }
-
-    // Test CHECKLOCKTIMEVERIFY
-    {
-        CMutableTransaction invalid_with_cltv_tx;
-        invalid_with_cltv_tx.version = 1;
-        invalid_with_cltv_tx.nLockTime = 100;
-        invalid_with_cltv_tx.vin.resize(1);
-        invalid_with_cltv_tx.vin[0].prevout.hash = spend_tx.GetHash();
-        invalid_with_cltv_tx.vin[0].prevout.n = 2;
-        invalid_with_cltv_tx.vin[0].nSequence = 0;
-        invalid_with_cltv_tx.vout.resize(1);
-        invalid_with_cltv_tx.vout[0].nValue = 11*CENT;
-        invalid_with_cltv_tx.vout[0].scriptPubKey = p2pk_scriptPubKey;
-
-        // Sign
-        std::vector<unsigned char> vchSig;
-        uint256 hash = SignatureHash(spend_tx.vout[2].scriptPubKey, invalid_with_cltv_tx, 0, SIGHASH_ALL, 0, SigVersion::BASE);
-        BOOST_CHECK(coinbaseKey.Sign(hash, vchSig));
-        vchSig.push_back((unsigned char)SIGHASH_ALL);
-        invalid_with_cltv_tx.vin[0].scriptSig = CScript() << vchSig << 101;
-
-        ValidateCheckInputsForAllFlags(CTransaction(invalid_with_cltv_tx), SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY, true, m_node.chainman->ActiveChainstate().CoinsTip(), m_node.chainman->m_validation_cache);
-
-        // Make it valid, and check again
-        invalid_with_cltv_tx.vin[0].scriptSig = CScript() << vchSig << 100;
-        TxValidationState state;
-        PrecomputedTransactionData txdata;
-        BOOST_CHECK(CheckInputScripts(CTransaction(invalid_with_cltv_tx), state, m_node.chainman->ActiveChainstate().CoinsTip(), SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY, true, true, txdata, m_node.chainman->m_validation_cache, nullptr));
-    }
-
-    // TEST CHECKSEQUENCEVERIFY
-    {
-        CMutableTransaction invalid_with_csv_tx;
-        invalid_with_csv_tx.version = 2;
-        invalid_with_csv_tx.vin.resize(1);
-        invalid_with_csv_tx.vin[0].prevout.hash = spend_tx.GetHash();
-        invalid_with_csv_tx.vin[0].prevout.n = 3;
-        invalid_with_csv_tx.vin[0].nSequence = 100;
-        invalid_with_csv_tx.vout.resize(1);
-        invalid_with_csv_tx.vout[0].nValue = 11*CENT;
-        invalid_with_csv_tx.vout[0].scriptPubKey = p2pk_scriptPubKey;
-
-        // Sign
-        std::vector<unsigned char> vchSig;
-        uint256 hash = SignatureHash(spend_tx.vout[3].scriptPubKey, invalid_with_csv_tx, 0, SIGHASH_ALL, 0, SigVersion::BASE);
-        BOOST_CHECK(coinbaseKey.Sign(hash, vchSig));
-        vchSig.push_back((unsigned char)SIGHASH_ALL);
-        invalid_with_csv_tx.vin[0].scriptSig = CScript() << vchSig << 101;
-
-        ValidateCheckInputsForAllFlags(CTransaction(invalid_with_csv_tx), SCRIPT_VERIFY_CHECKSEQUENCEVERIFY, true, m_node.chainman->ActiveChainstate().CoinsTip(), m_node.chainman->m_validation_cache);
-
-        // Make it valid, and check again
-        invalid_with_csv_tx.vin[0].scriptSig = CScript() << vchSig << 100;
-        TxValidationState state;
-        PrecomputedTransactionData txdata;
-        BOOST_CHECK(CheckInputScripts(CTransaction(invalid_with_csv_tx), state, &m_node.chainman->ActiveChainstate().CoinsTip(), SCRIPT_VERIFY_CHECKSEQUENCEVERIFY, true, true, txdata, m_node.chainman->m_validation_cache, nullptr));
-    }
-
-    // TODO: add tests for remaining script flags
+    BOOST_CHECK(non_der_block.GetHash() != block.GetHash());
 
     // Test that passing CheckInputScripts with a valid witness doesn't imply success
     // for the same tx with a different witness.
@@ -348,7 +298,7 @@ BOOST_FIXTURE_TEST_CASE(checkinputs_test, Dersig100Setup)
         valid_with_witness_tx.vin[0].prevout.n = 1;
         valid_with_witness_tx.vout.resize(1);
         valid_with_witness_tx.vout[0].nValue = 11*CENT;
-        valid_with_witness_tx.vout[0].scriptPubKey = p2pk_scriptPubKey;
+        valid_with_witness_tx.vout[0].scriptPubKey = p2pkh_scriptPubKey;
 
         // Sign
         SignatureData sigdata;
@@ -360,7 +310,7 @@ BOOST_FIXTURE_TEST_CASE(checkinputs_test, Dersig100Setup)
 
         // ... except the secp256k1 sunset (F-724), even though it is now cached as valid under the others.
         {
-            const unsigned int flags{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS};
+            const unsigned int flags{SCRIPT_VERIFY_WITNESS};
             TxValidationState state;
             PrecomputedTransactionData txdata;
             BOOST_CHECK(CheckInputScripts(CTransaction(valid_with_witness_tx), state, &m_node.chainman->ActiveChainstate().CoinsTip(), flags, true, true, txdata, m_node.chainman->m_validation_cache, nullptr));
@@ -376,23 +326,24 @@ BOOST_FIXTURE_TEST_CASE(checkinputs_test, Dersig100Setup)
     }
 
     {
-        // Test a transaction with multiple inputs.
+        // Test a transaction with multiple inputs: a P2PKH input and a P2WPKH input.
         CMutableTransaction tx;
 
         tx.version = 1;
         tx.vin.resize(2);
         tx.vin[0].prevout.hash = spend_tx.GetHash();
-        tx.vin[0].prevout.n = 0;
+        tx.vin[0].prevout.n = 2;
         tx.vin[1].prevout.hash = spend_tx.GetHash();
         tx.vin[1].prevout.n = 1;
         tx.vout.resize(1);
-        tx.vout[0].nValue = 22*CENT;
-        tx.vout[0].scriptPubKey = p2pk_scriptPubKey;
+        tx.vout[0].nValue = spend_tx.vout[2].nValue + spend_tx.vout[1].nValue;
+        tx.vout[0].scriptPubKey = p2pkh_scriptPubKey;
 
         // Sign
         for (int i = 0; i < 2; ++i) {
+            const CTxOut& spent{spend_tx.vout[tx.vin[i].prevout.n]};
             SignatureData sigdata;
-            BOOST_CHECK(ProduceSignature(keystore, MutableTransactionSignatureCreator(tx, i, 11 * CENT, SIGHASH_ALL), spend_tx.vout[i].scriptPubKey, sigdata));
+            BOOST_CHECK(ProduceSignature(keystore, MutableTransactionSignatureCreator(tx, i, spent.nValue, SIGHASH_ALL), spent.scriptPubKey, sigdata));
             UpdateInput(tx.vin[i], sigdata);
         }
 
@@ -407,12 +358,12 @@ BOOST_FIXTURE_TEST_CASE(checkinputs_test, Dersig100Setup)
         TxValidationState state;
         PrecomputedTransactionData txdata;
         // This transaction is now invalid under segwit, because of the second input.
-        BOOST_CHECK(!CheckInputScripts(CTransaction(tx), state, &m_node.chainman->ActiveChainstate().CoinsTip(), SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS, true, true, txdata, m_node.chainman->m_validation_cache, nullptr));
+        BOOST_CHECK(!CheckInputScripts(CTransaction(tx), state, &m_node.chainman->ActiveChainstate().CoinsTip(), SCRIPT_VERIFY_WITNESS, true, true, txdata, m_node.chainman->m_validation_cache, nullptr));
 
         std::vector<CScriptCheck> scriptchecks;
         // Make sure this transaction was not cached (ie because the first
         // input was valid)
-        BOOST_CHECK(CheckInputScripts(CTransaction(tx), state, &m_node.chainman->ActiveChainstate().CoinsTip(), SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS, true, true, txdata, m_node.chainman->m_validation_cache, &scriptchecks));
+        BOOST_CHECK(CheckInputScripts(CTransaction(tx), state, &m_node.chainman->ActiveChainstate().CoinsTip(), SCRIPT_VERIFY_WITNESS, true, true, txdata, m_node.chainman->m_validation_cache, &scriptchecks));
         // Should get 2 script checks back -- caching is on a whole-transaction basis.
         BOOST_CHECK_EQUAL(scriptchecks.size(), 2U);
     }

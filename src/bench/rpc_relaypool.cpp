@@ -42,7 +42,8 @@ static void RpcRelayPool(benchmark::Bench& bench)
         CMutableTransaction tx = CMutableTransaction();
         tx.vin.resize(1);
         tx.vin[0].prevout = COutPoint(Txid::FromUint256(uint256::ONE), static_cast<uint32_t>(i));
-        coins.AddCoin(tx.vin[0].prevout, Coin{CTxOut{i, CScript() << OP_TRUE}, /*nHeightIn=*/1, /*fCoinBaseIn=*/false}, /*possible_overwrite=*/false);
+        // P2WPKH-shaped: the pool's consistency check refuses a spent output of another type (F-726).
+        coins.AddCoin(tx.vin[0].prevout, Coin{CTxOut{i, CScript() << OP_0 << std::vector<unsigned char>(20, 0x01)}, /*nHeightIn=*/1, /*fCoinBaseIn=*/false}, /*possible_overwrite=*/false);
         tx.vin[0].scriptSig = CScript() << OP_1;
         tx.vin[0].scriptWitness.stack.push_back({1});
         tx.vout.resize(1);

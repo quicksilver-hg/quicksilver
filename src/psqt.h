@@ -28,35 +28,15 @@ static constexpr uint8_t PSQT_GLOBAL_PROPRIETARY = 0xFC;
 // Input types
 static constexpr uint8_t PSQT_IN_NON_WITNESS_UTXO = 0x00;
 static constexpr uint8_t PSQT_IN_WITNESS_UTXO = 0x01;
-static constexpr uint8_t PSQT_IN_PARTIAL_SIG = 0x02;
 static constexpr uint8_t PSQT_IN_SIGHASH = 0x03;
-static constexpr uint8_t PSQT_IN_REDEEMSCRIPT = 0x04;
-static constexpr uint8_t PSQT_IN_WITNESSSCRIPT = 0x05;
-static constexpr uint8_t PSQT_IN_BIP32_DERIVATION = 0x06;
 static constexpr uint8_t PSQT_IN_SCRIPTSIG = 0x07;
 static constexpr uint8_t PSQT_IN_SCRIPTWITNESS = 0x08;
-static constexpr uint8_t PSQT_IN_RIPEMD160 = 0x0A;
-static constexpr uint8_t PSQT_IN_SHA256 = 0x0B;
-static constexpr uint8_t PSQT_IN_HASH160 = 0x0C;
-static constexpr uint8_t PSQT_IN_HASH256 = 0x0D;
-static constexpr uint8_t PSQT_IN_TAP_KEY_SIG = 0x13;
-static constexpr uint8_t PSQT_IN_TAP_SCRIPT_SIG = 0x14;
-static constexpr uint8_t PSQT_IN_TAP_LEAF_SCRIPT = 0x15;
-static constexpr uint8_t PSQT_IN_TAP_BIP32_DERIVATION = 0x16;
-static constexpr uint8_t PSQT_IN_TAP_INTERNAL_KEY = 0x17;
-static constexpr uint8_t PSQT_IN_TAP_MERKLE_ROOT = 0x18;
 //! F-724: the witness v2 (SLH-DSA) signature, with its hash-type byte if any. Quicksilver's own field:
 //! the signer that holds the key writes it, and the finalizer moves it into the witness.
 static constexpr uint8_t PSQT_IN_SLHDSA_SIG = 0x30;
 static constexpr uint8_t PSQT_IN_PROPRIETARY = 0xFC;
 
 // Output types
-static constexpr uint8_t PSQT_OUT_REDEEMSCRIPT = 0x00;
-static constexpr uint8_t PSQT_OUT_WITNESSSCRIPT = 0x01;
-static constexpr uint8_t PSQT_OUT_BIP32_DERIVATION = 0x02;
-static constexpr uint8_t PSQT_OUT_TAP_INTERNAL_KEY = 0x05;
-static constexpr uint8_t PSQT_OUT_TAP_TREE = 0x06;
-static constexpr uint8_t PSQT_OUT_TAP_BIP32_DERIVATION = 0x07;
 static constexpr uint8_t PSQT_OUT_PROPRIETARY = 0xFC;
 
 // The separator is 0x00. Reading this in means that the unserializer can interpret it
@@ -136,30 +116,6 @@ void DeserializeHDKeypath(Stream& s, KeyOriginInfo& hd_keypath)
     hd_keypath = DeserializeKeyOrigin(s, ReadCompactSize(s));
 }
 
-// Deserialize HD keypaths into a map
-template<typename Stream>
-void DeserializeHDKeypaths(Stream& s, const std::vector<unsigned char>& key, std::map<CPubKey, KeyOriginInfo>& hd_keypaths)
-{
-    // Make sure that the key is the size of pubkey + 1
-    if (key.size() != CPubKey::SIZE + 1 && key.size() != CPubKey::COMPRESSED_SIZE + 1) {
-        throw std::ios_base::failure("Size of key was not the expected size for the type BIP32 keypath");
-    }
-    // Read in the pubkey from key
-    CPubKey pubkey(key.begin() + 1, key.end());
-    if (!pubkey.IsFullyValid()) {
-       throw std::ios_base::failure("Invalid pubkey");
-    }
-    if (hd_keypaths.count(pubkey) > 0) {
-        throw std::ios_base::failure("Duplicate Key, pubkey derivation path already provided");
-    }
-
-    KeyOriginInfo keypath;
-    DeserializeHDKeypath(s, keypath);
-
-    // Add to map
-    hd_keypaths.emplace(pubkey, std::move(keypath));
-}
-
 // Serialize a KeyOriginInfo to a stream
 template<typename Stream>
 void SerializeKeyOrigin(Stream& s, KeyOriginInfo hd_keypath)
@@ -178,42 +134,13 @@ void SerializeHDKeypath(Stream& s, KeyOriginInfo hd_keypath)
     SerializeKeyOrigin(s, hd_keypath);
 }
 
-// Serialize HD keypaths to a stream from a map
-template<typename Stream>
-void SerializeHDKeypaths(Stream& s, const std::map<CPubKey, KeyOriginInfo>& hd_keypaths, CompactSizeWriter type)
-{
-    for (const auto& keypath_pair : hd_keypaths) {
-        if (!keypath_pair.first.IsValid()) {
-            throw std::ios_base::failure("Invalid CPubKey being serialized");
-        }
-        SerializeToVector(s, type, Span{keypath_pair.first});
-        SerializeHDKeypath(s, keypath_pair.second);
-    }
-}
-
 /** A structure for PSQTs which contain per-input information */
 struct PSQTInput
 {
     CTransactionRef non_witness_utxo;
     CTxOut witness_utxo;
-    CScript redeem_script;
-    CScript witness_script;
     CScript final_script_sig;
     CScriptWitness final_script_witness;
-    std::map<CPubKey, KeyOriginInfo> hd_keypaths;
-    std::map<CKeyID, SigPair> partial_sigs;
-    std::map<uint160, std::vector<unsigned char>> ripemd160_preimages;
-    std::map<uint256, std::vector<unsigned char>> sha256_preimages;
-    std::map<uint160, std::vector<unsigned char>> hash160_preimages;
-    std::map<uint256, std::vector<unsigned char>> hash256_preimages;
-
-    // Taproot fields
-    std::vector<unsigned char> m_tap_key_sig;
-    std::map<std::pair<XOnlyPubKey, uint256>, std::vector<unsigned char>> m_tap_script_sigs;
-    std::map<std::pair<std::vector<unsigned char>, int>, std::set<std::vector<unsigned char>, ShortestVectorFirstComparator>> m_tap_scripts;
-    std::map<XOnlyPubKey, std::pair<std::set<uint256>, KeyOriginInfo>> m_tap_bip32_paths;
-    XOnlyPubKey m_tap_internal_key;
-    uint256 m_tap_merkle_root;
 
     //! Witness v2 (SLH-DSA) signature (F-724)
     std::vector<unsigned char> m_slhdsa_sig;
@@ -241,108 +168,16 @@ struct PSQTInput
         }
 
         if (final_script_sig.empty() && final_script_witness.IsNull()) {
-            // Write any partial signatures
-            for (const auto& sig_pair : partial_sigs) {
-                SerializeToVector(s, CompactSizeWriter(PSQT_IN_PARTIAL_SIG), Span{sig_pair.second.first});
-                s << sig_pair.second.second;
-            }
-
             // Write the sighash type
             if (sighash_type != std::nullopt) {
                 SerializeToVector(s, CompactSizeWriter(PSQT_IN_SIGHASH));
                 SerializeToVector(s, *sighash_type);
             }
 
-            // Write the redeem script
-            if (!redeem_script.empty()) {
-                SerializeToVector(s, CompactSizeWriter(PSQT_IN_REDEEMSCRIPT));
-                s << redeem_script;
-            }
-
-            // Write the witness script
-            if (!witness_script.empty()) {
-                SerializeToVector(s, CompactSizeWriter(PSQT_IN_WITNESSSCRIPT));
-                s << witness_script;
-            }
-
-            // Write any hd keypaths
-            SerializeHDKeypaths(s, hd_keypaths, CompactSizeWriter(PSQT_IN_BIP32_DERIVATION));
-
-            // Write any ripemd160 preimage
-            for (const auto& [hash, preimage] : ripemd160_preimages) {
-                SerializeToVector(s, CompactSizeWriter(PSQT_IN_RIPEMD160), Span{hash});
-                s << preimage;
-            }
-
-            // Write any sha256 preimage
-            for (const auto& [hash, preimage] : sha256_preimages) {
-                SerializeToVector(s, CompactSizeWriter(PSQT_IN_SHA256), Span{hash});
-                s << preimage;
-            }
-
-            // Write any hash160 preimage
-            for (const auto& [hash, preimage] : hash160_preimages) {
-                SerializeToVector(s, CompactSizeWriter(PSQT_IN_HASH160), Span{hash});
-                s << preimage;
-            }
-
-            // Write any hash256 preimage
-            for (const auto& [hash, preimage] : hash256_preimages) {
-                SerializeToVector(s, CompactSizeWriter(PSQT_IN_HASH256), Span{hash});
-                s << preimage;
-            }
-
-            // Write taproot key sig
-            if (!m_tap_key_sig.empty()) {
-                SerializeToVector(s, PSQT_IN_TAP_KEY_SIG);
-                s << m_tap_key_sig;
-            }
-
             // Write the witness v2 (SLH-DSA) signature
             if (!m_slhdsa_sig.empty()) {
                 SerializeToVector(s, PSQT_IN_SLHDSA_SIG);
                 s << m_slhdsa_sig;
-            }
-
-            // Write taproot script sigs
-            for (const auto& [pubkey_leaf, sig] : m_tap_script_sigs) {
-                const auto& [xonly, leaf_hash] = pubkey_leaf;
-                SerializeToVector(s, PSQT_IN_TAP_SCRIPT_SIG, xonly, leaf_hash);
-                s << sig;
-            }
-
-            // Write taproot leaf scripts
-            for (const auto& [leaf, control_blocks] : m_tap_scripts) {
-                const auto& [script, leaf_ver] = leaf;
-                for (const auto& control_block : control_blocks) {
-                    SerializeToVector(s, PSQT_IN_TAP_LEAF_SCRIPT, Span{control_block});
-                    std::vector<unsigned char> value_v(script.begin(), script.end());
-                    value_v.push_back((uint8_t)leaf_ver);
-                    s << value_v;
-                }
-            }
-
-            // Write taproot bip32 keypaths
-            for (const auto& [xonly, leaf_origin] : m_tap_bip32_paths) {
-                const auto& [leaf_hashes, origin] = leaf_origin;
-                SerializeToVector(s, PSQT_IN_TAP_BIP32_DERIVATION, xonly);
-                std::vector<unsigned char> value;
-                VectorWriter s_value{value, 0};
-                s_value << leaf_hashes;
-                SerializeKeyOrigin(s_value, origin);
-                s << value;
-            }
-
-            // Write taproot internal key
-            if (!m_tap_internal_key.IsNull()) {
-                SerializeToVector(s, PSQT_IN_TAP_INTERNAL_KEY);
-                s << ToByteVector(m_tap_internal_key);
-            }
-
-            // Write taproot merkle root
-            if (!m_tap_merkle_root.IsNull()) {
-                SerializeToVector(s, PSQT_IN_TAP_MERKLE_ROOT);
-                SerializeToVector(s, m_tap_merkle_root);
             }
         }
 
@@ -417,29 +252,6 @@ struct PSQTInput
                     }
                     UnserializeFromVector(s, witness_utxo);
                     break;
-                case PSQT_IN_PARTIAL_SIG:
-                {
-                    // Make sure that the key is the size of pubkey + 1
-                    if (key.size() != CPubKey::SIZE + 1 && key.size() != CPubKey::COMPRESSED_SIZE + 1) {
-                        throw std::ios_base::failure("Size of key was not the expected size for the type partial signature pubkey");
-                    }
-                    // Read in the pubkey from key
-                    CPubKey pubkey(key.begin() + 1, key.end());
-                    if (!pubkey.IsFullyValid()) {
-                       throw std::ios_base::failure("Invalid pubkey");
-                    }
-                    if (partial_sigs.count(pubkey.GetID()) > 0) {
-                        throw std::ios_base::failure("Duplicate Key, input partial signature for pubkey already provided");
-                    }
-
-                    // Read in the signature from value
-                    std::vector<unsigned char> sig;
-                    s >> sig;
-
-                    // Add to list
-                    partial_sigs.emplace(pubkey.GetID(), SigPair(pubkey, std::move(sig)));
-                    break;
-                }
                 case PSQT_IN_SIGHASH:
                     if (!key_lookup.emplace(key).second) {
                         throw std::ios_base::failure("Duplicate Key, input sighash type already provided");
@@ -450,31 +262,6 @@ struct PSQTInput
                     UnserializeFromVector(s, sighash);
                     sighash_type = sighash;
                     break;
-                case PSQT_IN_REDEEMSCRIPT:
-                {
-                    if (!key_lookup.emplace(key).second) {
-                        throw std::ios_base::failure("Duplicate Key, input redeemScript already provided");
-                    } else if (key.size() != 1) {
-                        throw std::ios_base::failure("Input redeemScript key is more than one byte type");
-                    }
-                    s >> redeem_script;
-                    break;
-                }
-                case PSQT_IN_WITNESSSCRIPT:
-                {
-                    if (!key_lookup.emplace(key).second) {
-                        throw std::ios_base::failure("Duplicate Key, input witnessScript already provided");
-                    } else if (key.size() != 1) {
-                        throw std::ios_base::failure("Input witnessScript key is more than one byte type");
-                    }
-                    s >> witness_script;
-                    break;
-                }
-                case PSQT_IN_BIP32_DERIVATION:
-                {
-                    DeserializeHDKeypaths(s, key, hd_keypaths);
-                    break;
-                }
                 case PSQT_IN_SCRIPTSIG:
                 {
                     if (!key_lookup.emplace(key).second) {
@@ -495,105 +282,6 @@ struct PSQTInput
                     UnserializeFromVector(s, final_script_witness.stack);
                     break;
                 }
-                case PSQT_IN_RIPEMD160:
-                {
-                    // Make sure that the key is the size of a ripemd160 hash + 1
-                    if (key.size() != CRIPEMD160::OUTPUT_SIZE + 1) {
-                        throw std::ios_base::failure("Size of key was not the expected size for the type ripemd160 preimage");
-                    }
-                    // Read in the hash from key
-                    std::vector<unsigned char> hash_vec(key.begin() + 1, key.end());
-                    uint160 hash(hash_vec);
-                    if (ripemd160_preimages.count(hash) > 0) {
-                        throw std::ios_base::failure("Duplicate Key, input ripemd160 preimage already provided");
-                    }
-
-                    // Read in the preimage from value
-                    std::vector<unsigned char> preimage;
-                    s >> preimage;
-
-                    // Add to preimages list
-                    ripemd160_preimages.emplace(hash, std::move(preimage));
-                    break;
-                }
-                case PSQT_IN_SHA256:
-                {
-                    // Make sure that the key is the size of a sha256 hash + 1
-                    if (key.size() != CSHA256::OUTPUT_SIZE + 1) {
-                        throw std::ios_base::failure("Size of key was not the expected size for the type sha256 preimage");
-                    }
-                    // Read in the hash from key
-                    std::vector<unsigned char> hash_vec(key.begin() + 1, key.end());
-                    uint256 hash(hash_vec);
-                    if (sha256_preimages.count(hash) > 0) {
-                        throw std::ios_base::failure("Duplicate Key, input sha256 preimage already provided");
-                    }
-
-                    // Read in the preimage from value
-                    std::vector<unsigned char> preimage;
-                    s >> preimage;
-
-                    // Add to preimages list
-                    sha256_preimages.emplace(hash, std::move(preimage));
-                    break;
-                }
-                case PSQT_IN_HASH160:
-                {
-                    // Make sure that the key is the size of a hash160 hash + 1
-                    if (key.size() != CHash160::OUTPUT_SIZE + 1) {
-                        throw std::ios_base::failure("Size of key was not the expected size for the type hash160 preimage");
-                    }
-                    // Read in the hash from key
-                    std::vector<unsigned char> hash_vec(key.begin() + 1, key.end());
-                    uint160 hash(hash_vec);
-                    if (hash160_preimages.count(hash) > 0) {
-                        throw std::ios_base::failure("Duplicate Key, input hash160 preimage already provided");
-                    }
-
-                    // Read in the preimage from value
-                    std::vector<unsigned char> preimage;
-                    s >> preimage;
-
-                    // Add to preimages list
-                    hash160_preimages.emplace(hash, std::move(preimage));
-                    break;
-                }
-                case PSQT_IN_HASH256:
-                {
-                    // Make sure that the key is the size of a hash256 hash + 1
-                    if (key.size() != CHash256::OUTPUT_SIZE + 1) {
-                        throw std::ios_base::failure("Size of key was not the expected size for the type hash256 preimage");
-                    }
-                    // Read in the hash from key
-                    std::vector<unsigned char> hash_vec(key.begin() + 1, key.end());
-                    uint256 hash(hash_vec);
-                    if (hash256_preimages.count(hash) > 0) {
-                        throw std::ios_base::failure("Duplicate Key, input hash256 preimage already provided");
-                    }
-
-                    // Read in the preimage from value
-                    std::vector<unsigned char> preimage;
-                    s >> preimage;
-
-                    // Add to preimages list
-                    hash256_preimages.emplace(hash, std::move(preimage));
-                    break;
-                }
-                case PSQT_IN_TAP_KEY_SIG:
-                {
-                    if (!key_lookup.emplace(key).second) {
-                        throw std::ios_base::failure("Duplicate Key, input Taproot key signature already provided");
-                    } else if (key.size() != 1) {
-                        throw std::ios_base::failure("Input Taproot key signature key is more than one byte type");
-                    }
-                    s >> m_tap_key_sig;
-                    if (m_tap_key_sig.size() < 64) {
-                        throw std::ios_base::failure("Input Taproot key path signature is shorter than 64 bytes");
-                    } else if (m_tap_key_sig.size() > 65) {
-                        throw std::ios_base::failure("Input Taproot key path signature is longer than 65 bytes");
-                    }
-                    break;
-                }
                 case PSQT_IN_SLHDSA_SIG:
                 {
                     if (!key_lookup.emplace(key).second) {
@@ -605,91 +293,6 @@ struct PSQTInput
                     if (m_slhdsa_sig.size() != SLHDSA_SIGNATURE_SIZE && m_slhdsa_sig.size() != SLHDSA_SIGNATURE_SIZE + 1) {
                         throw std::ios_base::failure("Input SLH-DSA signature is neither 7856 nor 7857 bytes");
                     }
-                    break;
-                }
-                case PSQT_IN_TAP_SCRIPT_SIG:
-                {
-                    if (!key_lookup.emplace(key).second) {
-                        throw std::ios_base::failure("Duplicate Key, input Taproot script signature already provided");
-                    } else if (key.size() != 65) {
-                        throw std::ios_base::failure("Input Taproot script signature key is not 65 bytes");
-                    }
-                    SpanReader s_key{Span{key}.subspan(1)};
-                    XOnlyPubKey xonly;
-                    uint256 hash;
-                    s_key >> xonly;
-                    s_key >> hash;
-                    std::vector<unsigned char> sig;
-                    s >> sig;
-                    if (sig.size() < 64) {
-                        throw std::ios_base::failure("Input Taproot script path signature is shorter than 64 bytes");
-                    } else if (sig.size() > 65) {
-                        throw std::ios_base::failure("Input Taproot script path signature is longer than 65 bytes");
-                    }
-                    m_tap_script_sigs.emplace(std::make_pair(xonly, hash), sig);
-                    break;
-                }
-                case PSQT_IN_TAP_LEAF_SCRIPT:
-                {
-                    if (!key_lookup.emplace(key).second) {
-                        throw std::ios_base::failure("Duplicate Key, input Taproot leaf script already provided");
-                    } else if (key.size() < 34) {
-                        throw std::ios_base::failure("Taproot leaf script key is not at least 34 bytes");
-                    } else if ((key.size() - 2) % 32 != 0) {
-                        throw std::ios_base::failure("Input Taproot leaf script key's control block size is not valid");
-                    }
-                    std::vector<unsigned char> script_v;
-                    s >> script_v;
-                    if (script_v.empty()) {
-                        throw std::ios_base::failure("Input Taproot leaf script must be at least 1 byte");
-                    }
-                    uint8_t leaf_ver = script_v.back();
-                    script_v.pop_back();
-                    const auto leaf_script = std::make_pair(script_v, (int)leaf_ver);
-                    m_tap_scripts[leaf_script].insert(std::vector<unsigned char>(key.begin() + 1, key.end()));
-                    break;
-                }
-                case PSQT_IN_TAP_BIP32_DERIVATION:
-                {
-                    if (!key_lookup.emplace(key).second) {
-                        throw std::ios_base::failure("Duplicate Key, input Taproot BIP32 keypath already provided");
-                    } else if (key.size() != 33) {
-                        throw std::ios_base::failure("Input Taproot BIP32 keypath key is not at 33 bytes");
-                    }
-                    SpanReader s_key{Span{key}.subspan(1)};
-                    XOnlyPubKey xonly;
-                    s_key >> xonly;
-                    std::set<uint256> leaf_hashes;
-                    uint64_t value_len = ReadCompactSize(s);
-                    size_t before_hashes = s.size();
-                    s >> leaf_hashes;
-                    size_t after_hashes = s.size();
-                    size_t hashes_len = before_hashes - after_hashes;
-                    if (hashes_len > value_len) {
-                        throw std::ios_base::failure("Input Taproot BIP32 keypath has an invalid length");
-                    }
-                    size_t origin_len = value_len - hashes_len;
-                    m_tap_bip32_paths.emplace(xonly, std::make_pair(leaf_hashes, DeserializeKeyOrigin(s, origin_len)));
-                    break;
-                }
-                case PSQT_IN_TAP_INTERNAL_KEY:
-                {
-                    if (!key_lookup.emplace(key).second) {
-                        throw std::ios_base::failure("Duplicate Key, input Taproot internal key already provided");
-                    } else if (key.size() != 1) {
-                        throw std::ios_base::failure("Input Taproot internal key key is more than one byte type");
-                    }
-                    UnserializeFromVector(s, m_tap_internal_key);
-                    break;
-                }
-                case PSQT_IN_TAP_MERKLE_ROOT:
-                {
-                    if (!key_lookup.emplace(key).second) {
-                        throw std::ios_base::failure("Duplicate Key, input Taproot merkle root already provided");
-                    } else if (key.size() != 1) {
-                        throw std::ios_base::failure("Input Taproot merkle root key is more than one byte type");
-                    }
-                    UnserializeFromVector(s, m_tap_merkle_root);
                     break;
                 }
                 case PSQT_IN_PROPRIETARY:
@@ -733,72 +336,19 @@ struct PSQTInput
 /** A structure for PSQTs which contains per output information */
 struct PSQTOutput
 {
-    CScript redeem_script;
-    CScript witness_script;
-    std::map<CPubKey, KeyOriginInfo> hd_keypaths;
-    XOnlyPubKey m_tap_internal_key;
-    std::vector<std::tuple<uint8_t, uint8_t, std::vector<unsigned char>>> m_tap_tree;
-    std::map<XOnlyPubKey, std::pair<std::set<uint256>, KeyOriginInfo>> m_tap_bip32_paths;
     std::map<std::vector<unsigned char>, std::vector<unsigned char>> unknown;
     std::set<PSQTProprietary> m_proprietary;
 
     bool IsNull() const;
-    void FillSignatureData(SignatureData& sigdata) const;
-    void FromSignatureData(const SignatureData& sigdata);
     void Merge(const PSQTOutput& output);
     PSQTOutput() = default;
 
     template <typename Stream>
     inline void Serialize(Stream& s) const {
-        // Write the redeem script
-        if (!redeem_script.empty()) {
-            SerializeToVector(s, CompactSizeWriter(PSQT_OUT_REDEEMSCRIPT));
-            s << redeem_script;
-        }
-
-        // Write the witness script
-        if (!witness_script.empty()) {
-            SerializeToVector(s, CompactSizeWriter(PSQT_OUT_WITNESSSCRIPT));
-            s << witness_script;
-        }
-
-        // Write any hd keypaths
-        SerializeHDKeypaths(s, hd_keypaths, CompactSizeWriter(PSQT_OUT_BIP32_DERIVATION));
-
         // Write proprietary things
         for (const auto& entry : m_proprietary) {
             s << entry.key;
             s << entry.value;
-        }
-
-        // Write taproot internal key
-        if (!m_tap_internal_key.IsNull()) {
-            SerializeToVector(s, PSQT_OUT_TAP_INTERNAL_KEY);
-            s << ToByteVector(m_tap_internal_key);
-        }
-
-        // Write taproot tree
-        if (!m_tap_tree.empty()) {
-            SerializeToVector(s, PSQT_OUT_TAP_TREE);
-            std::vector<unsigned char> value;
-            VectorWriter s_value{value, 0};
-            for (const auto& [depth, leaf_ver, script] : m_tap_tree) {
-                s_value << depth;
-                s_value << leaf_ver;
-                s_value << script;
-            }
-            s << value;
-        }
-
-        // Write taproot bip32 keypaths
-        for (const auto& [xonly, leaf] : m_tap_bip32_paths) {
-            const auto& [leaf_hashes, origin] = leaf;
-            SerializeToVector(s, PSQT_OUT_TAP_BIP32_DERIVATION, xonly);
-            std::vector<unsigned char> value;
-            VectorWriter s_value{value, 0};
-            s_value << leaf_hashes;
-            SerializeKeyOrigin(s_value, origin);
-            s << value;
         }
 
         // Write unknown things
@@ -813,9 +363,6 @@ struct PSQTOutput
 
     template <typename Stream>
     inline void Unserialize(Stream& s) {
-        // Used for duplicate key detection
-        std::set<std::vector<unsigned char>> key_lookup;
-
         // Read loop
         bool found_sep = false;
         while(!s.empty()) {
@@ -836,97 +383,6 @@ struct PSQTOutput
 
             // Do stuff based on type
             switch(type) {
-                case PSQT_OUT_REDEEMSCRIPT:
-                {
-                    if (!key_lookup.emplace(key).second) {
-                        throw std::ios_base::failure("Duplicate Key, output redeemScript already provided");
-                    } else if (key.size() != 1) {
-                        throw std::ios_base::failure("Output redeemScript key is more than one byte type");
-                    }
-                    s >> redeem_script;
-                    break;
-                }
-                case PSQT_OUT_WITNESSSCRIPT:
-                {
-                    if (!key_lookup.emplace(key).second) {
-                        throw std::ios_base::failure("Duplicate Key, output witnessScript already provided");
-                    } else if (key.size() != 1) {
-                        throw std::ios_base::failure("Output witnessScript key is more than one byte type");
-                    }
-                    s >> witness_script;
-                    break;
-                }
-                case PSQT_OUT_BIP32_DERIVATION:
-                {
-                    DeserializeHDKeypaths(s, key, hd_keypaths);
-                    break;
-                }
-                case PSQT_OUT_TAP_INTERNAL_KEY:
-                {
-                    if (!key_lookup.emplace(key).second) {
-                        throw std::ios_base::failure("Duplicate Key, output Taproot internal key already provided");
-                    } else if (key.size() != 1) {
-                        throw std::ios_base::failure("Output Taproot internal key key is more than one byte type");
-                    }
-                    UnserializeFromVector(s, m_tap_internal_key);
-                    break;
-                }
-                case PSQT_OUT_TAP_TREE:
-                {
-                    if (!key_lookup.emplace(key).second) {
-                        throw std::ios_base::failure("Duplicate Key, output Taproot tree already provided");
-                    } else if (key.size() != 1) {
-                        throw std::ios_base::failure("Output Taproot tree key is more than one byte type");
-                    }
-                    std::vector<unsigned char> tree_v;
-                    s >> tree_v;
-                    SpanReader s_tree{tree_v};
-                    if (s_tree.empty()) {
-                        throw std::ios_base::failure("Output Taproot tree must not be empty");
-                    }
-                    TaprootBuilder builder;
-                    while (!s_tree.empty()) {
-                        uint8_t depth;
-                        uint8_t leaf_ver;
-                        std::vector<unsigned char> script;
-                        s_tree >> depth;
-                        s_tree >> leaf_ver;
-                        s_tree >> script;
-                        if (depth > TAPROOT_CONTROL_MAX_NODE_COUNT) {
-                            throw std::ios_base::failure("Output Taproot tree has as leaf greater than Taproot maximum depth");
-                        }
-                        if ((leaf_ver & ~TAPROOT_LEAF_MASK) != 0) {
-                            throw std::ios_base::failure("Output Taproot tree has a leaf with an invalid leaf version");
-                        }
-                        m_tap_tree.emplace_back(depth, leaf_ver, script);
-                        builder.Add((int)depth, script, (int)leaf_ver, /*track=*/true);
-                    }
-                    if (!builder.IsComplete()) {
-                        throw std::ios_base::failure("Output Taproot tree is malformed");
-                    }
-                    break;
-                }
-                case PSQT_OUT_TAP_BIP32_DERIVATION:
-                {
-                    if (!key_lookup.emplace(key).second) {
-                        throw std::ios_base::failure("Duplicate Key, output Taproot BIP32 keypath already provided");
-                    } else if (key.size() != 33) {
-                        throw std::ios_base::failure("Output Taproot BIP32 keypath key is not at 33 bytes");
-                    }
-                    XOnlyPubKey xonly(uint256(Span<uint8_t>(key).last(32)));
-                    std::set<uint256> leaf_hashes;
-                    uint64_t value_len = ReadCompactSize(s);
-                    size_t before_hashes = s.size();
-                    s >> leaf_hashes;
-                    size_t after_hashes = s.size();
-                    size_t hashes_len = before_hashes - after_hashes;
-                    if (hashes_len > value_len) {
-                        throw std::ios_base::failure("Output Taproot BIP32 keypath has an invalid length");
-                    }
-                    size_t origin_len = value_len - hashes_len;
-                    m_tap_bip32_paths.emplace(xonly, std::make_pair(leaf_hashes, DeserializeKeyOrigin(s, origin_len)));
-                    break;
-                }
                 case PSQT_OUT_PROPRIETARY:
                 {
                     PSQTProprietary this_prop;
@@ -1263,12 +719,6 @@ void RemoveUnnecessaryTransactions(PartiallySignedQuicksilverTransaction& psqtx,
 
 /** Counts the unsigned inputs of a PSQT. */
 size_t CountPSQTUnsignedInputs(const PartiallySignedQuicksilverTransaction& psqt);
-
-/** Updates a PSQTOutput with information from provider.
- *
- * This fills in the redeem_script, witness_script, and hd_keypaths where possible.
- */
-void UpdatePSQTOutput(const SigningProvider& provider, PartiallySignedQuicksilverTransaction& psqt, int index);
 
 /**
  * Finalizes a PSQT if possible, combining partial signatures.

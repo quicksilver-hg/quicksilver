@@ -41,7 +41,6 @@ public:
 
     bool IsRange() const override { return false; }
     bool IsSolvable() const override { return false; }
-    bool IsSingleType() const override { return true; }
     bool ToPrivateString(const SigningProvider& provider, std::string& out) const override { return false; }
     bool ToNormalizedString(const SigningProvider& provider, std::string& out, const DescriptorCache* cache = nullptr) const override { return false; }
     bool Expand(int pos, const SigningProvider& provider, std::vector<CScript>& output_scripts, FlatSigningProvider& out, DescriptorCache* write_cache = nullptr) const override { return false; };
@@ -130,7 +129,7 @@ BOOST_FIXTURE_TEST_CASE(vault_load_rejects_an_unknown_address_type, TestingSetup
             LOCK(vault.cs_vault);
             vault.SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
             vault.SetupDescriptorScriptPubKeyMans();
-            ScriptPubKeyMan* spkm{vault.GetScriptPubKeyMan(OutputType::BECH32, /*internal=*/false)};
+            ScriptPubKeyMan* spkm{vault.GetScriptPubKeyMan(OutputType::SLHDSA, /*internal=*/false)};
             BOOST_REQUIRE(spkm);
             spkm_id = spkm->GetID();
         }
@@ -162,7 +161,7 @@ BOOST_FIXTURE_TEST_CASE(vault_load_rejects_a_short_xpub_cache_record, TestingSet
         LOCK(vault.cs_vault);
         vault.SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
         vault.SetupDescriptorScriptPubKeyMans();
-        ScriptPubKeyMan* spkm{vault.GetScriptPubKeyMan(OutputType::BECH32, /*internal=*/false)};
+        ScriptPubKeyMan* spkm{vault.GetScriptPubKeyMan(OutputType::SLHDSA, /*internal=*/false)};
         BOOST_REQUIRE(spkm);
         spkm_id = spkm->GetID();
         base_records = GetMockableDatabase(vault).m_records;

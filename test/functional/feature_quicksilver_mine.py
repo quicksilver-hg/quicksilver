@@ -27,12 +27,12 @@ class QuicksilverMineTest(QuicksilverTestFramework):
     def run_test(self):
         node = self.nodes[0]
         node.createvault(vault_name="mine")
-        addr = node.getnewaddress(address_type="bech32")
+        addr = node.getnewaddress()
         self.generatetoaddress(node, 110, addr)        # mature coinbases
         assert_equal(node.getblockchaininfo()["blocks"], 110)
 
         # Feeless send: the vault grinds the per-tx proof and anchors it to the tip.
-        dest = node.getnewaddress(address_type="bech32")
+        dest = node.getnewaddress()
         txid = node.sendtoaddress(dest, 1)
         assert "fees" not in node.getrelaypoolentry(txid)
         assert txid in node.getrawrelaypool()

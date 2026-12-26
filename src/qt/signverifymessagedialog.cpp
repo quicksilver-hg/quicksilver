@@ -12,15 +12,11 @@
 #include <qt/platformstyle.h>
 #include <qt/vaultmodel.h>
 
-#include <common/signmessage.h> // For MessageSign(), MessageVerify()
+#include <common/signmessage.h> // For MessageVerify()
 #include <key_io.h>
 #include <vault/vault.h>
 
-#include <vector>
-
-#include <QClipboard>
 #include <QLabel>
-#include <QPointer>
 #include <QPushButton>
 
 SignVerifyMessageDialog::SignVerifyMessageDialog(const PlatformStyle *_platformStyle, QWidget *parent) :
@@ -34,30 +30,20 @@ SignVerifyMessageDialog::SignVerifyMessageDialog(const PlatformStyle *_platformS
     // notes above the fields, quiet commands.
     ui->tabWidget->setDocumentMode(true);
     BenchPanel::Adopt(this, nullptr, QStringLiteral("signaturesPanel"), tr("Signatures"));
-    for (QLabel* note : {ui->infoLabel_SM, ui->infoLabel_VM}) {
-        note->setProperty("class", QStringLiteral("benchNote"));
-    }
+    ui->infoLabel_VM->setProperty("class", QStringLiteral("benchNote"));
     for (QPushButton* button : findChildren<QPushButton*>()) {
         button->setProperty("class", QStringLiteral("benchQuiet"));
     }
 
-    ui->addressBookButton_SM->setIcon(platformStyle->SingleColorIcon(":/icons/address-book"));
-    ui->pasteButton_SM->setIcon(platformStyle->SingleColorIcon(":/icons/editpaste"));
-    ui->copySignatureButton_SM->setIcon(platformStyle->SingleColorIcon(":/icons/editcopy"));
     ui->addressBookButton_VM->setIcon(platformStyle->SingleColorIcon(":/icons/address-book"));
 
-    // Message signing works only with key-hash addresses, so the example is one.
-    GUIUtil::setupAddressWidget(ui->addressIn_SM, this, GUIUtil::AddressExample::KeyHash);
+    // A message signature can only be checked against a key-hash address, so the example is one.
     GUIUtil::setupAddressWidget(ui->addressIn_VM, this, GUIUtil::AddressExample::KeyHash);
 
-    ui->addressIn_SM->installEventFilter(this);
-    ui->messageIn_SM->installEventFilter(this);
-    ui->signatureOut_SM->installEventFilter(this);
     ui->addressIn_VM->installEventFilter(this);
     ui->messageIn_VM->installEventFilter(this);
     ui->signatureIn_VM->installEventFilter(this);
 
-    ui->signatureOut_SM->setFont(GUIUtil::fixedPitchFont());
     ui->signatureIn_VM->setFont(GUIUtil::fixedPitchFont());
 
     GUIUtil::handleCloseWindowShortcut(this);
@@ -73,127 +59,17 @@ void SignVerifyMessageDialog::setModel(VaultModel *_model)
     this->model = _model;
 }
 
-void SignVerifyMessageDialog::setAddress_SM(const QString &address)
-{
-    ui->addressIn_SM->setText(address);
-    ui->messageIn_SM->setFocus();
-}
-
 void SignVerifyMessageDialog::setAddress_VM(const QString &address)
 {
     ui->addressIn_VM->setText(address);
     ui->messageIn_VM->setFocus();
 }
 
-void SignVerifyMessageDialog::showTab_SM(bool fShow)
+void SignVerifyMessageDialog::showTab_VM(bool fShow)
 {
     ui->tabWidget->setCurrentIndex(0);
     if (fShow)
         this->show();
-}
-
-void SignVerifyMessageDialog::showTab_VM(bool fShow)
-{
-    ui->tabWidget->setCurrentIndex(1);
-    if (fShow)
-        this->show();
-}
-
-void SignVerifyMessageDialog::on_addressBookButton_SM_clicked()
-{
-    if (model && model->getAddressTableModel())
-    {
-        auto dlg = new AddressBookPage(platformStyle, AddressBookPage::ForSelection, AddressBookPage::ReceivingTab, this);
-        dlg->setKeyHashOnly(true);
-        dlg->setModel(model->getAddressTableModel());
-        connect(dlg, &QDialog::accepted, this, [this, dlg] {
-            setAddress_SM(dlg->getReturnValue());
-        });
-        GUIUtil::ShowModalDialogAsynchronously(dlg);
-    }
-}
-
-void SignVerifyMessageDialog::on_pasteButton_SM_clicked()
-{
-    setAddress_SM(QApplication::clipboard()->text());
-}
-
-void SignVerifyMessageDialog::on_signMessageButton_SM_clicked()
-{
-    if (!model)
-        return;
-
-    /* Clear old signature to ensure users don't get confused on error with an old signature displayed */
-    ui->signatureOut_SM->clear();
-
-    CTxDestination destination = DecodeDestination(ui->addressIn_SM->text().toStdString());
-    if (!IsValidDestination(destination)) {
-        ui->statusLabel_SM->setStyleSheet("QLabel { color: red; }");
-        ui->statusLabel_SM->setText(tr("The entered address is invalid.") + QString(" ") + tr("Please check the address and try again."));
-        return;
-    }
-    const PKHash* pkhash = std::get_if<PKHash>(&destination);
-    if (!pkhash) {
-        ui->addressIn_SM->setValid(false);
-        ui->statusLabel_SM->setStyleSheet("QLabel { color: red; }");
-        ui->statusLabel_SM->setText(tr("Message signing works only with Base58 addresses that start with %1. To get one, open Request and choose Base58 as the address type.").arg(QString::fromStdString(Base58KeyHashLead())));
-        return;
-    }
-
-    const PKHash pkhash_copy = *pkhash;
-    const std::string message = ui->messageIn_SM->document()->toPlainText().toStdString();
-    QPointer<SignVerifyMessageDialog> self(this);
-    model->requestUnlock([this, self, pkhash_copy, message](std::shared_ptr<VaultModel::UnlockContext> ctx) {
-        if (!self) return;
-        if (!ctx || !ctx->isValid()) {
-            ui->statusLabel_SM->setStyleSheet("QLabel { color: red; }");
-            ui->statusLabel_SM->setText(tr("The vault was not unlocked, so the message was not signed."));
-            return;
-        }
-
-        std::string signature;
-        SigningResult res = model->vault().signMessage(message, pkhash_copy, signature);
-
-        QString error;
-        switch (res) {
-            case SigningResult::OK:
-                error = tr("No error");
-                break;
-            case SigningResult::PRIVATE_KEY_NOT_AVAILABLE:
-                error = tr("Private key for the entered address is not available.");
-                break;
-            case SigningResult::SIGNING_FAILED:
-                error = tr("Message signing failed.");
-                break;
-            // no default case, so the compiler can warn about missing cases
-        }
-
-        if (res != SigningResult::OK) {
-            ui->statusLabel_SM->setStyleSheet("QLabel { color: red; }");
-            ui->statusLabel_SM->setText(QString("<nobr>") + error + QString("</nobr>"));
-            return;
-        }
-
-        ui->statusLabel_SM->setStyleSheet("QLabel { color: green; }");
-        ui->statusLabel_SM->setText(QString("<nobr>") + tr("Message signed.") + QString("</nobr>"));
-
-        ui->signatureOut_SM->setText(QString::fromStdString(signature));
-    });
-}
-
-void SignVerifyMessageDialog::on_copySignatureButton_SM_clicked()
-{
-    GUIUtil::setClipboard(ui->signatureOut_SM->text());
-}
-
-void SignVerifyMessageDialog::on_clearButton_SM_clicked()
-{
-    ui->addressIn_SM->clear();
-    ui->messageIn_SM->clear();
-    ui->signatureOut_SM->clear();
-    ui->statusLabel_SM->clear();
-
-    ui->addressIn_SM->setFocus();
 }
 
 void SignVerifyMessageDialog::on_addressBookButton_VM_clicked()
@@ -276,23 +152,8 @@ bool SignVerifyMessageDialog::eventFilter(QObject *object, QEvent *event)
 {
     if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::FocusIn)
     {
-        if (ui->tabWidget->currentIndex() == 0)
-        {
-            /* Clear status message on focus change */
-            ui->statusLabel_SM->clear();
-
-            /* Select generated signature */
-            if (object == ui->signatureOut_SM)
-            {
-                ui->signatureOut_SM->selectAll();
-                return true;
-            }
-        }
-        else if (ui->tabWidget->currentIndex() == 1)
-        {
-            /* Clear status message on focus change */
-            ui->statusLabel_VM->clear();
-        }
+        /* Clear status message on focus change */
+        ui->statusLabel_VM->clear();
     }
     return QDialog::eventFilter(object, event);
 }
@@ -300,9 +161,6 @@ bool SignVerifyMessageDialog::eventFilter(QObject *object, QEvent *event)
 void SignVerifyMessageDialog::changeEvent(QEvent* e)
 {
     if (e->type() == QEvent::PaletteChange) {
-        ui->addressBookButton_SM->setIcon(platformStyle->SingleColorIcon(QStringLiteral(":/icons/address-book")));
-        ui->pasteButton_SM->setIcon(platformStyle->SingleColorIcon(QStringLiteral(":/icons/editpaste")));
-        ui->copySignatureButton_SM->setIcon(platformStyle->SingleColorIcon(QStringLiteral(":/icons/editcopy")));
         ui->addressBookButton_VM->setIcon(platformStyle->SingleColorIcon(QStringLiteral(":/icons/address-book")));
     }
 

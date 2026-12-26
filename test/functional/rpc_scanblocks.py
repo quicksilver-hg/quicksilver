@@ -10,6 +10,7 @@ from test_framework.blockfilter import (
     bip158_relevant_scriptpubkeys,
 )
 from test_framework.blocktools import COINBASE_MATURITY
+from test_framework.descriptors import descsum_create
 from test_framework.messages import COIN
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.util import (
@@ -20,6 +21,10 @@ from test_framework.vault import (
     MiniVault,
     getnewdestination,
 )
+
+
+# An extended SLH-DSA key (as in vault_createvault); slh() derives hardened steps only.
+RANGED_SLH_KEY = "sqrv1wkfAGt6m8urovofJByY43b2Sty7KkgcBGByPrtBKuHCJ7skQdygqN8fsmfLtHTzRsxNjLLZVYqJnq9gqjwQ7agCtXdTe2i8bfwndnYTmz6"
 
 
 class ScanblocksTest(QuicksilverTestFramework):
@@ -33,14 +38,16 @@ class ScanblocksTest(QuicksilverTestFramework):
         self.generate(vault, COINBASE_MATURITY + 1)
 
         # send 1.0, relaypool only
-        _, spk_1, addr_1 = getnewdestination()
+        _, spk_1, addr_1 = getnewdestination('slhdsa')
         vault.send_to(from_node=node, scriptPubKey=spk_1, amount=1 * COIN)
 
-        parent_key = "squb6UShJgvLuWbXhZQZ1fML1Lg1yCsWwqoXY4vG1H3hFXrcUJ3kMeYf22JbXHi8iWoZQ8d1QbA5SBPxQw68h2mUNLdXNVQ4F5kgSzf8F3ox7o6"
+        # F-726: a ranged slh() descriptor (it was a ranged pkh() one): from block 1 a block pays
+        # only witness v2 and OP_RETURN outputs (D8), so a P2PKH child key can no longer be paid.
+        ranged_desc = descsum_create(f"slh({RANGED_SLH_KEY}/0h/*h)")
         # send 1.0, relaypool only
-        # childkey 5 of `parent_key`
+        # childkey 5 of `ranged_desc`
         vault.send_to(from_node=node,
-                       scriptPubKey=address_to_scriptpubkey("SSD72KVdTrBQQ4vB6SV9zaphFL9o6PXxiD"),
+                       scriptPubKey=address_to_scriptpubkey(node.deriveaddresses(ranged_desc, [5, 5])[0]),
                        amount=1 * COIN)
 
         # mine a block and assure that the mined blockhash is in the filterresult
@@ -87,7 +94,7 @@ class ScanblocksTest(QuicksilverTestFramework):
 
         # make sure the blockhash is present when using the first mined block as start_height
         assert blockhash in node.scanblocks(
-            "start", [{"desc": f"pkh({parent_key}/*)", "range": [0, 100]}], height)['relevant_blocks']
+            "start", [{"desc": ranged_desc, "range": [0, 100]}], height)['relevant_blocks']
 
         # check that false-positives are included in the result now; note that
         # finding a false-positive at runtime would take too long, hence we simply

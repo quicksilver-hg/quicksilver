@@ -92,7 +92,6 @@ namespace HgLog {
 #endif
         BLOCKSTORE  = (CategoryMask{1} << 25),
         SCAN        = (CategoryMask{1} << 27),
-        TXPACKAGES  = (CategoryMask{1} << 28),
         TXPOW       = (CategoryMask{1} << 29),
         VAULT       = (CategoryMask{1} << 30),
         INIT        = (CategoryMask{1} << 31),

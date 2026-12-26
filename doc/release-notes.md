@@ -48,6 +48,85 @@ Notable changes
   node that cannot reach Tor needs an explicit peer configured with `-addnode`,
   `-connect`, or `-seednode`; see `doc/bootstrapping.md`.
 
+Changes in 1.1.0
+================
+
+- The vault makes, pays and spends only slhdsa addresses, at every height.
+  The `-addresstype` and `-changetype` options are removed: in
+  `quicksilver.conf` either is logged as unknown and ignored, and on the
+  command line it is refused. A new vault gets only its two slhdsa
+  descriptors, and the desktop's receive page no longer offers an address
+  type.
+- A coin at a base58 or bech32 address, which cannot move since the secp256k1
+  sunset (block 27,288), is now left out of every balance and is never
+  selected. `listunspent` lists it with the new field `spendable` set to
+  false. Picking such a coin by hand gives "Insufficient funds: only slhdsa
+  coins can be spent."
+- Removed RPCs: `migrationplan` and `migrateaddress` (their window closed at
+  the sunset), `signmessage`, `signmessagewithprivkey`,
+  `signrawtransactionwithkey` and `combinerawtransaction` (`combinepsqt`
+  remains). `verifymessage` remains for base58 addresses, and the desktop's
+  Signatures dialog now only verifies.
+- Output descriptors are limited to `slh`, `pkh`, `wpkh`, `addr` and `raw`.
+  P2SH, P2WSH and Taproot addresses no longer decode. When a vault loads, it
+  drops its `tr()` descriptors (no Taproot output was ever created on main),
+  any address book entry whose address no longer decodes, and any agent
+  allotment whose funding descriptor is not `slh()`, and the vault log names
+  each one. Restoring a `.qsva` archive drops the same records, and an
+  archive holding an address of another network is refused.
+- At every height a transaction may spend only P2PKH, P2WPKH and witness v2
+  outputs (`bad-txns-spent-output-type`), and witness v2 is SLH-DSA. P2SH,
+  P2WSH, Taproot, bare multisig, `OP_CHECKLOCKTIMEVERIFY`,
+  `OP_CHECKSEQUENCEVERIFY` and `OP_SHA1` are no longer evaluated. No block on
+  main ever created or spent any of these, so every block on main still
+  validates. The BIP 34, BIP 66, BIP 68, BIP 113 and segwit rules apply from
+  block 1.
+- A peer that relays an invalid witness v2 spend is now disconnected, as for
+  any other invalid signature.
+- A PSQT keeps only Quicksilver's own fields: Taproot fields, redeem and
+  witness scripts, hash preimages, partial signatures and BIP 32 derivation
+  paths are now unknown records. The `bip32derivs` argument of
+  `vaultprocesspsqt`, `descriptorprocesspsqt` and `vaultcreatefundedpsqt` is
+  removed, and the arguments after it move up one place (`finalize` is now
+  the fourth argument of `vaultprocesspsqt` and `descriptorprocesspsqt`).
+- `quicksilver-tx` loses `sign=`, `load=` and `set=`.
+- Removed options: `-bytespersigop` (a transaction's virtual size is now its
+  weight divided by 4), and the `-permitbaremultisig` and `-rest` notices.
+- Version-bits (BIP 9) deployment signalling, which no deployment used, is
+  removed: the `getdeploymentinfo` RPC, the `-vbparams` option, the `rules`
+  and `vbavailable` fields of `getblocktemplate`, and the "Unknown new rules
+  activated" warning. `getblocktemplate` no longer needs a `rules` list; a
+  request that still sends `{"rules": ["segwit"]}` gets the same template.
+  Blocks keep version `0x20000000`.
+- `getblocktemplate` can be called with no argument.
+- Publictest and sandbox now reach the post-quantum fork at block 1 and the
+  secp256k1 sunset at block 2. On sandbox, `-testactivationheight` takes only
+  `pqfork` and `secpsunset`, and `pqfork@never` turns both off.
+- Package relay is removed. The `submitpackage` RPC is gone, a node no longer
+  fetches a missing parent to validate it together with its child, and
+  `testrelaypoolaccept` takes an array of exactly one transaction. A
+  transaction that would take a relay pool chain past its limits is refused,
+  with no exemption for a small child; replacing the last transaction of a
+  full chain by more work is still accepted. `txpackages` is no longer a
+  logging category: a node started with `-debug=txpackages` or
+  `-debugexclude=txpackages` refuses to start until the option is removed.
+- The offline signing tutorial is removed: it relied on a vault without keys
+  watching another vault's descriptors, which a public `slh()` range does not
+  allow.
+- Restoring a `.qsva` archive into a vault without private keys no longer
+  fails at the vault's slhdsa descriptors. An archive made by 1.1.0 carries the
+  public keys of each `slh()` range, so the restored vault watches those
+  addresses, but it cannot derive further ones. An archive made by 1.0
+  restores its slhdsa descriptors only into a vault that already holds them;
+  any other import of it is refused before anything is written.
+- With `-avoidpartialspends` or `avoid_reuse`, the vault now spends an
+  address's coins in groups small enough for one standard transaction (about
+  49 slhdsa coins). Before, a transfer from an address holding many coins
+  failed.
+- `analyzepsqt` now names `signer` as the next role for an slhdsa input that
+  lacks only its signature, and lists that input under `missing.signatures`.
+  Before, it said `updater`.
+
 Changes in 1.0
 ==============
 

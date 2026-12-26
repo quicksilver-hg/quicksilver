@@ -12,7 +12,6 @@
 #include <blockfilter.h>
 #include <chainparams.h>
 #include <consensus/validation.h>
-#include <deploymentstatus.h>
 #include <hash.h>
 #include <headerssync.h>
 #include <index/blockfilterindex.h>
@@ -26,7 +25,6 @@
 #include <node/txdownloadman.h>
 #include <node/warnings.h>
 #include <policy/policy.h>
-#include <policy/settings.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <random.h>
@@ -555,29 +553,20 @@ private:
     bool MaybeDiscourageAndDisconnect(CNode& pnode, Peer& peer);
 
     /** Handle a transaction whose result was not RelayPoolAcceptResult::ResultType::VALID.
-     * @param[in]   first_time_failure            Whether we should consider inserting into vExtraTxnForCompact, adding
-     *                                            a new orphan to resolve, or looking for a package to submit.
+     * @param[in]   first_time_failure            Whether we should consider inserting into vExtraTxnForCompact or
+     *                                            adding a new orphan to resolve.
      *                                            Set to true for transactions just received over p2p.
      *                                            Set to false if the tx has already been rejected before,
      *                                            e.g. is already in the orphanage, to avoid adding duplicate entries.
-     * Updates m_txrequest, m_lazy_recent_rejects, m_lazy_recent_rejects_reconsiderable, m_orphanage, and vExtraTxnForCompact.
-     *
-     * @returns a PackageToValidate if this transaction has a reconsiderable failure and an eligible package was found,
-     * or std::nullopt otherwise.
+     * Updates m_txrequest, m_lazy_recent_rejects, m_orphanage, and vExtraTxnForCompact.
      */
-    std::optional<node::PackageToValidate> ProcessInvalidTx(NodeId nodeid, const CTransactionRef& tx, const TxValidationState& result,
+    void ProcessInvalidTx(NodeId nodeid, const CTransactionRef& tx, const TxValidationState& result,
                                                       bool first_time_failure)
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, g_msgproc_mutex, m_tx_download_mutex);
 
     /** Handle a transaction whose result was RelayPoolAcceptResult::ResultType::VALID.
      * Updates m_txrequest, m_orphanage, and vExtraTxnForCompact. Also queues the tx for relay. */
     void ProcessValidTx(NodeId nodeid, const CTransactionRef& tx, const std::list<CTransactionRef>& replaced_transactions)
-        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, g_msgproc_mutex, m_tx_download_mutex);
-
-    /** Handle the results of package validation: calls ProcessValidTx and ProcessInvalidTx for
-     * individual transactions, and caches rejection for the package as a group.
-     */
-    void ProcessPackageResult(const node::PackageToValidate& package_to_validate, const PackageRelayPoolAcceptResult& package_result)
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, g_msgproc_mutex, m_tx_download_mutex);
 
     /**
@@ -720,7 +709,6 @@ private:
      * Lock invariants:
      * - A txhash (txid or wtxid) in m_txrequest is not also in m_orphanage.
      * - A txhash (txid or wtxid) in m_txrequest is not also in m_lazy_recent_rejects.
-     * - A txhash (txid or wtxid) in m_txrequest is not also in m_lazy_recent_rejects_reconsiderable.
      * - A txhash (txid or wtxid) in m_txrequest is not also in m_lazy_recent_confirmed_transactions.
      * - Each data structure's limits hold (m_orphanage max size, m_txrequest per-peer limits, etc).
      */
@@ -1408,7 +1396,8 @@ void PeerManagerImpl::FindNextBlocks(std::vector<const CBlockIndex*>& vBlocks, c
                 return;
             }
 
-            if (!CanServeWitnesses(peer) && DeploymentActiveAt(*pindex, m_chainman, Consensus::DEPLOYMENT_SEGWIT)) {
+            // Every block above genesis needs witness data; genesis is never fetched.
+            if (!CanServeWitnesses(peer)) {
                 // We wouldn't download this block or its descendants from this peer.
                 return;
             }
@@ -1823,7 +1812,6 @@ void PeerManagerImpl::MaybePunishNodeForTx(NodeId nodeid, const TxValidationStat
     case TxValidationResult::TX_CONFLICT:
     case TxValidationResult::TX_RELAYPOOL_POLICY:
     case TxValidationResult::TX_NO_RELAYPOOL:
-    case TxValidationResult::TX_RECONSIDERABLE:
         break;
     }
 }
@@ -1971,8 +1959,6 @@ void PeerManagerImpl::NewPoWValidBlock(const CBlockIndex *pindex, const std::sha
     if (pindex->nHeight <= m_highest_fast_announce)
         return;
     m_highest_fast_announce = pindex->nHeight;
-
-    if (!DeploymentActiveAt(*pindex, m_chainman, Consensus::DEPLOYMENT_SEGWIT)) return;
 
     uint256 hashBlock(pblock->GetHash());
     const std::shared_future<CSerializedNetMsg> lazy_ser{
@@ -2667,7 +2653,7 @@ void PeerManagerImpl::HeadersDirectFetchBlocks(CNode& pfrom, const Peer& peer, c
         while (pindexWalk && !m_chainman.ActiveChain().Contains(pindexWalk) && vToFetch.size() <= MAX_BLOCKS_IN_TRANSIT_PER_PEER) {
             if (!(pindexWalk->nStatus & BLOCK_HAVE_DATA) &&
                     !IsBlockRequested(pindexWalk->GetBlockHash()) &&
-                    (!DeploymentActiveAt(*pindexWalk, m_chainman, Consensus::DEPLOYMENT_SEGWIT) || CanServeWitnesses(peer))) {
+                    CanServeWitnesses(peer)) {
                 // We don't have this block, and it's not yet in flight.
                 vToFetch.push_back(pindexWalk);
             }
@@ -2947,7 +2933,7 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, Peer& peer,
     return;
 }
 
-std::optional<node::PackageToValidate> PeerManagerImpl::ProcessInvalidTx(NodeId nodeid, const CTransactionRef& ptx, const TxValidationState& state,
+void PeerManagerImpl::ProcessInvalidTx(NodeId nodeid, const CTransactionRef& ptx, const TxValidationState& state,
                                        bool first_time_failure)
 {
     AssertLockNotHeld(m_peer_mutex);
@@ -2962,7 +2948,7 @@ std::optional<node::PackageToValidate> PeerManagerImpl::ProcessInvalidTx(NodeId 
         nodeid,
         state.ToString());
 
-    const auto& [add_extra_compact_tx, unique_parents, package_to_validate] = m_txdownloadman.RelayPoolRejectedTx(ptx, state, nodeid, first_time_failure);
+    const auto& [add_extra_compact_tx, unique_parents] = m_txdownloadman.RelayPoolRejectedTx(ptx, state, nodeid, first_time_failure);
 
     if (add_extra_compact_tx && RecursiveDynamicUsage(*ptx) < 100000) {
         AddToCompactExtraTransactions(ptx);
@@ -2972,8 +2958,6 @@ std::optional<node::PackageToValidate> PeerManagerImpl::ProcessInvalidTx(NodeId 
     }
 
     MaybePunishNodeForTx(nodeid, state);
-
-    return package_to_validate;
 }
 
 void PeerManagerImpl::ProcessValidTx(NodeId nodeid, const CTransactionRef& tx, const std::list<CTransactionRef>& replaced_transactions)
@@ -2997,62 +2981,6 @@ void PeerManagerImpl::ProcessValidTx(NodeId nodeid, const CTransactionRef& tx, c
     }
 }
 
-void PeerManagerImpl::ProcessPackageResult(const node::PackageToValidate& package_to_validate, const PackageRelayPoolAcceptResult& package_result)
-{
-    AssertLockNotHeld(m_peer_mutex);
-    AssertLockHeld(g_msgproc_mutex);
-    AssertLockHeld(m_tx_download_mutex);
-
-    const auto& package = package_to_validate.m_txns;
-    const auto& senders = package_to_validate.m_senders;
-
-    if (package_result.m_state.IsInvalid()) {
-        m_txdownloadman.RelayPoolRejectedPackage(package);
-    }
-    // We currently only expect to process 1-parent-1-child packages. Remove if this changes.
-    if (!Assume(package.size() == 2)) return;
-
-    // Iterate backwards to erase in-package descendants from the orphanage before they become
-    // relevant in AddChildrenToWorkSet.
-    auto package_iter = package.rbegin();
-    auto senders_iter = senders.rbegin();
-    while (package_iter != package.rend()) {
-        const auto& tx = *package_iter;
-        const NodeId nodeid = *senders_iter;
-        const auto it_result{package_result.m_tx_results.find(tx->GetWitnessHash())};
-
-        // It is not guaranteed that a result exists for every transaction.
-        if (it_result != package_result.m_tx_results.end()) {
-            const auto& tx_result = it_result->second;
-            switch (tx_result.m_result_type) {
-                case RelayPoolAcceptResult::ResultType::VALID:
-                {
-                    ProcessValidTx(nodeid, tx, tx_result.m_replaced_transactions);
-                    break;
-                }
-                case RelayPoolAcceptResult::ResultType::INVALID:
-                case RelayPoolAcceptResult::ResultType::DIFFERENT_WITNESS:
-                {
-                    // Don't add to vExtraTxnForCompact, as these transactions should have already been
-                    // added there when added to the orphanage or rejected for TX_RECONSIDERABLE.
-                    // This should be updated if package submission is ever used for transactions
-                    // that haven't already been validated before.
-                    ProcessInvalidTx(nodeid, tx, tx_result.m_state, /*first_time_failure=*/false);
-                    break;
-                }
-                case RelayPoolAcceptResult::ResultType::RELAYPOOL_ENTRY:
-                {
-                    // AlreadyHaveTx() should be catching transactions that are already in relaypool.
-                    Assume(false);
-                    break;
-                }
-            }
-        }
-        package_iter++;
-        senders_iter++;
-    }
-}
-
 bool PeerManagerImpl::ProcessOrphanTx(Peer& peer)
 {
     AssertLockHeld(g_msgproc_mutex);
@@ -3067,11 +2995,11 @@ bool PeerManagerImpl::ProcessOrphanTx(Peer& peer)
         const Wtxid& orphan_wtxid = porphanTx->GetWitnessHash();
 
         if (result.m_result_type == RelayPoolAcceptResult::ResultType::VALID) {
-            LogDebug(HgLog::TXPACKAGES, "   accepted orphan tx %s (wtxid=%s)\n", orphanHash.ToString(), orphan_wtxid.ToString());
+            LogDebug(HgLog::RELAYPOOL, "   accepted orphan tx %s (wtxid=%s)\n", orphanHash.ToString(), orphan_wtxid.ToString());
             ProcessValidTx(peer.m_id, porphanTx, result.m_replaced_transactions);
             return true;
         } else if (state.GetResult() != TxValidationResult::TX_MISSING_INPUTS) {
-            LogDebug(HgLog::TXPACKAGES, "   invalid orphan tx %s (wtxid=%s) from peer=%d. %s\n",
+            LogDebug(HgLog::RELAYPOOL, "   invalid orphan tx %s (wtxid=%s) from peer=%d. %s\n",
                 orphanHash.ToString(),
                 orphan_wtxid.ToString(),
                 peer.m_id,
@@ -4101,8 +4029,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
 
         LOCK2(cs_main, m_tx_download_mutex);
 
-        const auto& [should_validate, package_to_validate] = m_txdownloadman.ReceivedTx(pfrom.GetId(), ptx);
-        if (!should_validate) {
+        if (!m_txdownloadman.ReceivedTx(pfrom.GetId(), ptx)) {
             if (pfrom.HasPermission(NetPermissionFlags::ForceRelay)) {
                 // Always relay transactions received from peers with forcerelay
                 // permission, even if they were already in the relaypool, allowing
@@ -4116,18 +4043,8 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                     RelayTransaction(tx.GetHash(), tx.GetWitnessHash());
                 }
             }
-
-            if (package_to_validate) {
-                const auto package_result{ProcessNewPackage(m_chainman.ActiveChainstate(), m_relaypool, package_to_validate->m_txns, /*test_accept=*/false)};
-                LogDebug(HgLog::TXPACKAGES, "package evaluation for %s: %s\n", package_to_validate->ToString(),
-                         package_result.m_state.IsValid() ? "package accepted" : "package rejected");
-                ProcessPackageResult(package_to_validate.value(), package_result);
-            }
             return;
         }
-
-        // ReceivedTx should not be telling us to validate the tx and a package.
-        Assume(!package_to_validate.has_value());
 
         const RelayPoolAcceptResult result = m_chainman.ProcessTransaction(ptx);
         const TxValidationState& state = result.m_state;
@@ -4137,12 +4054,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             pfrom.m_last_tx_time = GetTime<std::chrono::seconds>();
         }
         if (state.IsInvalid()) {
-            if (auto package_to_validate{ProcessInvalidTx(pfrom.GetId(), ptx, state, /*first_time_failure=*/true)}) {
-                const auto package_result{ProcessNewPackage(m_chainman.ActiveChainstate(), m_relaypool, package_to_validate->m_txns, /*test_accept=*/false)};
-                LogDebug(HgLog::TXPACKAGES, "package evaluation for %s: %s\n", package_to_validate->ToString(),
-                         package_result.m_state.IsValid() ? "package accepted" : "package rejected");
-                ProcessPackageResult(package_to_validate.value(), package_result);
-            }
+            ProcessInvalidTx(pfrom.GetId(), ptx, state, /*first_time_failure=*/true);
         }
 
         return;
@@ -4468,9 +4380,9 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
 
         const CBlockIndex* prev_block{WITH_LOCK(m_chainman.GetMutex(), return m_chainman.m_blockman.LookupBlockIndex(pblock->hashPrevBlock))};
 
-        // Check for possible mutation if it connects to something we know so we can check for DEPLOYMENT_SEGWIT being active
-        if (prev_block && IsBlockMutated(/*block=*/*pblock,
-                           /*check_witness_root=*/DeploymentActiveAfter(prev_block, m_chainman, Consensus::DEPLOYMENT_SEGWIT))) {
+        // Check for possible mutation if it connects to something we know. A block with a parent
+        // is above genesis, so its witness root is checked.
+        if (prev_block && IsBlockMutated(/*block=*/*pblock, /*check_witness_root=*/true)) {
             LogDebug(HgLog::MESH, "Received mutated block from peer=%d\n", peer->m_id);
             Misbehaving(*peer, "mutated block");
             WITH_LOCK(cs_main, RemoveBlockRequest(pblock->GetHash(), peer->m_id));

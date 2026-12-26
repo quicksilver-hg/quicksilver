@@ -4,6 +4,8 @@
 
 #include <vault/archive.h>
 
+#include <base58.h>
+#include <bech32.h>
 #include <chainparams.h>
 #include <hash.h>
 #include <key_io.h>
@@ -79,16 +81,26 @@ bool UnserializeArchiveTx(DataStream& s, VaultArchiveTx& tx, uint32_t version)
     return true;
 }
 
-void SerializeArchiveDescriptor(DataStream& s, const VaultArchiveDescriptor& desc)
+void SerializeArchiveDescriptor(DataStream& s, const VaultArchiveDescriptor& desc, uint32_t version)
 {
     s << desc.descriptor << desc.creation_time << desc.active << desc.internal;
     s << desc.is_range << desc.range_start << desc.range_end << desc.next_index;
+    if (version >= 3) s << desc.slh_pubkeys;
 }
 
-void UnserializeArchiveDescriptor(DataStream& s, VaultArchiveDescriptor& desc)
+void UnserializeArchiveDescriptor(DataStream& s, VaultArchiveDescriptor& desc, uint32_t version)
 {
     s >> desc.descriptor >> desc.creation_time >> desc.active >> desc.internal;
     s >> desc.is_range >> desc.range_start >> desc.range_end >> desc.next_index;
+    if (version >= 3) s >> desc.slh_pubkeys;
+}
+
+//! The derivation position of the one key in an slh() descriptor (SLHDSADescriptor::KEY_EXP_INDEX).
+constexpr uint32_t SLH_KEY_EXP_INDEX{0};
+
+bool IsSLHDSARange(const Descriptor& descriptor)
+{
+    return descriptor.IsRange() && descriptor.GetOutputType() == OutputType::SLHDSA;
 }
 
 void SerializeArchiveAddress(DataStream& s, const VaultArchiveAddress& addr)
@@ -108,7 +120,7 @@ DataStream SerializeArchiveBody(const VaultArchive& archive)
     body << archive.birth_time << archive.created_time;
     body << static_cast<uint64_t>(archive.descriptors.size());
     for (const VaultArchiveDescriptor& desc : archive.descriptors) {
-        SerializeArchiveDescriptor(body, desc);
+        SerializeArchiveDescriptor(body, desc, archive.version);
     }
     body << static_cast<uint64_t>(archive.addresses.size());
     for (const VaultArchiveAddress& addr : archive.addresses) {
@@ -139,7 +151,7 @@ util::Result<VaultArchive> UnserializeArchiveBody(DataStream& body)
     }
     archive.descriptors.resize(descriptor_count);
     for (VaultArchiveDescriptor& desc : archive.descriptors) {
-        UnserializeArchiveDescriptor(body, desc);
+        UnserializeArchiveDescriptor(body, desc, archive.version);
     }
 
     uint64_t address_count{0};
@@ -207,6 +219,16 @@ util::Result<VaultArchive> BuildVaultArchive(const CVault& vault)
         desc.range_start = vault_descriptor.range_start;
         desc.range_end = vault_descriptor.range_end;
         desc.next_index = vault_descriptor.next_index;
+        // The public form of an slh() range cannot be expanded without its derived keys (F-734).
+        if (IsSLHDSARange(*vault_descriptor.descriptor)) {
+            for (int32_t i = vault_descriptor.range_start; i < vault_descriptor.range_end; ++i) {
+                uint256 pubkey;
+                if (!vault_descriptor.cache.GetCachedDerivedSLHDSAPubKey(SLH_KEY_EXP_INDEX, i, pubkey)) {
+                    return util::Error{_("Vault descriptor could not be written in its public form.")};
+                }
+                desc.slh_pubkeys.push_back(pubkey);
+            }
+        }
         archive.descriptors.push_back(std::move(desc));
     }
 
@@ -390,7 +412,25 @@ util::Result<VaultArchive> ReadVaultArchive(const fs::path& path, const SecureSt
     }
 }
 
-util::Result<VaultArchiveImportResult> ImportVaultArchive(CVault& vault, const VaultArchive& archive)
+/** F-726 (owner ruling 2026-12-24): whether an address that does not decode is a form this
+ * network had and this build removed (P2TR, P2WSH, another witness version or length, P2SH),
+ * rather than an address of another network or no address at all. A removed form is this
+ * network's bech32 HRP with a valid checksum, or a Base58Check payload with the script prefix
+ * this network used. */
+static bool IsRemovedAddressFormOfThisNetwork(const std::string& address)
+{
+    const bech32::DecodeResult bech{bech32::Decode(address)};
+    if (bech.encoding != bech32::Encoding::INVALID && bech.hrp == Params().Bech32HRP()) return true;
+    std::vector<unsigned char> data;
+    if (!DecodeBase58Check(address, data, 21) || data.size() != 21) return false;
+    // The P2SH prefixes this build removed (key_io, F-726 Task 10).
+    const unsigned char removed_script_prefix{Params().GetChainType() == ChainType::MAIN        ? static_cast<unsigned char>(50) :
+                                              Params().GetChainType() == ChainType::PUBLIC_TEST ? static_cast<unsigned char>(117) :
+                                                                                                  static_cast<unsigned char>(125)};
+    return data[0] == removed_script_prefix;
+}
+
+util::Result<VaultArchiveImportResult> ImportVaultArchive(CVault& vault, const VaultArchive& archive, const std::string& archive_name)
 {
     CHECK_NONFATAL(vault.IsVaultFlagSet(VAULT_FLAG_DESCRIPTORS));
     if (archive.chain != Params().GetChainTypeString() ||
@@ -407,9 +447,11 @@ util::Result<VaultArchiveImportResult> ImportVaultArchive(CVault& vault, const V
         return value >= std::numeric_limits<int32_t>::min() && value <= std::numeric_limits<int32_t>::max();
     };
     for (const VaultArchiveDescriptor& archived : archive.descriptors) {
+        if (IsTaprootDescriptorText(archived.descriptor)) continue;
         FlatSigningProvider keys;
         std::string error;
-        if (Parse(archived.descriptor, keys, error, /*require_checksum=*/false).empty()) {
+        auto parsed{Parse(archived.descriptor, keys, error, /*require_checksum=*/false)};
+        if (parsed.empty()) {
             return util::Error{strprintf(_("Vault archive descriptor could not be parsed: %s"), error)};
         }
         if (!keys.keys.empty() || !keys.slh_keys.empty()) {
@@ -419,10 +461,23 @@ util::Result<VaultArchiveImportResult> ImportVaultArchive(CVault& vault, const V
             !fits_int32(archived.next_index) || archived.range_start > archived.range_end) {
             return util::Error{_("Vault archive descriptor range is out of bounds.")};
         }
+        // An slh() range the vault does not already hold is restored from the derived keys the
+        // archive carries, one for each index of the range (F-734). Without them it cannot be
+        // added, and that is known now, before anything is written.
+        const size_t carried_keys{archived.slh_pubkeys.size()};
+        if (!IsSLHDSARange(*parsed.at(0))) {
+            if (carried_keys != 0) return util::Error{_("Vault archive descriptor could not be added to this vault.")};
+        } else if (vault.GetDescriptorScriptPubKeyMan(VaultDescriptor(std::move(parsed.at(0)), 0, 0, 0, 0)) == nullptr &&
+                   carried_keys != static_cast<size_t>(archived.range_end - archived.range_start)) {
+            return util::Error{_("Vault archive descriptor could not be added to this vault.")};
+        }
     }
+    // An address of another network, or no address at all, means this is not one of this
+    // network's archives: refuse it whole, before anything is written. A removed form of this
+    // network's addresses is left out below instead.
     for (const VaultArchiveAddress& archived : archive.addresses) {
-        if (!IsValidDestination(DecodeDestination(archived.destination))) {
-            return util::Error{strprintf(_("Vault archive contains an address that is not valid on this network: %s"), archived.destination)};
+        if (!IsValidDestination(DecodeDestination(archived.destination)) && !IsRemovedAddressFormOfThisNetwork(archived.destination)) {
+            return util::Error{strprintf(_("Unable to decode, %s does not appear to be a Quicksilver archive"), archive_name)};
         }
     }
     for (const VaultArchiveTx& archived : archive.transactions) {
@@ -438,6 +493,12 @@ util::Result<VaultArchiveImportResult> ImportVaultArchive(CVault& vault, const V
     }
 
     for (const VaultArchiveDescriptor& archived : archive.descriptors) {
+        // F-726 (owner ruling 2026-12-21): an archive taken before D5 holds tr() descriptors, for
+        // which no output was ever created. They are not restored, as a vault drops them on load.
+        if (IsTaprootDescriptorText(archived.descriptor)) {
+            vault.VaultLogPrintf("Removed tr() descriptor %s: tr() descriptors are no longer supported", archived.descriptor);
+            continue;
+        }
         FlatSigningProvider keys;
         std::string error;
         auto parsed = Parse(archived.descriptor, keys, error, /*require_checksum=*/false);
@@ -452,8 +513,19 @@ util::Result<VaultArchiveImportResult> ImportVaultArchive(CVault& vault, const V
                              static_cast<int32_t>(archived.next_index));
 
         if (vault.GetDescriptorScriptPubKeyMan(desc) != nullptr) continue;
+        const bool slh_range{IsSLHDSARange(*desc.descriptor)};
+        if (slh_range) {
+            for (size_t i = 0; i < archived.slh_pubkeys.size(); ++i) {
+                desc.cache.CacheDerivedSLHDSAPubKey(SLH_KEY_EXP_INDEX, archived.range_start + i, archived.slh_pubkeys[i]);
+            }
+        }
         auto* spk_man = vault.AddVaultDescriptor(desc, keys, /*label=*/"", archived.internal);
         if (spk_man == nullptr) {
+            return util::Error{_("Vault archive descriptor could not be added to this vault.")};
+        }
+        // Expanding from the cache writes nothing back, so store the derived keys with the
+        // descriptor: the vault expands the range from them each time it loads.
+        if (slh_range && !VaultBatch{vault.GetDatabase()}.WriteDescriptorCacheItems(spk_man->GetID(), desc.cache)) {
             return util::Error{_("Vault archive descriptor could not be added to this vault.")};
         }
         // Adding a descriptor does not activate it, and an inactive descriptor is treated
@@ -472,9 +544,13 @@ util::Result<VaultArchiveImportResult> ImportVaultArchive(CVault& vault, const V
 
     for (const VaultArchiveAddress& archived : archive.addresses) {
         const CTxDestination dest{DecodeDestination(archived.destination)};
+        // F-726 (owner ruling 2026-12-23, 8b): an archive taken by an earlier version can hold an
+        // address this build cannot decode (P2TR, P2SH, P2WSH, unknown witness). It is not restored,
+        // as a vault drops such an entry on load. Any other undecodable address refused the
+        // archive above.
         if (!IsValidDestination(dest)) {
-            return util::Error{strprintf(_("Vault archive contains an address that is not valid on this network: %s"),
-                                         archived.destination)};
+            vault.VaultLogPrintf("Removed address book entry %s: the address no longer decodes", archived.destination);
+            continue;
         }
         std::optional<AddressPurpose> purpose;
         if (archived.purpose == 1) {

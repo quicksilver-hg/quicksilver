@@ -178,14 +178,14 @@ BOOST_AUTO_TEST_CASE(base58_address_beginning_with_the_bech32_hrp_still_decodes)
         const auto& params{Params()};
         BOOST_REQUIRE_EQUAL(params.Bech32HRP(), c.hrp);
 
-        // Search the P2SH and P2PKH keyspaces for an address whose Base58 form
+        // Search the P2PKH keyspace for an address whose Base58 form
         // begins with this network's HRP. Such addresses genuinely occur; this
         // finds a real one rather than asserting on a hand-made string.
         bool found{false};
         for (uint32_t i = 0; i < 200000 && !found; ++i) {
             uint160 h;
             std::memcpy(h.begin(), &i, sizeof(i));
-            for (const CTxDestination& dest : {CTxDestination{ScriptHash(h)}, CTxDestination{PKHash(h)}}) {
+            for (const CTxDestination& dest : {CTxDestination{PKHash(h)}}) {
                 const std::string addr{EncodeDestination(dest)};
                 if (ToLower(addr.substr(0, params.Bech32HRP().size())) != params.Bech32HRP()) continue;
                 found = true;
@@ -223,10 +223,6 @@ BOOST_AUTO_TEST_CASE(base58_key_hash_lead)
             std::vector<unsigned char> payload{params->Base58Prefix(CChainParams::PUBKEY_ADDRESS)};
             payload.insert(payload.end(), 20, fill);
             BOOST_CHECK_EQUAL(EncodeBase58Check(payload).substr(0, 1), lead);
-            // The script-hash kind never shares it.
-            std::vector<unsigned char> script_payload{params->Base58Prefix(CChainParams::SCRIPT_ADDRESS)};
-            script_payload.insert(script_payload.end(), 20, fill);
-            BOOST_CHECK(EncodeBase58Check(script_payload).substr(0, 1) != lead);
         }
     }
     BOOST_CHECK_EQUAL(Base58KeyHashLead(), Base58KeyHashLead(Params()));

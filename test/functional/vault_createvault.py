@@ -77,12 +77,12 @@ class CreateVaultTest(QuicksilverTestFramework):
         assert_raises_rpc_error(-4, "Error: This vault has no available keys", w3.getnewaddress)
         assert_raises_rpc_error(-4, "Error: This vault has no available keys", w3.getrawchangeaddress)
         w3.importdescriptors([{
-            'desc': descsum_create('wpkh(sqrv1wkfAGt6m8urovofJByY43b2Sty7KkgcBGByPrtBKuHCJ7skQdygqN8fsmfLtHTzRsxNjLLZVYqJnq9gqjwQ7agCtXdTe2i8bfwndnYTmz6/0h/*)'),
+            'desc': descsum_create('slh(sqrv1wkfAGt6m8urovofJByY43b2Sty7KkgcBGByPrtBKuHCJ7skQdygqN8fsmfLtHTzRsxNjLLZVYqJnq9gqjwQ7agCtXdTe2i8bfwndnYTmz6/0h/*h)'),
             'timestamp': 'now',
             'active': True
         },
         {
-            'desc': descsum_create('wpkh(sqrv1wkfAGt6m8urovofJByY43b2Sty7KkgcBGByPrtBKuHCJ7skQdygqN8fsmfLtHTzRsxNjLLZVYqJnq9gqjwQ7agCtXdTe2i8bfwndnYTmz6/1h/*)'),
+            'desc': descsum_create('slh(sqrv1wkfAGt6m8urovofJByY43b2Sty7KkgcBGByPrtBKuHCJ7skQdygqN8fsmfLtHTzRsxNjLLZVYqJnq9gqjwQ7agCtXdTe2i8bfwndnYTmz6/1h/*h)'),
             'timestamp': 'now',
             'active': True,
             'internal': True
@@ -104,12 +104,12 @@ class CreateVaultTest(QuicksilverTestFramework):
         with VaultUnlock(w4, "pass"):
             # Now set a seed and it should work. Vault should also be encrypted
             w4.importdescriptors([{
-                'desc': descsum_create('wpkh(sqrv1wkfAGt6m8urovofJByY43b2Sty7KkgcBGByPrtBKuHCJ7skQdygqN8fsmfLtHTzRsxNjLLZVYqJnq9gqjwQ7agCtXdTe2i8bfwndnYTmz6/0h/*)'),
+                'desc': descsum_create('slh(sqrv1wkfAGt6m8urovofJByY43b2Sty7KkgcBGByPrtBKuHCJ7skQdygqN8fsmfLtHTzRsxNjLLZVYqJnq9gqjwQ7agCtXdTe2i8bfwndnYTmz6/0h/*h)'),
                 'timestamp': 'now',
                 'active': True
             },
             {
-                'desc': descsum_create('wpkh(sqrv1wkfAGt6m8urovofJByY43b2Sty7KkgcBGByPrtBKuHCJ7skQdygqN8fsmfLtHTzRsxNjLLZVYqJnq9gqjwQ7agCtXdTe2i8bfwndnYTmz6/1h/*)'),
+                'desc': descsum_create('slh(sqrv1wkfAGt6m8urovofJByY43b2Sty7KkgcBGByPrtBKuHCJ7skQdygqN8fsmfLtHTzRsxNjLLZVYqJnq9gqjwQ7agCtXdTe2i8bfwndnYTmz6/1h/*h)'),
                 'timestamp': 'now',
                 'active': True,
                 'internal': True
@@ -142,7 +142,7 @@ class CreateVaultTest(QuicksilverTestFramework):
         with VaultUnlock(w6, "thisisapassphrase"):
             w6.keypoolrefill(1)
             vaultinfo = w6.getvaultinfo()
-            keys = 2  # one each for Base58 and Bech32; a new vault has no Taproot descriptor (D5)
+            keys = 1  # slhdsa only: a new vault gets the slh() pair and no other descriptor (F-726)
             assert_equal(vaultinfo['keypoolsize'], keys)
             assert_equal(vaultinfo['keypoolsize_hd_internal'], keys)
         # Allow empty passphrase, but there should be a warning

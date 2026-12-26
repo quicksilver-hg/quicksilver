@@ -32,7 +32,10 @@ Two RPCs, and the mechanism behind them:
 
 The archive contains:
 
-- **Descriptors, public form only** — enough to recognise the vault's own outputs.
+- **Descriptors, public form only** — enough to recognise the vault's own outputs. An
+  slh() range has no public derivation, so from body version 3 the archive also carries
+  the derived public key at each index of each slh() range (F-734). A version 2 archive
+  lacks them, and its slh() ranges restore only into a vault that already holds them.
 - **The address book** — labels and purposes.
 - **The full transaction history** — every transaction with its confirmation state,
   receipt time, and ordering.
@@ -88,7 +91,8 @@ has, but neither the archive nor that scan can recreate lost keys.
 ## 5. What a restored vault is
 
 Importing an archive into a vault with no keys produces a tracking-only history vault: it
-can show everything that happened and spend nothing. To regain spending ability, restore
+can show everything that happened and spend nothing. Its slh() ranges stop at the last
+index the archive recorded: with no private key it cannot derive further addresses. To regain spending ability, restore
 a vault-file backup. Importing a newer archive into that restored vault can then bring
 its recorded history forward without introducing another copy of the private keys.
 

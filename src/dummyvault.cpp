@@ -28,9 +28,7 @@ public:
 void DummyVaultInit::AddVaultOptions(ArgsManager& argsman) const
 {
     argsman.AddHiddenArgs({
-        "-addresstype",
         "-avoidpartialspends",
-        "-changetype",
         "-disablevault",
         "-keypool=<n>",
         "-spendzeroconfchange",

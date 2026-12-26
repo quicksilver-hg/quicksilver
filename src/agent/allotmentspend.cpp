@@ -179,11 +179,9 @@ util::Result<AllotmentSignedSpend> CreateSignedAllotmentSpendWithInputs(const Al
     if (!IsValidDestination(destination)) {
         return util::Error{Untranslated("Agent allotment spend destination is not valid for this chain.")};
     }
-    // D8: from the post-quantum fork height a block may create only witness v2 (slhdsa) and OP_RETURN
-    // outputs. The spend can be mined only above its anchor, the header tip, so when the block after
-    // the anchor is at the fork height or later the refusal is certain. Without an anchor the agent
-    // does not know the height, and the node refuses the spend instead.
-    if (anchor && anchor->nHeight + 1 >= consensus.nPQForkHeight && !IsAllowedOutputFromPQFork(GetScriptForDestination(destination))) {
+    // D4: the agent pays only slhdsa addresses (and a block from the post-quantum fork height may
+    // create only witness v2 and OP_RETURN outputs, D8).
+    if (!IsAllowedOutputFromPQFork(GetScriptForDestination(destination))) {
         return util::Error{Untranslated(strprintf("Only slhdsa addresses are accepted. %s is not one.", EncodeDestination(destination)))};
     }
 

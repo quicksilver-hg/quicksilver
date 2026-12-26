@@ -86,7 +86,7 @@ const std::map<unsigned char, std::string> mapSigHashTypes = {
 
 std::string SighashToStr(unsigned char sighash_type)
 {
-    // SIGHASH_DEFAULT (0, Taproot) is a valid type that is not in the map: the map also
+    // SIGHASH_DEFAULT (0, witness v2 SLH-DSA) is a valid type that is not in the map: the map also
     // decodes signature bytes in ScriptToAsmStr, where a 0x00 hash type means nothing.
     if (sighash_type == SIGHASH_DEFAULT) return "DEFAULT";
     const auto& it = mapSigHashTypes.find(sighash_type);
@@ -168,7 +168,7 @@ void ScriptToUniv(const CScript& script, UniValue& out, bool include_hex, bool i
     std::vector<std::vector<unsigned char>> solns;
     const TxoutType type{Solver(script, solns)};
 
-    if (include_address && ExtractDestination(script, address) && type != TxoutType::PUBKEY) {
+    if (include_address && ExtractDestination(script, address)) {
         out.pushKV("address", EncodeDestination(address));
     }
     out.pushKV("type", GetTxnOutputType(type));

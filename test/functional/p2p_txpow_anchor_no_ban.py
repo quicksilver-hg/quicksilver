@@ -48,7 +48,7 @@ class TxPowAnchorNoBanTest(QuicksilverTestFramework):
     def run_test(self):
         node0, node1 = self.nodes
         node0.createvault(vault_name="anchor")
-        addr = node0.getnewaddress(address_type="bech32")
+        addr = node0.getnewaddress()
 
         # Chain deep enough to mature a coinbase (COINBASE_MATURITY=100).
         self.generatetoaddress(node0, 110, addr)
@@ -63,7 +63,7 @@ class TxPowAnchorNoBanTest(QuicksilverTestFramework):
         assert_equal(node1.getblockcount(), behind_height)
 
         # An ordinary payment. Nothing about it is malformed.
-        txid = node0.sendtoaddress(node0.getnewaddress(address_type="bech32"), 1)
+        txid = node0.sendtoaddress(node0.getnewaddress(), 1)
         raw = node0.getrawtransaction(txid)
         decoded = node0.decoderawtransaction(raw)
         assert any(e != 0 for e in decoded["cuckatoo_cycle"]), "payment carries no proof"

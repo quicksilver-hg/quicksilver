@@ -63,14 +63,6 @@ public:
         // is already registered to Rincoin (RIN) in slip-0044.md. 9556 is free;
         // registration for Quicksilver is pending upstream.
         m_slip44_coin_type = 9556;
-        // Quicksilver mainnet opens with every buried deployment already active:
-        // pow_tests/mainnet_has_no_inherited_activation_heights.
-        consensus.BIP34Height = 1;
-        consensus.BIP65Height = 1;
-        consensus.BIP66Height = 1;
-        consensus.CSVHeight = 1;
-        consensus.SegwitHeight = 1;
-        consensus.MinBIP9WarningHeight = 0;
         // Quicksilver mainnet difficulty FLOOR = 4 Cuckatoo cycles per block.
         // This is a cycle-PoW target, not a hash target: cycles-per-block
         // = 2^256 / target. At 0.015934 cycles/s on the final-slot quiet
@@ -121,19 +113,6 @@ public:
         consensus.nPowTargetSpacing = 5 * 60; // Quicksilver: 5-minute block target
         consensus.fPowAllowMinDifficultyBlocks = false;
         consensus.fPowNoRetargeting = false;
-        consensus.nRuleChangeActivationThreshold = 1815; // 90% of 2016
-        consensus.nMinerConfirmationWindow = 2016; // BIP9 signalling window; deliberately NOT the retarget interval (144)
-        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
-        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
-        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].min_activation_height = 0; // No activation delay
-
-        // Taproot (BIPs 340-342): active from the first block, like every other
-        // deployment on a chain with no pre-Taproot history.
-        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].bit = 2;
-        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
-        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].min_activation_height = 0; // No activation delay
 
         // Trust anchors: append one per release, a few days below the tip, and
         // never remove one. The newest supplies nMinimumChainWork and
@@ -147,6 +126,7 @@ public:
         // 21000: the v0.1.10 release anchor, read 2026-11-30 (tip 21725).
         // 21100: the v0.1.11 release anchor, read 2026-12-01 (tip 22178).
         // 24600: the v1.0.0 release anchor, read 2026-12-14 (tip 25602).
+        // 27900: the v1.1.0 release anchor, read 2026-12-25 (tip 28959).
         const uint256 anchor_17000_hash{"ff79c0ed2df2c3156141aeb0fe507a0d616218fe5eef55d694fd172ac38c439e"};
         const uint256 anchor_17000_work{"0000000000000000000000000000000000000000000000000000000000020553"};
         const uint256 anchor_21000_hash{"323fa4c1cce8d1259c46fc1624fb2fb0b813fd41e2124eedf361f62d9dd77d72"};
@@ -155,11 +135,14 @@ public:
         const uint256 anchor_21100_work{"000000000000000000000000000000000000000000000000000000000002a43e"};
         const uint256 anchor_24600_hash{"463d380ee1e585ff93c216bab51e0c3b02027dc50aee4b3fef586e2a1c047202"};
         const uint256 anchor_24600_work{"00000000000000000000000000000000000000000000000000000000000320ef"};
+        const uint256 anchor_27900_hash{"dc26a17e12c9a6ff155136f200522e91c2d3e78122dde9ef2486c8604c46a728"};
+        const uint256 anchor_27900_work{"00000000000000000000000000000000000000000000000000000000000393d0"};
         SetTrustAnchors({
             {17000, anchor_17000_hash, anchor_17000_work},
             {21000, anchor_21000_hash, anchor_21000_work},
             {21100, anchor_21100_hash, anchor_21100_work},
             {24600, anchor_24600_hash, anchor_24600_work},
+            {27900, anchor_27900_hash, anchor_27900_work},
         });
 
         // The mainnet message prefix is the ASCII sequence HGQS.
@@ -201,7 +184,6 @@ public:
         vSeeds.clear();
 
         base58Prefixes[PUBKEY_ADDRESS] = std::vector<unsigned char>(1,58);   // Quicksilver 'Q...' (version byte 58 yields leading 'Q')
-        base58Prefixes[SCRIPT_ADDRESS] = std::vector<unsigned char>(1,50);
         base58Prefixes[SECRET_KEY] =     std::vector<unsigned char>(1,166);
         base58Prefixes[EXT_PUBLIC_KEY] = {0x03, 0xF7, 0x28, 0x12}; // Quicksilver "qpub"
         base58Prefixes[EXT_SECRET_KEY] = {0x03, 0xF7, 0x23, 0xD8}; // Quicksilver "qprv"
@@ -218,12 +200,12 @@ public:
         fDefaultConsistencyChecks = false;
         m_is_mockable_chain = false;
 
-        // Data from RPC: getchaintxstats 4096 463d380ee1e585ff93c216bab51e0c3b02027dc50aee4b3fef586e2a1c047202
-        // height 24600
+        // Data from RPC: getchaintxstats 4096 dc26a17e12c9a6ff155136f200522e91c2d3e78122dde9ef2486c8604c46a728
+        // height 27900
         chainTxData = ChainTxData{
-            .nTime    = 1796916638,
-            .tx_count = 24675,
-            .dTxRate  = 0.003262056314718033,
+            .nTime    = 1797911377,
+            .tx_count = 27977,
+            .dTxRate  = 0.003382126492672059,
         };
     }
 };
@@ -236,12 +218,6 @@ public:
     CPublicTestParams() {
         m_chain_type = ChainType::PUBLIC_TEST;
         m_slip44_coin_type = 1; // SLIP-44 testnet (all coins)
-        consensus.BIP34Height = 1;
-        consensus.BIP65Height = 1;
-        consensus.BIP66Height = 1;
-        consensus.CSVHeight = 1;
-        consensus.SegwitHeight = 1;
-        consensus.MinBIP9WarningHeight = 0;
         // publictest rehearses mainnet, so it runs mainnet's consensus surface:
         // same 2^254 one-GPU floor, same 144-block retarget window, real
         // retargeting, no min-difficulty exception. This is a Cuckatoo cycle-PoW
@@ -276,30 +252,18 @@ public:
         consensus.nInitialSubsidy  = 50 * COIN;   // S0: top of the bootstrap ramp
         consensus.nTailSubsidy     = 1 * COIN;    // perpetual ~1-coin tail
         consensus.nBootstrapBlocks = 1'051'920;   // 10 yr @ 5-min (288 blk/day * 365.25 * 10)
-        // Curve I (F-724): from the 1.0 fork height the subsidy falls geometrically from
-        // nForkSubsidy to the tail at nBootstrapBlocks. The real height is set at the 1.0
-        // candidate (F-724); until then the fork never activates.
-        consensus.nPQForkHeight = std::numeric_limits<int>::max();
+        // Curve I (F-724): from the fork height the subsidy falls geometrically from nForkSubsidy
+        // to the tail at nBootstrapBlocks. Publictest is post-quantum from block 1 (F-726) and
+        // ignores -testactivationheight.
+        consensus.nPQForkHeight = 1;
         consensus.nForkSubsidy  = 5 * COIN;
         // secp256k1 sunset (F-724): from this height, spends authorised only by secp256k1
-        // signatures are invalid. The height is set at the 1.0 candidate (F-724); until then never.
-        consensus.nSecpSunsetHeight = std::numeric_limits<int>::max();
+        // signatures are invalid. On publictest that is from block 2 (F-726).
+        consensus.nSecpSunsetHeight = 2;
         consensus.nPowTargetTimespan = 144 * 5 * 60; // = mainnet: retarget interval 144 blocks (12h)
         consensus.nPowTargetSpacing = 5 * 60; // Quicksilver: 5-minute block target
         consensus.fPowAllowMinDifficultyBlocks = false; // = mainnet. The min-difficulty walk-back is what masked the genesis nBits defect; a rehearsal must not carry a valve mainnet lacks.
         consensus.fPowNoRetargeting = false; // = mainnet: the retarget is the code P1 exists to exercise.
-        consensus.nRuleChangeActivationThreshold = 1815; // = mainnet (90% of 2016); inert while every deployment is ALWAYS/NEVER_ACTIVE, but held equal so the parity guard is a plain equality
-        consensus.nMinerConfirmationWindow = 2016; // BIP9 signalling window; deliberately NOT the retarget interval (144)
-        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
-        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
-        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].min_activation_height = 0; // No activation delay
-
-        // Deployment of Taproot (BIPs 340-342)
-        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].bit = 2;
-        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
-        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].min_activation_height = 0; // No activation delay
 
         // publictest carries no trust anchors, so both stay null.
         consensus.nMinimumChainWork = uint256{};
@@ -341,7 +305,6 @@ public:
                                            std::end(chainparams_seed_publictest));
 
         base58Prefixes[PUBKEY_ADDRESS] = std::vector<unsigned char>(1,55);   // Quicksilver publictest 'P...'
-        base58Prefixes[SCRIPT_ADDRESS] = std::vector<unsigned char>(1,117);  // Quicksilver publictest 'p...'
         base58Prefixes[SECRET_KEY] =     std::vector<unsigned char>(1,149);  // Quicksilver publictest WIF 'P...'
         base58Prefixes[EXT_PUBLIC_KEY] = {0x03, 0xE2, 0xB9, 0x43}; // Quicksilver publictest "pqub"
         base58Prefixes[EXT_SECRET_KEY] = {0x03, 0xE2, 0xB5, 0x09}; // Quicksilver publictest "pqrv"
@@ -372,12 +335,6 @@ public:
     {
         m_chain_type = ChainType::SANDBOX;
         m_slip44_coin_type = 1; // SLIP-44 testnet (all coins)
-        consensus.BIP34Height = 1; // Always active unless overridden
-        consensus.BIP65Height = 1;  // Always active unless overridden
-        consensus.BIP66Height = 1;  // Always active unless overridden
-        consensus.CSVHeight = 1;    // Always active unless overridden
-        consensus.SegwitHeight = 0; // Always active unless overridden
-        consensus.MinBIP9WarningHeight = 0;
         consensus.powLimit = uint256{"7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
         consensus.nEdgeBits = 19; // Quicksilver sandbox block PoW (Cuckatoo, tiny graph for instant tests)
         // Restore upstream's trivial-but-real sandbox PoW: block PoW checks the target but
@@ -407,27 +364,17 @@ public:
         consensus.nInitialSubsidy  = 50 * COIN;
         consensus.nTailSubsidy     = 1 * COIN;
         consensus.nBootstrapBlocks = 150;
-        // Curve I (F-724): off unless -testactivationheight=pqfork@<height> sets it.
-        consensus.nPQForkHeight = opts.pq_fork_height.value_or(std::numeric_limits<int>::max());
+        // Curve I and the secp256k1 sunset (F-724): by default the fork is at block 1 and the
+        // sunset at block 2 (F-726). Once either height is given, an unset one means never:
+        // pqfork@<height> alone leaves the sunset off, and pqfork@never leaves both off.
+        const bool pq_heights_given{opts.pq_fork_height || opts.secp_sunset_height};
+        consensus.nPQForkHeight = pq_heights_given ? opts.pq_fork_height.value_or(std::numeric_limits<int>::max()) : 1;
         consensus.nForkSubsidy  = 5 * COIN;
-        // secp256k1 sunset (F-724): off unless -testactivationheight=secpsunset@<height> sets it.
-        consensus.nSecpSunsetHeight = opts.secp_sunset_height.value_or(std::numeric_limits<int>::max());
+        consensus.nSecpSunsetHeight = pq_heights_given ? opts.secp_sunset_height.value_or(std::numeric_limits<int>::max()) : 2;
         consensus.nPowTargetTimespan = 24 * 60 * 60; // one day
         consensus.nPowTargetSpacing = 5 * 60; // Quicksilver: 5-minute block target
         consensus.fPowAllowMinDifficultyBlocks = true;
         consensus.fPowNoRetargeting = true;
-        consensus.nRuleChangeActivationThreshold = 108; // 75% for testchains
-        consensus.nMinerConfirmationWindow = 144; // Faster than normal for sandbox (144 instead of 2016)
-
-        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
-        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = 0;
-        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].min_activation_height = 0; // No activation delay
-
-        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].bit = 2;
-        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
-        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].min_activation_height = 0; // No activation delay
 
         // sandbox carries no trust anchors; only unit tests pass some in.
         consensus.nMinimumChainWork = uint256{};
@@ -443,32 +390,6 @@ public:
         nPruneAfterHeight = opts.fastprune ? 100 : 1000;
         m_assumed_blockchain_size = 0;
         m_assumed_chain_state_size = 0;
-
-        for (const auto& [dep, height] : opts.activation_heights) {
-            switch (dep) {
-            case Consensus::BuriedDeployment::DEPLOYMENT_SEGWIT:
-                consensus.SegwitHeight = int{height};
-                break;
-            case Consensus::BuriedDeployment::DEPLOYMENT_HEIGHTINCB:
-                consensus.BIP34Height = int{height};
-                break;
-            case Consensus::BuriedDeployment::DEPLOYMENT_DERSIG:
-                consensus.BIP66Height = int{height};
-                break;
-            case Consensus::BuriedDeployment::DEPLOYMENT_CLTV:
-                consensus.BIP65Height = int{height};
-                break;
-            case Consensus::BuriedDeployment::DEPLOYMENT_CSV:
-                consensus.CSVHeight = int{height};
-                break;
-            }
-        }
-
-        for (const auto& [deployment_pos, version_bits_params] : opts.version_bits_parameters) {
-            consensus.vDeployments[deployment_pos].nStartTime = version_bits_params.start_time;
-            consensus.vDeployments[deployment_pos].nTimeout = version_bits_params.timeout;
-            consensus.vDeployments[deployment_pos].min_activation_height = version_bits_params.min_activation_height;
-        }
 
         const char* pszTimestamp = "Quicksilver sandbox genesis 2026-08-24 - feeless per-tx PoW";
         // Quicksilver mark: provably-unspendable OP_RETURN genesis coinbase output.
@@ -498,7 +419,6 @@ public:
         };
 
         base58Prefixes[PUBKEY_ADDRESS] = std::vector<unsigned char>(1,63);   // Quicksilver sandbox 'S...'
-        base58Prefixes[SCRIPT_ADDRESS] = std::vector<unsigned char>(1,125);  // Quicksilver sandbox 's...'
         base58Prefixes[SECRET_KEY] =     std::vector<unsigned char>(1,170);  // Quicksilver sandbox WIF 'S...'
         base58Prefixes[EXT_PUBLIC_KEY] = {0x04, 0x21, 0x18, 0xFF}; // Quicksilver sandbox "squb"
         base58Prefixes[EXT_SECRET_KEY] = {0x04, 0x21, 0x14, 0xC4}; // Quicksilver sandbox "sqrv"

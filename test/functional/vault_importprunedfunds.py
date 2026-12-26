@@ -6,7 +6,6 @@
 """Test the importprunedfunds and removeprunedfunds RPCs."""
 from decimal import Decimal
 
-from test_framework.address import key_to_p2wpkh
 from test_framework.blocktools import COINBASE_MATURITY
 from test_framework.messages import (
     CMerkleBlock,
@@ -17,7 +16,7 @@ from test_framework.util import (
     assert_equal,
     assert_raises_rpc_error,
 )
-from test_framework.vault_util import generate_keypair
+from test_framework.vault import create_deterministic_address_shg1_slhdsa
 
 
 class ImportPrunedFundsTest(QuicksilverTestFramework):
@@ -39,10 +38,10 @@ class ImportPrunedFundsTest(QuicksilverTestFramework):
         address1 = self.nodes[0].getnewaddress()
         # pubkey
         address2 = self.nodes[0].getnewaddress()
-        # privkey
-        address3_privkey, address3_pubkey = generate_keypair(wif=True)
-        address3 = key_to_p2wpkh(address3_pubkey)
-        self.nodes[0].importprivkey(address3_privkey)
+        # privkey: a single-key slh() descriptor, as witness v2 is the only output type a block
+        # takes from block 1 on this chain (D8)
+        address3, address3_desc = create_deterministic_address_shg1_slhdsa("importprunedfunds address3")
+        assert self.nodes[0].importdescriptors([{"desc": address3_desc, "timestamp": "now"}])[0]["success"]
 
         # Check only one address
         address_info = self.nodes[0].getaddressinfo(address1)
@@ -96,7 +95,7 @@ class ImportPrunedFundsTest(QuicksilverTestFramework):
 
         # Import with private key with no rescan
         w1 = self.nodes[1].get_vault_rpc(self.default_vault_name)
-        w1.importprivkey(privkey=address3_privkey, rescan=False)
+        assert w1.importdescriptors([{"desc": address3_desc, "timestamp": "now"}])[0]["success"]
         w1.importprunedfunds(rawtxn3, proof3)
         assert [tx for tx in w1.listtransactions() if tx['txid'] == txnid3]
         balance3 = w1.getbalance()

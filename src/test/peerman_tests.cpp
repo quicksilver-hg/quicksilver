@@ -8,6 +8,7 @@
 #include <node/miner.h>
 #include <net_processing.h>
 #include <pow.h>
+#include <test/util/pq.h>
 #include <test/util/setup_common.h>
 #include <validation.h>
 
@@ -23,7 +24,10 @@ static void mineBlock(const node::NodeContext& node, std::chrono::seconds block_
 {
     auto curr_time = GetTime<std::chrono::seconds>();
     SetMockTime(block_time); // update time so the block is created with it
-    CBlock block = node::BlockAssembler{node.chainman->ActiveChainstate(), nullptr, {}}.CreateNewBlock()->block;
+    // The coinbase pays witness v2: outputs are witness v2 or OP_RETURN from the post-quantum fork (D8).
+    node::BlockAssembler::Options options;
+    options.coinbase_output_script = pq_test::V2Script(pq_test::MakePQKey(/*tweak=*/1));
+    CBlock block = node::BlockAssembler{node.chainman->ActiveChainstate(), nullptr, options}.CreateNewBlock()->block;
     SolveBlockPoW(block, node.chainman->GetConsensus());
     block.fChecked = true; // little speedup
     SetMockTime(curr_time); // process block at current time

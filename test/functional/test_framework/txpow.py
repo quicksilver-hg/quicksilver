@@ -5,7 +5,8 @@
 """Helpers for Quicksilver per-transaction proof-of-work in functional tests."""
 
 from test_framework.cuckatoo import solve_trivial
-from test_framework.messages import tx_from_hex
+from test_framework.messages import CTxInWitness, tx_from_hex
+from test_framework.slhdsa import SIGNATURE_SIZE as SLHDSA_SIGNATURE_SIZE
 
 
 # The cheap sandbox target for a small transaction. solve_trivial() grinds a cycle
@@ -86,3 +87,28 @@ def prove_raw_tx_pow(tx_hex, node, *, target_int=DEFAULT_TXPOW_TARGET):
     tx = tx_from_hex(tx_hex)
     prove_tx_pow(tx, anchor_height=node.getblockcount(), target_int=target_int)
     return tx.serialize().hex()
+
+
+def prove_then_sign(signer, tx_hex, *, node, prevtxs=None, sighashtype=None, target_int=DEFAULT_TXPOW_TARGET, anchor_height=None):
+    """Prove an unsigned transaction, then sign it with a vault: the witness v2 order (F-623).
+
+    A DEFAULT or ALL slhdsa signature covers the PoW tail, so the vault signs only a proved
+    transaction. The proof is ground with a placeholder witness of a DEFAULT signature's exact
+    size on each witness v2 input (every input whose coin node does not show as another type),
+    so the signed transaction still meets its size-priced target. Then the placeholders are
+    cleared and signer (a vault RPC) signs. Returns signrawtransactionwithvault's result.
+    """
+    tx = tx_from_hex(tx_hex)
+    tx.wit.vtxinwit = [CTxInWitness() for _ in tx.vin]
+    for i, txin in enumerate(tx.vin):
+        coin = node.gettxout(f"{txin.prevout.hash:064x}", txin.prevout.n, True)
+        if coin is None or coin["output_script"]["type"] == "witness_v2_slhdsa":
+            tx.wit.vtxinwit[i].scriptWitness.stack = [bytes(SLHDSA_SIGNATURE_SIZE)]
+    prove_tx_pow(tx, anchor_height=node.getblockcount() if anchor_height is None else anchor_height, target_int=target_int)
+    tx.wit.vtxinwit = []
+    args = [tx.serialize().hex()]
+    if prevtxs is not None or sighashtype is not None:
+        args.append(prevtxs or [])
+    if sighashtype is not None:
+        args.append(sighashtype)
+    return signer.signrawtransactionwithvault(*args)

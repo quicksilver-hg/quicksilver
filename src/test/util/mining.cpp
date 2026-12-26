@@ -112,8 +112,15 @@ COutPoint MineBlock(const NodeContext& node, std::shared_ptr<CBlock>& block)
 }
 
 std::shared_ptr<CBlock> PrepareBlock(const NodeContext& node,
-                                     const BlockAssembler::Options& assembler_options)
+                                     const BlockAssembler::Options& assembler_options_in)
 {
+    // F-726: a test that leaves the placeholder coinbase script (OP_TRUE, node/types.h) mines to
+    // OP_RETURN, which a block may pay on both sides of the post-quantum fork (D8). Only this
+    // test helper changes; the node's own default stays.
+    BlockAssembler::Options assembler_options{assembler_options_in};
+    if (assembler_options.coinbase_output_script == CScript{} << OP_TRUE) {
+        assembler_options.coinbase_output_script = CScript{} << OP_RETURN;
+    }
     auto block = std::make_shared<CBlock>(
         BlockAssembler{Assert(node.chainman)->ActiveChainstate(), Assert(node.relaypool.get()), assembler_options}
             .CreateNewBlock()

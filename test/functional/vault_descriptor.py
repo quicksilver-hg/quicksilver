@@ -78,62 +78,51 @@ class VaultDescriptorTest(QuicksilverTestFramework):
         self.log.info("Making a vault")
         self.nodes[0].createvault(vault_name="desc1")
 
-        # A vault has 100 addresses for each shipped type: Base58 and Bech32, no Taproot (D5).
+        # A new vault has the slh() pair only (F-726), with min(-keypool, 20) = 20 addresses each.
         self.log.info("Checking vault info")
         vault_info = self.nodes[0].getvaultinfo()
         assert 'format' not in vault_info
         assert 'descriptors' not in vault_info
-        assert_equal(vault_info['keypoolsize'], 200)
-        assert_equal(vault_info['keypoolsize_hd_internal'], 200)
+        assert_equal(vault_info['keypoolsize'], 20)
+        assert_equal(vault_info['keypoolsize_hd_internal'], 20)
         assert 'keypoololdest' not in vault_info
 
         # Check that getnewaddress works
         self.log.info("Test that getnewaddress and getrawchangeaddress work")
 
-        addr = self.nodes[0].getnewaddress("", "base58")
+        # From block 1 the vault hands out only slhdsa addresses (D8): the base58, bech32 and bech32m
+        # cases went with getnewaddress's other address types.
+        addr = self.nodes[0].getnewaddress()
         addr_info = self.nodes[0].getaddressinfo(addr)
-        assert addr_info['desc'].startswith('pkh(')
-        assert_equal(addr_info['hdkeypath'], 'm/44h/1h/0h/0/0')
-
-        addr = self.nodes[0].getnewaddress("", "bech32")
-        addr_info = self.nodes[0].getaddressinfo(addr)
-        assert addr_info['desc'].startswith('wpkh(')
-        assert_equal(addr_info['hdkeypath'], 'm/84h/1h/0h/0/0')
-
-        # A new vault has no Taproot descriptor (D5), and the vault makes none (F-677).
-        refused = "Error: bech32m addresses cannot be created."
-        assert_raises_rpc_error(-12, refused, self.nodes[0].getnewaddress, "", "bech32m")
-        assert_raises_rpc_error(-12, refused, self.nodes[0].getrawchangeaddress, "bech32m")
-        assert_raises_rpc_error(-5, refused, self.nodes[0].createvaultdescriptor, "bech32m")
+        assert addr_info['desc'].startswith('slh(')
+        assert_equal(addr_info['hdkeypath'], 'm/360h/1h/0h/0h/0h')
 
         # Check that getrawchangeaddress works
-        addr = self.nodes[0].getrawchangeaddress("base58")
+        addr = self.nodes[0].getrawchangeaddress()
         addr_info = self.nodes[0].getaddressinfo(addr)
-        assert addr_info['desc'].startswith('pkh(')
-        assert_equal(addr_info['hdkeypath'], 'm/44h/1h/0h/1/0')
+        assert addr_info['desc'].startswith('slh(')
+        assert_equal(addr_info['hdkeypath'], 'm/360h/1h/0h/1h/0h')
 
-        addr = self.nodes[0].getrawchangeaddress("bech32")
-        addr_info = self.nodes[0].getaddressinfo(addr)
-        assert addr_info['desc'].startswith('wpkh(')
-        assert_equal(addr_info['hdkeypath'], 'm/84h/1h/0h/1/0')
+        # The vault makes no Taproot address or descriptor (D5, F-677). F-726: "bech32m" is no
+        # address type any more, so it is refused as an unknown type (-5; it was -12, refused as a
+        # type the vault does not hand out), with the same slhdsa-only message.
+        refused = "Error: Only slhdsa addresses are accepted."
+        assert_raises_rpc_error(-5, refused, self.nodes[0].getnewaddress, "", "bech32m")
+        assert_raises_rpc_error(-5, refused, self.nodes[0].getrawchangeaddress, "bech32m")
+        assert_raises_rpc_error(-5, refused, self.nodes[0].createvaultdescriptor, "bech32m")
 
-        self.log.info("A vault that holds active Taproot descriptors still loads, and makes no Taproot address")
+        # F-726 (owner ruling 2026-12-21): tr() is no descriptor any more. Its import is refused;
+        # vault_tr_descriptor_drop.py covers a vault that still holds tr() records.
+        self.log.info("A tr() descriptor is not imported")
         self.nodes[0].createvault(vault_name="desc_tr")
         tr_rpc = self.nodes[0].get_vault_rpc("desc_tr")
         tr_xprv = "sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7"
-        res = tr_rpc.importdescriptors([
-            {"desc": descsum_create(f"tr({tr_xprv}/86h/1h/0h/{int(internal)}/*)"), "timestamp": "now", "active": True, "internal": internal}
-            for internal in (False, True)
-        ])
-        assert all(r["success"] for r in res)
-        tr_rpc.unloadvault()
-        self.nodes[0].loadvault("desc_tr")
-        tr_descs = [d for d in tr_rpc.listdescriptors()["descriptors"] if d["desc"].startswith("tr(")]
-        assert_equal(len(tr_descs), 2)
-        assert all(d["active"] for d in tr_descs)
-        assert_raises_rpc_error(-12, refused, tr_rpc.getnewaddress, "", "bech32m")
-        assert_raises_rpc_error(-12, refused, tr_rpc.getrawchangeaddress, "bech32m")
-        assert tr_rpc.getnewaddress("", "bech32").startswith("shg1q")
+        tr_desc = descsum_create(f"tr({tr_xprv}/86h/1h/0h/0/*)")
+        res = tr_rpc.importdescriptors([{"desc": tr_desc, "timestamp": "now", "active": True}])
+        assert_equal(res[0]["success"], False)
+        assert_equal(res[0]["error"]["code"], -5)
+        assert_equal(res[0]["error"]["message"], f"'{tr_desc.split('#')[0]}' is not a valid descriptor function")
+        assert not any(d["desc"].startswith("tr(") for d in tr_rpc.listdescriptors()["descriptors"])
         tr_rpc.unloadvault()
 
         # Make a vault to receive coins at
@@ -147,7 +136,7 @@ class VaultDescriptorTest(QuicksilverTestFramework):
         # Make transactions
         self.log.info("Test sending and receiving")
         addr = recv_wrpc.getnewaddress()
-        send_wrpc.sendtoaddress(addr, 10)
+        send_wrpc.sendtoaddress(addr, 1)  # Curve I: one mature coinbase is at most 5 Hg
 
         self.log.info("Test encryption")
         # Get the master fingerprint before encrypt
@@ -163,23 +152,19 @@ class VaultDescriptorTest(QuicksilverTestFramework):
         info3 = send_wrpc.getaddressinfo(addr)
         assert_equal(info2['desc'], info3['desc'])
 
-        self.log.info("Test that getnewaddress still works after keypool is exhausted in an encrypted vault")
-        for _ in range(500):
-            send_wrpc.getnewaddress()
-
         self.log.info("Test that unlock is needed when deriving only hardened keys in an encrypted vault")
         with VaultUnlock(send_wrpc, "pass"):
             send_wrpc.importdescriptors([{
-                "desc": "wpkh(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/0h/*h)#ytnex03w",
+                "desc": descsum_create("slh(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/0h/*h)"),
                 "timestamp": "now",
                 "range": [0,10],
                 "active": True
             }])
-        # Exhaust keypool of 100
-        for _ in range(100):
-            send_wrpc.getnewaddress(address_type='bech32')
+        # Exhaust the slhdsa keypool of min(-keypool, 20) = 20
+        for _ in range(20):
+            send_wrpc.getnewaddress()
         # This should now error
-        assert_raises_rpc_error(-12, "Keypool ran out, please call keypoolrefill first", send_wrpc.getnewaddress, '', 'bech32')
+        assert_raises_rpc_error(-12, "Keypool ran out, please call keypoolrefill first", send_wrpc.getnewaddress)
 
         self.log.info("Test born encrypted vaults")
         self.nodes[0].createvault('desc_enc', False, False, 'pass', False, True)
@@ -196,62 +181,6 @@ class VaultDescriptorTest(QuicksilverTestFramework):
         nopriv_rpc = self.nodes[0].get_vault_rpc('desc_no_priv')
         assert_raises_rpc_error(-4, 'This vault has no available keys', nopriv_rpc.getnewaddress)
 
-        self.log.info("Test descriptor exports")
-        self.nodes[0].createvault(vault_name='desc_export')
-        exp_rpc = self.nodes[0].get_vault_rpc('desc_export')
-        # Exports are checked for every type the vault makes (no tr(): D5, F-677).
-        self.nodes[0].createvault(vault_name='desc_import', disable_private_keys=True)
-        imp_rpc = self.nodes[0].get_vault_rpc('desc_import')
-
-        addr_types = [('base58', False, 'pkh(', '44h/1h/0h', -13),
-                      ('bech32', False, 'wpkh(', '84h/1h/0h', -13),
-                      ('base58', True, 'pkh(', '44h/1h/0h', -13),
-                      ('bech32', True, 'wpkh(', '84h/1h/0h', -13)]
-
-        for addr_type, internal, desc_prefix, deriv_path, int_idx in addr_types:
-            int_str = 'internal' if internal else 'external'
-
-            self.log.info("Testing descriptor address type for {} {}".format(addr_type, int_str))
-            if internal:
-                addr = exp_rpc.getrawchangeaddress(address_type=addr_type)
-            else:
-                addr = exp_rpc.getnewaddress(address_type=addr_type)
-            desc = exp_rpc.getaddressinfo(addr)['parent_desc']
-            assert_equal(desc_prefix, desc[0:len(desc_prefix)])
-            idx = desc.index('/') + 1
-            assert_equal(deriv_path, desc[idx:idx + 9])
-            if internal:
-                assert_equal('1', desc[int_idx])
-            else:
-                assert_equal('0', desc[int_idx])
-
-            self.log.info("Testing the same descriptor is returned for address type {} {}".format(addr_type, int_str))
-            for i in range(0, 10):
-                if internal:
-                    addr = exp_rpc.getrawchangeaddress(address_type=addr_type)
-                else:
-                    addr = exp_rpc.getnewaddress(address_type=addr_type)
-                test_desc = exp_rpc.getaddressinfo(addr)['parent_desc']
-                assert_equal(desc, test_desc)
-
-            self.log.info("Testing import of exported {} descriptor".format(addr_type))
-            imp_rpc.importdescriptors([{
-                'desc': desc,
-                'active': True,
-                'next_index': 11,
-                'timestamp': 'now',
-                'internal': internal
-            }])
-
-            for i in range(0, 10):
-                if internal:
-                    exp_addr = exp_rpc.getrawchangeaddress(address_type=addr_type)
-                    imp_addr = imp_rpc.getrawchangeaddress(address_type=addr_type)
-                else:
-                    exp_addr = exp_rpc.getnewaddress(address_type=addr_type)
-                    imp_addr = imp_rpc.getnewaddress(address_type=addr_type)
-                assert_equal(exp_addr, imp_addr)
-
         self.log.info("Test that a never-shipped leftover key type does not prevent load")
         self.nodes[0].createvault(vault_name="crashme")
         self.nodes[0].unloadvault("crashme")
@@ -267,7 +196,7 @@ class VaultDescriptorTest(QuicksilverTestFramework):
         self.log.info("A wrongly typed field fails only its own importdescriptors request (S0200-A-04)")
         self.nodes[0].createvault(vault_name="badtype", disable_private_keys=True, blank=True)
         badtype = self.nodes[0].get_vault_rpc("badtype")
-        good_desc = descsum_create("pk(0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798)")
+        good_desc = descsum_create("pkh(0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798)")
         results = badtype.importdescriptors([
             {"desc": good_desc, "timestamp": "now", "active": "yes"},
             {"desc": good_desc, "timestamp": "now"},

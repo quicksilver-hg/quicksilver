@@ -25,7 +25,7 @@ RPCHelpMan getnewaddress()
                 "so payments received with the address will be associated with 'label'.\n",
                 {
                     {"label", RPCArg::Type::STR, RPCArg::Default{""}, "The label name for the address to be linked to. It can also be set to the empty string \"\" to represent the default label. The label does not need to exist, it will be created if there is no label by the given name."},
-                    {"address_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -addresstype"}, "The address type to use. Options are \"base58\", \"bech32\" and \"slhdsa\"."},
+                    {"address_type", RPCArg::Type::STR, RPCArg::Default{"slhdsa"}, "The address type to use. The only option is \"slhdsa\"."},
                 },
                 RPCResult{
                     RPCResult::Type::STR, "address", "The new Quicksilver address"
@@ -52,7 +52,7 @@ RPCHelpMan getnewaddress()
     if (!request.params[1].isNull()) {
         std::optional<OutputType> parsed = ParseOutputType(request.params[1].get_str());
         if (!parsed) {
-            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Unknown address type '%s'", request.params[1].get_str()));
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, OnlySLHDSAError().original);
         }
         output_type = parsed.value();
     }
@@ -73,7 +73,7 @@ RPCHelpMan getrawchangeaddress()
                 "\nReturns a new Quicksilver address, for receiving change.\n"
                 "This is for use with raw transactions, NOT normal use.\n",
                 {
-                    {"address_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The address type to use. Options are \"base58\", \"bech32\" and \"slhdsa\"."},
+                    {"address_type", RPCArg::Type::STR, RPCArg::Default{"slhdsa"}, "The address type to use. The only option is \"slhdsa\"."},
                 },
                 RPCResult{
                     RPCResult::Type::STR, "address", "The address"
@@ -93,12 +93,11 @@ RPCHelpMan getrawchangeaddress()
         throw JSONRPCError(RPC_VAULT_ERROR, "Error: This vault has no available keys");
     }
 
-    // -changetype if set, else the vault's choice; from the post-quantum fork height always slhdsa (D8).
-    OutputType output_type = pvault->TransactionChangeType(pvault->m_default_change_type, {});
+    OutputType output_type = pvault->GetDefaultAddressType();
     if (!request.params[0].isNull()) {
         std::optional<OutputType> parsed = ParseOutputType(request.params[0].get_str());
         if (!parsed) {
-            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Unknown address type '%s'", request.params[0].get_str()));
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, OnlySLHDSAError().original);
         }
         output_type = parsed.value();
     }
@@ -256,44 +255,9 @@ class DescribeVaultAddressVisitor
 public:
     const SigningProvider * const provider;
 
-    // NOLINTNEXTLINE(misc-no-recursion)
-    void ProcessSubScript(const CScript& subscript, UniValue& obj) const
-    {
-        // Always present: script type and redeemscript
-        std::vector<std::vector<unsigned char>> solutions_data;
-        TxoutType which_type = Solver(subscript, solutions_data);
-        obj.pushKV("script", GetTxnOutputType(which_type));
-        obj.pushKV("hex", HexStr(subscript));
-
-        CTxDestination embedded;
-        if (ExtractDestination(subscript, embedded)) {
-            // Only when the script corresponds to an address.
-            UniValue subobj(UniValue::VOBJ);
-            UniValue detail = DescribeAddress(embedded);
-            subobj.pushKVs(std::move(detail));
-            UniValue vault_detail = std::visit(*this, embedded);
-            subobj.pushKVs(std::move(vault_detail));
-            subobj.pushKV("address", EncodeDestination(embedded));
-            subobj.pushKV("output_script", HexStr(subscript));
-            // Always report the pubkey at the top level, so that `getnewaddress()['pubkey']` always works.
-            if (subobj.exists("pubkey")) obj.pushKV("pubkey", subobj["pubkey"]);
-            obj.pushKV("embedded", std::move(subobj));
-        } else if (which_type == TxoutType::MULTISIG) {
-            // Also report some information on multisig scripts (which do not have a corresponding address).
-            obj.pushKV("sigsrequired", solutions_data[0][0]);
-            UniValue pubkeys(UniValue::VARR);
-            for (size_t i = 1; i < solutions_data.size() - 1; ++i) {
-                CPubKey key(solutions_data[i].begin(), solutions_data[i].end());
-                pubkeys.push_back(HexStr(key));
-            }
-            obj.pushKV("pubkeys", std::move(pubkeys));
-        }
-    }
-
     explicit DescribeVaultAddressVisitor(const SigningProvider* _provider) : provider(_provider) {}
 
     UniValue operator()(const CNoDestination& dest) const { return UniValue(UniValue::VOBJ); }
-    UniValue operator()(const PubKeyDestination& dest) const { return UniValue(UniValue::VOBJ); }
 
     UniValue operator()(const PKHash& pkhash) const
     {
@@ -303,17 +267,6 @@ public:
         if (provider && provider->GetPubKey(keyID, vchPubKey)) {
             obj.pushKV("pubkey", HexStr(vchPubKey));
             obj.pushKV("iscompressed", vchPubKey.IsCompressed());
-        }
-        return obj;
-    }
-
-    // NOLINTNEXTLINE(misc-no-recursion)
-    UniValue operator()(const ScriptHash& scripthash) const
-    {
-        UniValue obj(UniValue::VOBJ);
-        CScript subscript;
-        if (provider && provider->GetCScript(ToScriptID(scripthash), subscript)) {
-            ProcessSubScript(subscript, obj);
         }
         return obj;
     }
@@ -328,21 +281,6 @@ public:
         return obj;
     }
 
-    // NOLINTNEXTLINE(misc-no-recursion)
-    UniValue operator()(const WitnessV0ScriptHash& id) const
-    {
-        UniValue obj(UniValue::VOBJ);
-        CScript subscript;
-        CRIPEMD160 hasher;
-        uint160 hash;
-        hasher.Write(id.begin(), 32).Finalize(hash.begin());
-        if (provider && provider->GetCScript(CScriptID(hash), subscript)) {
-            ProcessSubScript(subscript, obj);
-        }
-        return obj;
-    }
-
-    UniValue operator()(const WitnessV1Taproot& id) const { return UniValue(UniValue::VOBJ); }
     UniValue operator()(const WitnessV2SLHDSA& id) const
     {
         // F-724: the witness v2 program is the SLH-DSA public key itself.
@@ -350,7 +288,6 @@ public:
         obj.pushKV("pubkey", HexStr(id.GetPubKey()));
         return obj;
     }
-    UniValue operator()(const WitnessUnknown& id) const { return UniValue(UniValue::VOBJ); }
 };
 
 static UniValue DescribeVaultAddress(const CVault& vault, const CTxDestination& dest)
@@ -382,26 +319,11 @@ RPCHelpMan getaddressinfo()
                         {RPCResult::Type::BOOL, "solvable", "If we know how to spend coins sent to this address, ignoring the possible lack of private keys."},
                         {RPCResult::Type::STR, "desc", /*optional=*/true, "A descriptor for spending coins sent to this address (only when solvable)."},
                         {RPCResult::Type::STR, "parent_desc", /*optional=*/true, "The descriptor used to derive this address"},
-                        {RPCResult::Type::BOOL, "isscript", /*optional=*/true, "If the key is a script."},
                         {RPCResult::Type::BOOL, "ischange", "If the address was used for change output."},
                         {RPCResult::Type::BOOL, "iswitness", "If the address is a witness address."},
                         {RPCResult::Type::NUM, "witness_version", /*optional=*/true, "The version number of the witness program."},
                         {RPCResult::Type::STR_HEX, "witness_program", /*optional=*/true, "The hex value of the witness program."},
-                        {RPCResult::Type::STR, "script", /*optional=*/true, "The output script type. Only if isscript is true and the redeemscript is known. Possible\n"
-                                                                     "types: nonstandard, pubkey, pubkeyhash, scripthash, multisig, nulldata, anchor, witness_v0_keyhash,\n"
-                            "witness_v0_scripthash, witness_v1_taproot, witness_unknown."},
-                        {RPCResult::Type::STR_HEX, "hex", /*optional=*/true, "The redeemscript for the p2sh address."},
-                        {RPCResult::Type::ARR, "pubkeys", /*optional=*/true, "Array of pubkeys associated with the known redeemscript (only if script is multisig).",
-                        {
-                            {RPCResult::Type::STR, "pubkey", ""},
-                        }},
-                        {RPCResult::Type::NUM, "sigsrequired", /*optional=*/true, "The number of signatures required to spend multisig output (only if script is multisig)."},
-                        {RPCResult::Type::STR_HEX, "pubkey", /*optional=*/true, "The hex value of the raw public key for single-key addresses (possibly embedded in P2SH or P2WSH)."},
-                        {RPCResult::Type::OBJ, "embedded", /*optional=*/true, "Information about the address embedded in P2SH or P2WSH, if relevant and known.",
-                        {
-                            {RPCResult::Type::ELISION, "", "Includes all getaddressinfo output fields for the embedded address, excluding metadata (timestamp, hdkeypath)\n"
-                            "and relation to the vault (ismine)."},
-                        }},
+                        {RPCResult::Type::STR_HEX, "pubkey", /*optional=*/true, "The hex value of the raw public key for single-key addresses."},
                         {RPCResult::Type::BOOL, "iscompressed", /*optional=*/true, "If the pubkey is compressed."},
                         {RPCResult::Type::NUM_TIME, "timestamp", /*optional=*/true, "The creation time of the key, if available, expressed in " + UNIX_EPOCH_TIME + "."},
                         {RPCResult::Type::STR, "hdkeypath", /*optional=*/true, "The HD keypath, if the key is HD and available."},

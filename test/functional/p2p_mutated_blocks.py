@@ -35,7 +35,6 @@ class MutatedBlocksTest(QuicksilverTestFramework):
         self.num_nodes = 1
         self.extra_args = [
             [
-                "-testactivationheight=segwit@1", # causes unconnected headers/blocks to not have segwit considered deployed
                 "-txpownocycle=1",
             ],
         ]

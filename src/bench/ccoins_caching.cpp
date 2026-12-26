@@ -35,7 +35,7 @@ static void CCoinsCaching(benchmark::Bench& bench)
     t1.vin.resize(3);
     t1.vin[0].prevout.hash = dummyTransactions[0].GetHash();
     t1.vin[0].prevout.n = 1;
-    t1.vin[0].scriptSig << std::vector<unsigned char>(65, 0);
+    t1.vin[0].scriptWitness.stack = {std::vector<unsigned char>(65, 0), std::vector<unsigned char>(33, 4)};
     t1.vin[1].prevout.hash = dummyTransactions[1].GetHash();
     t1.vin[1].prevout.n = 0;
     t1.vin[1].scriptSig << std::vector<unsigned char>(65, 0) << std::vector<unsigned char>(33, 4);

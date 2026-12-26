@@ -257,12 +257,10 @@ BOOST_AUTO_TEST_CASE(blockfilter_all_elements_skipped)
     BOOST_CHECK(block_filter.GetEncodedFilter() == empty_gcs);
 }
 
-BOOST_FIXTURE_TEST_CASE(blockfilter_header_chain_at_testchain100_tip, TestChain100Setup)
+namespace {
+//! The BASIC filter header at the tip of TestChain100Setup's chain, chained from genesis.
+uint256 FilterHeaderAtTestChain100Tip(const node::NodeContext& m_node)
 {
-    // One constant covering extraction, encoding and header chaining together, over a real
-    // chain rather than hand-built blocks. Any change to how elements are selected, how the
-    // filter is encoded, or how headers chain moves this line and nothing else -- the same
-    // trick TestChain100Setup already plays with its committed tip hash.
     LOCK(cs_main);
     const CChain& chain = m_node.chainman->ActiveChain();
     BOOST_REQUIRE_EQUAL(chain.Height(), 100);
@@ -285,6 +283,19 @@ BOOST_FIXTURE_TEST_CASE(blockfilter_header_chain_at_testchain100_tip, TestChain1
         filter_header = BlockFilter(BlockFilterType::BASIC, block, block_undo).ComputeHeader(filter_header);
     }
 
+    return filter_header;
+}
+
+} // namespace
+
+BOOST_FIXTURE_TEST_CASE(blockfilter_header_chain_at_testchain100_tip, TestChain100Setup)
+{
+    // One constant covering extraction, encoding and header chaining together, over a real
+    // chain rather than hand-built blocks. Any change to how elements are selected, how the
+    // filter is encoded, or how headers chain moves this line and nothing else -- the same
+    // trick TestChain100Setup already plays with its committed tip hash.
+    const uint256 filter_header{FilterHeaderAtTestChain100Tip(m_node)};
+
     // Derived from a run, not predicted.
     //
     // WARNING: if this goes red, do not regenerate the constant to make it pass. It moves
@@ -293,8 +304,13 @@ BOOST_FIXTURE_TEST_CASE(blockfilter_header_chain_at_testchain100_tip, TestChain1
     // hash assertion moves in the same commit -- or filter extraction, encoding or header
     // chaining changed, which is the defect this test exists to catch. Only the first is a
     // reason to re-derive, and it wants a note here saying which remint did it.
+    //
+    // Re-derived for F-726: the fixture runs post-quantum from block 1, so its 100 coinbases pay
+    // a witness v2 script (D8) and follow Curve I, which moved its tip hash and these filter
+    // elements. When it was re-derived, the same chain with the fork off still yielded the former
+    // constant (df4bc042...4078ba), so filter extraction, encoding and chaining did not change.
     BOOST_CHECK_EQUAL(filter_header.ToString(),
-                      "df4bc0420251ec7b7491b49ecb6e4bf2659198b859b17844d7cacd096a4078ba");
+                      "376f5254d394fdd886054a60e3dd41a283ea16d13e94fef0ddac9c09c8d15c22");
 }
 
 BOOST_AUTO_TEST_CASE(blockfilter_basic_test)

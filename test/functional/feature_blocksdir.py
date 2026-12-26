@@ -30,7 +30,7 @@ class BlocksdirTest(QuicksilverTestFramework):
         self.log.info("Starting with existing blocksdir ...")
         self.start_node(0, [f"-blocksdir={blocksdir_path}"])
         self.log.info("mining blocks..")
-        self.generatetoaddress(self.nodes[0], 10, self.nodes[0].get_deterministic_priv_key().address)
+        self.generatetoaddress(self.nodes[0], 10, self.nodes[0].get_deterministic_payout_address())
         assert (blocksdir_path / self.chain / "blocks" / "blk00000.dat").is_file()
         assert (self.nodes[0].blocks_path / "index").is_dir()
 

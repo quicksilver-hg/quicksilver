@@ -97,7 +97,6 @@ The Quicksilver repo's [root README](../README.md) contains relevant information
 - [Init Scripts (systemd/upstart/openrc)](init.md)
 - [Managing Vaults](managing-vaults.md)
 - [GPU Solver](gpu-solver.md)
-- [Offline Signing Tutorial](offline-signing-tutorial.md)
 - [P2P bad ports definition and list](p2p-bad-ports.md)
 - [PSQT support](psqt.md)
 - [Reduce Memory](reduce-memory.md)

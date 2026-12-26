@@ -31,7 +31,6 @@ enum class TransactionError {
     CONSENSUS_INVALID,
     RELAYPOOL_ERROR,
     MAX_BURN_EXCEEDED,
-    INVALID_PACKAGE,
 };
 
 struct BlockCreateOptions {
@@ -50,14 +49,14 @@ struct BlockCreateOptions {
      */
     size_t coinbase_output_max_additional_sigops{400};
     /**
-     * Script for the coinbase output. Production paths that mine a block
-     * supply a payout script. The default is a placeholder for tests and the
-     * getblocktemplate RPC, whose caller constructs its own coinbase.
+     * Script for the coinbase output. Every caller supplies one: there is no
+     * placeholder default, and CreateNewBlock refuses an empty script (F-690).
+     * getblocktemplate, whose caller constructs its own coinbase, passes OP_RETURN.
      *
      * The caller must account for coinbase weight in block_reserved_weight and
      * for output sigops in coinbase_output_max_additional_sigops.
      */
-    CScript coinbase_output_script{CScript() << OP_TRUE};
+    CScript coinbase_output_script;
     /**
      * Claim the block's full ceiling, the subsidy plus each included
      * transaction's mint allowance. False makes the coinbase pay 0, so neither

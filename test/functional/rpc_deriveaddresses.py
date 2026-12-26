@@ -45,11 +45,15 @@ class DeriveaddressesTest(QuicksilverTestFramework):
 
         assert_raises_rpc_error(-8, "Range should be greater or equal than 0", self.nodes[0].deriveaddresses, descsum_create("wpkh(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/1/1/*)"), [-1, 0])
 
-        combo_descriptor = descsum_create("combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/1/1/0)")
-        assert_equal(self.nodes[0].deriveaddresses(combo_descriptor), ["SaSXYGH84fpqjiUGeo2WBFtkmbSQgzgsxB", address])
+        pkh_descriptor = descsum_create("pkh(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/1/1/0)")
+        # F-726: combo() is gone; its P2PKH address comes from pkh() (and its P2WPKH one, above, from wpkh()).
+        assert_equal(self.nodes[0].deriveaddresses(pkh_descriptor), ["SaSXYGH84fpqjiUGeo2WBFtkmbSQgzgsxB"])
+        for removed in ["combo", "pk"]:
+            desc = f"{removed}(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/1/1/0)"
+            assert_raises_rpc_error(-5, f"'{desc}' is not a valid descriptor function", self.nodes[0].deriveaddresses, descsum_create(desc))
 
-        # P2PK does not have a valid address
-        assert_raises_rpc_error(-5, "Descriptor does not have a corresponding address", self.nodes[0].deriveaddresses, descsum_create("pk(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7)"))
+        # P2PK does not have a valid address (pk() is gone, F-726: its script as raw())
+        assert_raises_rpc_error(-5, "Descriptor does not have a corresponding address", self.nodes[0].deriveaddresses, descsum_create("raw(210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac)"))
 
         # Before #26275, quicksilver-daemon would crash when deriveaddresses was
         # called with derivation index 2147483647, which is the maximum
@@ -61,7 +65,8 @@ class DeriveaddressesTest(QuicksilverTestFramework):
         hardened_without_privkey_descriptor = descsum_create("wpkh(squb6UShJgvLuWbXhZQZ1fML1Lg1yCsWwqoXY4vG1H3hFXrcUJ3kMeYf22JbXHi8iWoZQ8d1QbA5SBPxQw68h2mUNLdXNVQ4F5kgSzf8F3ox7o6/1'/1/0)")
         assert_raises_rpc_error(-5, "Cannot derive script without private keys", self.nodes[0].deriveaddresses, hardened_without_privkey_descriptor)
 
-        bare_multisig_descriptor = descsum_create("multi(1,squb6UShJgvLuWbXhZQZ1fML1Lg1yCsWwqoXY4vG1H3hFXrcUJ3kMeYf22JbXHi8iWoZQ8d1QbA5SBPxQw68h2mUNLdXNVQ4F5kgSzf8F3ox7o6/1/1/0,squb6UShJgvLuWbXhZQZ1fML1Lg1yCsWwqoXY4vG1H3hFXrcUJ3kMeYf22JbXHi8iWoZQ8d1QbA5SBPxQw68h2mUNLdXNVQ4F5kgSzf8F3ox7o6/1/1/1)")
+        # A bare multisig has no address either (multi() is gone, F-726: its script as raw())
+        bare_multisig_descriptor = descsum_create("raw(51210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179851ae)")
         assert_raises_rpc_error(-5, "Descriptor does not have a corresponding address", self.nodes[0].deriveaddresses, bare_multisig_descriptor)
 
 if __name__ == '__main__':

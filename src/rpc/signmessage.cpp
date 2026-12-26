@@ -21,17 +21,13 @@ static RPCHelpMan verifymessage()
         "Verify a signed message for a public-key-hash address.",
         {
             {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "The Quicksilver address to use for the signature."},
-            {"signature", RPCArg::Type::STR, RPCArg::Optional::NO, "The signature provided by the signer in base 64 encoding (see signmessage)."},
+            {"signature", RPCArg::Type::STR, RPCArg::Optional::NO, "The signature provided by the signer in base 64 encoding."},
             {"message", RPCArg::Type::STR, RPCArg::Optional::NO, "The message that was signed."},
         },
         RPCResult{
             RPCResult::Type::BOOL, "", "If the signature is verified or not."
         },
         RPCExamples{
-            "\nUnlock the vault for 30 seconds\n"
-            + HelpExampleCli("vaultpassphrase", "\"mypassphrase\" 30") +
-            "\nCreate the signature\n"
-            + HelpExampleCli("signmessage", "\"QbURpsSa6XFTg61KScF1yntyVDVb1742e2\" \"my message\"") +
             "\nVerify the signature\n"
             + HelpExampleCli("verifymessage", "\"QbURpsSa6XFTg61KScF1yntyVDVb1742e2\" \"signature\" \"my message\"") +
             "\nAs a JSON-RPC call\n"
@@ -62,51 +58,10 @@ static RPCHelpMan verifymessage()
     };
 }
 
-static RPCHelpMan signmessagewithprivkey()
-{
-    return RPCHelpMan{"signmessagewithprivkey",
-        "\nSign a message with the private key of an address\n",
-        {
-            {"privkey", RPCArg::Type::STR, RPCArg::Optional::NO, "The private key to sign the message with."},
-            {"message", RPCArg::Type::STR, RPCArg::Optional::NO, "The message to create a signature of."},
-        },
-        RPCResult{
-            RPCResult::Type::STR, "signature", "The signature of the message encoded in base 64"
-        },
-        RPCExamples{
-            "\nCreate the signature\n"
-            + HelpExampleCli("signmessagewithprivkey", "\"privkey\" \"my message\"") +
-            "\nVerify the signature\n"
-            + HelpExampleCli("verifymessage", "\"QbURpsSa6XFTg61KScF1yntyVDVb1742e2\" \"signature\" \"my message\"") +
-            "\nAs a JSON-RPC call\n"
-            + HelpExampleRpc("signmessagewithprivkey", "\"privkey\", \"my message\"")
-        },
-        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
-        {
-            std::string strPrivkey = request.params[0].get_str();
-            std::string strMessage = request.params[1].get_str();
-
-            CKey key = DecodeSecret(strPrivkey);
-            if (!key.IsValid()) {
-                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid private key");
-            }
-
-            std::string signature;
-
-            if (!MessageSign(key, strMessage, signature)) {
-                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Sign failed");
-            }
-
-            return signature;
-        },
-    };
-}
-
 void RegisterSignMessageRPCCommands(CRPCTable& t)
 {
     static const CRPCCommand commands[]{
         {"util", &verifymessage},
-        {"util", &signmessagewithprivkey},
     };
     for (const auto& c : commands) {
         t.appendCommand(c.name, &c);

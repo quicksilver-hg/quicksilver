@@ -7,7 +7,7 @@ more of the same inputs. A replacement transaction may replace its directly
 conflicting transactions and their descendants in the relay pool if it passes all
 other consensus and policy rules and satisfies the replacement checks below.
 
-Quicksilver has no transaction-fee field or fee market. Package acceptance and
+Quicksilver has no transaction-fee field or fee market. Relay pool acceptance and
 replacement policy do not compare monetary fees. Transactions must preserve
 value exactly, and block inclusion uses per-transaction proof-of-work surplus
 where ordering is required. The same surplus-work rate used for relay pool eviction

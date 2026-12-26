@@ -28,7 +28,6 @@
 unsigned int GetStandardScriptVerifyFlags(int next_height, const Consensus::Params& params)
 {
     unsigned int flags{STANDARD_SCRIPT_VERIFY_FLAGS};
-    if (next_height >= params.nPQForkHeight) flags |= SCRIPT_VERIFY_PQ;
     if (next_height >= params.nSecpSunsetHeight) flags |= SCRIPT_VERIFY_NO_SECP;
     return flags;
 }
@@ -43,38 +42,13 @@ bool OutputsAllowedFromPQFork(const CTransaction& tx)
     return std::all_of(tx.vout.begin(), tx.vout.end(), [](const CTxOut& txout) { return IsAllowedOutputFromPQFork(txout.scriptPubKey); });
 }
 
-bool IsAllowedOutputBeforePQFork(const CScript& script)
-{
-    if (IsAllowedOutputFromPQFork(script)) return true;
-    std::vector<std::vector<unsigned char>> solutions;
-    const TxoutType type{Solver(script, solutions)};
-    return type == TxoutType::PUBKEYHASH || type == TxoutType::WITNESS_V0_KEYHASH;
-}
-
-bool OutputsAllowedBeforePQFork(const CTransaction& tx)
-{
-    return std::all_of(tx.vout.begin(), tx.vout.end(), [](const CTxOut& txout) { return IsAllowedOutputBeforePQFork(txout.scriptPubKey); });
-}
-
-bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_datacarrier_bytes, TxoutType& whichType, bool pq_active)
+bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_datacarrier_bytes, TxoutType& whichType)
 {
     std::vector<std::vector<unsigned char> > vSolutions;
     whichType = Solver(scriptPubKey, vSolutions);
 
     if (whichType == TxoutType::NONSTANDARD) {
         return false;
-    } else if (whichType == TxoutType::WITNESS_V2_SLHDSA) {
-        // Until the witness v2 rules are active the output is anyone-can-spend by consensus,
-        // so relaying one would only help someone lose coins.
-        if (!pq_active) return false;
-    } else if (whichType == TxoutType::MULTISIG) {
-        unsigned char m = vSolutions.front()[0];
-        unsigned char n = vSolutions.back()[0];
-        // Support up to x-of-3 multisig txns as standard
-        if (n < 1 || n > 3)
-            return false;
-        if (m < 1 || m > n)
-            return false;
     } else if (whichType == TxoutType::NULL_DATA) {
         if (!max_datacarrier_bytes || scriptPubKey.size() > *max_datacarrier_bytes) {
             return false;
@@ -84,7 +58,7 @@ bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_
     return true;
 }
 
-bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool pq_active, std::string& reason)
+bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, std::string& reason)
 {
     if (tx.version > TX_MAX_STANDARD_VERSION || tx.version < 1) {
         reason = "version";
@@ -103,14 +77,9 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
 
     for (const CTxIn& txin : tx.vin)
     {
-        // Biggest 'standard' txin involving only keys is a 15-of-15 P2SH
-        // multisig with compressed keys (remember the MAX_SCRIPT_ELEMENT_SIZE byte limit on
-        // redeemScript size). That works out to a (15*(33+1))+3=513 byte
-        // redeemScript, 513+1+15*(73+1)+3=1627 bytes of scriptSig, which
-        // we round off to 1650(MAX_STANDARD_SCRIPTSIG_SIZE) bytes for
-        // some minor future-proofing. That's also enough to spend a
-        // 20-of-20 CHECKMULTISIG scriptPubKey, though such a scriptPubKey
-        // is not considered standard.
+        // The only non-empty scriptSig a spend can carry is P2PKH's (a signature and a public key,
+        // at most 1+73+1+65 bytes). MAX_STANDARD_SCRIPTSIG_SIZE is larger: it was sized for P2SH
+        // multisig, and P2SH outputs can no longer be spent (F-726).
         if (txin.scriptSig.size() > MAX_STANDARD_SCRIPTSIG_SIZE) {
             reason = "scriptsig-size";
             return false;
@@ -124,7 +93,7 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
     unsigned int nDataOut = 0;
     TxoutType whichType;
     for (const CTxOut& txout : tx.vout) {
-        if (!::IsStandard(txout.scriptPubKey, max_datacarrier_bytes, whichType, pq_active)) {
+        if (!::IsStandard(txout.scriptPubKey, max_datacarrier_bytes, whichType)) {
             reason = "scriptpubkey";
             return false;
         }
@@ -159,9 +128,8 @@ static bool CheckSigopsBIP54(const CTransaction& tx, const CCoinsViewCache& inpu
         // This means sigops in the spent scriptPubKey count toward the limit.
         // `fAccurate` means correctly accounting sigops for CHECKMULTISIGs(VERIFY) with 16 pubkeys
         // or fewer. This method of accounting was introduced by BIP16, and BIP54 reuses it.
-        // The GetSigOpCount call on the previous scriptPubKey counts both bare and P2SH sigops.
         sigops += txin.scriptSig.GetSigOpCount(/*fAccurate=*/true);
-        sigops += prev_txo.scriptPubKey.GetSigOpCount(txin.scriptSig);
+        sigops += prev_txo.scriptPubKey.GetSigOpCount(/*fAccurate=*/true);
 
         if (sigops > MAX_TX_LEGACY_SIGOPS) {
             return false;
@@ -172,24 +140,10 @@ static bool CheckSigopsBIP54(const CTransaction& tx, const CCoinsViewCache& inpu
 }
 
 /**
- * Check transaction inputs to mitigate two
- * potential denial-of-service attacks:
- *
- * 1. scriptSigs with extra data stuffed into them,
- *    not consumed by scriptPubKey (or P2SH script)
- * 2. P2SH scripts with a crazy number of expensive
- *    CHECKSIG/CHECKMULTISIG operations
- *
- * Why bother? To avoid denial-of-service attacks; an attacker
- * can submit a standard HASH... OP_EQUAL transaction,
- * which will get accepted into blocks. The redemption
- * script can be anything; an attacker could use a very
- * expensive-to-check-upon-redemption script like:
- *   DUP CHECKSIG DROP ... repeated 100 times... OP_1
+ * Check that every input spends a standard output type, and the total number of non-witness
+ * sigops across the whole transaction, as per BIP54.
  *
  * Note that only the non-witness portion of the transaction is checked here.
- *
- * We also check the total number of non-witness sigops across the whole transaction, as per BIP54.
  */
 bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
 {
@@ -206,28 +160,10 @@ bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
 
         std::vector<std::vector<unsigned char> > vSolutions;
         TxoutType whichType = Solver(prev.scriptPubKey, vSolutions);
-        if (whichType == TxoutType::NONSTANDARD || whichType == TxoutType::WITNESS_UNKNOWN) {
-            // WITNESS_UNKNOWN failures are typically also caught with a policy
-            // flag in the script interpreter, but it can be helpful to catch
-            // this type of NONSTANDARD transaction earlier in transaction
-            // validation.
+        if (whichType == TxoutType::NONSTANDARD) {
+            // Consensus refuses these too (Consensus::CheckTxInputs), but it helps to catch
+            // such a transaction early.
             return false;
-        } else if (whichType == TxoutType::SCRIPTHASH) {
-            std::vector<std::vector<unsigned char> > stack;
-            // convert the scriptSig into a stack, so we can inspect the redeemScript
-            if (!EvalScript(stack, tx.vin[i].scriptSig, SCRIPT_VERIFY_NONE, BaseSignatureChecker(), SigVersion::BASE))
-                return false;
-            if (stack.empty())
-                return false;
-            CScript subscript(stack.back().begin(), stack.back().end());
-            int witness_version;
-            std::vector<unsigned char> witness_program;
-            if (subscript.IsWitnessProgram(witness_version, witness_program)) {
-                return false;
-            }
-            if (subscript.GetSigOpCount(true) > MAX_P2SH_SIGOPS) {
-                return false;
-            }
         }
     }
 
@@ -251,60 +187,12 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
         // get the scriptPubKey corresponding to this input:
         CScript prevScript = prev.scriptPubKey;
 
-        // witness stuffing detected
-        if (prevScript.IsPayToScriptHash()) {
-            return false;
-        }
-
         int witnessversion = 0;
         std::vector<unsigned char> witnessprogram;
 
         // Non-witness program must not be associated with any witness
         if (!prevScript.IsWitnessProgram(witnessversion, witnessprogram))
             return false;
-
-        // Check P2WSH standard limits
-        if (witnessversion == 0 && witnessprogram.size() == WITNESS_V0_SCRIPTHASH_SIZE) {
-            if (tx.vin[i].scriptWitness.stack.back().size() > MAX_STANDARD_P2WSH_SCRIPT_SIZE)
-                return false;
-            size_t sizeWitnessStack = tx.vin[i].scriptWitness.stack.size() - 1;
-            if (sizeWitnessStack > MAX_STANDARD_P2WSH_STACK_ITEMS)
-                return false;
-            for (unsigned int j = 0; j < sizeWitnessStack; j++) {
-                if (tx.vin[i].scriptWitness.stack[j].size() > MAX_STANDARD_P2WSH_STACK_ITEM_SIZE)
-                    return false;
-            }
-        }
-
-        // Check policy limits for Taproot spends:
-        // - MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE limit for stack item size
-        // - No annexes
-        if (witnessversion == 1 && witnessprogram.size() == WITNESS_V1_TAPROOT_SIZE) {
-            // Taproot spend (version 1, witness program size 32; see BIP 341)
-            Span stack{tx.vin[i].scriptWitness.stack};
-            if (stack.size() >= 2 && !stack.back().empty() && stack.back()[0] == ANNEX_TAG) {
-                // Annexes are nonstandard as long as no semantics are defined for them.
-                return false;
-            }
-            if (stack.size() >= 2) {
-                // Script path spend (2 or more stack elements after removing optional annex)
-                const auto& control_block = SpanPopBack(stack);
-                SpanPopBack(stack); // Ignore script
-                if (control_block.empty()) return false; // Empty control block is invalid
-                if ((control_block[0] & TAPROOT_LEAF_MASK) == TAPROOT_LEAF_TAPSCRIPT) {
-                    // Leaf version 0xc0 (aka Tapscript, see BIP 342)
-                    for (const auto& item : stack) {
-                        if (item.size() > MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE) return false;
-                    }
-                }
-            } else if (stack.size() == 1) {
-                // Key path spend (1 stack element after removing optional annex)
-                // (no policy rules apply)
-            } else {
-                // 0 stack elements; this is already invalid by consensus rules
-                return false;
-            }
-        }
 
         // Witness v2 (SLH-DSA, F-724): exactly the signature, with an optional defined hash type
         // that is not SIGHASH_DEFAULT. The same form as consensus requires once active.
@@ -328,17 +216,17 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
     return true;
 }
 
-int64_t GetVirtualTransactionSize(int64_t nWeight, int64_t nSigOpCost, unsigned int bytes_per_sigop)
+int64_t GetVirtualTransactionSize(int64_t nWeight)
 {
-    return (std::max(nWeight, nSigOpCost * bytes_per_sigop) + WITNESS_SCALE_FACTOR - 1) / WITNESS_SCALE_FACTOR;
+    return (nWeight + WITNESS_SCALE_FACTOR - 1) / WITNESS_SCALE_FACTOR;
 }
 
-int64_t GetVirtualTransactionSize(const CTransaction& tx, int64_t nSigOpCost, unsigned int bytes_per_sigop)
+int64_t GetVirtualTransactionSize(const CTransaction& tx)
 {
-    return GetVirtualTransactionSize(GetTransactionWeight(tx), nSigOpCost, bytes_per_sigop);
+    return GetVirtualTransactionSize(GetTransactionWeight(tx));
 }
 
-int64_t GetVirtualTransactionInputSize(const CTxIn& txin, int64_t nSigOpCost, unsigned int bytes_per_sigop)
+int64_t GetVirtualTransactionInputSize(const CTxIn& txin)
 {
-    return GetVirtualTransactionSize(GetTransactionInputWeight(txin), nSigOpCost, bytes_per_sigop);
+    return GetVirtualTransactionSize(GetTransactionInputWeight(txin));
 }

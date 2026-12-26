@@ -38,6 +38,8 @@
 #   * the removed agent co-sign flow: signbundle/checkbundle, the vault's co-sign
 #     and Stop calls, and their desktop copy (F-724)
 #   * the dead fee-cluster linearizer island and caller-less serfloat (F-372, F-373)
+#   * version-bits (BIP 9) signalling: its state machine, deployments, warning,
+#     -vbparams, getdeploymentinfo and the getblocktemplate fields (F-726)
 #
 # Negative feeless assertions stay valid. Internal BIP32/PSQT field names are
 # classified separately.
@@ -200,6 +202,21 @@ RULES = [
     Rule("constant getvaultinfo descriptors field", re.compile(r'obj\.pushKV\("descriptors"|whether this vault uses descriptors'), re.compile(r"^src/vault/rpc/vault\.cpp$")),
     Rule("GBT request capabilities help", re.compile(r"client side supported feature"), re.compile(r"^src/rpc/mining\.cpp$")),
     Rule("GBT constant coinbaseaux/vbrequired", re.compile(r"\bcoinbaseaux\b|\bvbrequired\b"), SRC),
+    # F-726: version-bits (BIP 9) signalling is removed. getblocktemplate lost its
+    # rules and vbavailable fields and ignores a request's rules list.
+    Rule("GBT version-bits fields", re.compile(r'\bvbavailable\b|pushKV\("rules"|\bgbt_vb_name\b|\bsetClientRules\b|must be called with the segwit rule set'), SRC),
+    Rule(
+        "removed version-bits machinery",
+        re.compile(
+            r"versionbits|version_bits|\bVERSIONBITS_|\bThreshold(?:State|ConditionCache|ConditionChecker)\b"
+            r"|\bBIP9(?:Deployment|Stats)\b|\bMinBIP9WarningHeight\b|\bDeploymentPos\b|\bDEPLOYMENT_TESTDUMMY\b"
+            r"|\bMAX_VERSION_BITS_DEPLOYMENTS\b|\bvDeployments\b|\bnMinerConfirmationWindow\b"
+            r"|\bnRuleChangeActivationThreshold\b|\bUNKNOWN_NEW_RULES_ACTIVATED\b|\bm_warningcache\b"
+            r"|\bgetdeploymentinfo\b|-vbparams\b|\bsoftfork_active\b|\bdeployment(?:status|info)\.(?:h|cpp)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(r"^(?:src/|test/|contrib/|ci/|cmake/|CMakeLists\.txt$)"),
+    ),
     Rule("GBT hashing-miner noncerange", re.compile(r"\bnoncerange\b"), SRC),
     Rule(
         "dropped send* verbose wrapper",
@@ -464,14 +481,12 @@ RULES = [
 ]
 
 ALLOWED = {
+    # F-726: the lists of removed descriptor functions that must be refused as unknown.
     Path("src/test/descriptor_tests.cpp"): [
-        re.compile(r"CheckUnparsable\(\"sh\((?:wpkh|wsh)\("),
+        re.compile(r'^\s*"sh\(wpkh\(" \+ KEY \+ "\)\)",$'),
     ],
     Path("test/functional/rpc_getdescriptorinfo.py"): [
-        re.compile(r"assert_raises_rpc_error.*sh\((?:wpkh|wsh)\("),
-    ],
-    Path("test/functional/rpc_scantxoutset.py"): [
-        re.compile(r"assert_raises_rpc_error.*sh\(wpkh\("),
+        re.compile(r"^\s*'sh\(wpkh\(03fff97bd5755eeea420453a14355235d382f6472f8568a18b2f057a1460297556\)\)',$"),
     ],
     Path("test/util/data/quicksilver-tx-test.json"): [
         re.compile(r":WS\""),
@@ -789,8 +804,8 @@ def self_test() -> int:
         ("src/qt/README.md", "- (Deprecated) Used to process BIP21 payment URI requests.", "BIP21 payment server mislabeled deprecated"),
         ("src/interfaces/vault.h", "virtual bool isLegacy() = 0;", "dead isLegacy abstraction"),
         ("src/bench/vault_ismine.cpp", "static void VaultIsMine(benchmark::Bench& bench, bool legacy_vault, int num_combo = 0)", "dead legacy_vault abstraction"),
-        ("src/test/fuzz/tx_pool.cpp", "void RollingFeeUpdate() EXCLUSIVE_LOCKS_REQUIRED(!cs)", "dead RollingFeeUpdate hook"),
-        ("src/test/fuzz/package_eval.cpp", "const auto amount_fee = fuzzed_data_provider.ConsumeIntegralInRange<CAmount>(0, amount_in);", "dead amount_fee residue"),
+        ("src/test/fuzz/relaypool_pq.cpp", "void RollingFeeUpdate() EXCLUSIVE_LOCKS_REQUIRED(!cs)", "dead RollingFeeUpdate hook"),
+        ("src/test/fuzz/relaypool_pq.cpp", "const auto amount_fee = fuzzed_data_provider.ConsumeIntegralInRange<CAmount>(0, amount_in);", "dead amount_fee residue"),
         ("src/vault/spend.cpp", "return util::Error{strprintf(_(\"Not solvable pre-selected input %s\"), outpoint.ToString())}; // Not solvable, can't estimate size for fee", "fee-era prose"),
         ("src/netbase.cpp", 'if (net == "tor") {', "tor-as-onion compatibility alias"),
         ("src/test/netbase_tests.cpp", 'BOOST_CHECK_EQUAL(ParseNetwork("tor"), NET_ONION);', "tor-as-onion compatibility alias"),
@@ -872,6 +887,27 @@ def self_test() -> int:
         ("src/rpc/mining.cpp", '    result.pushKV("capabilities", std::move(aCaps));', None),
         ("src/rpc/mining.cpp", '    result.pushKV("coinbaseaux", std::move(aux));', "GBT constant coinbaseaux/vbrequired"),
         ("src/rpc/mining.cpp", '    result.pushKV("vbrequired", int(0));', "GBT constant coinbaseaux/vbrequired"),
+        ("src/rpc/mining.cpp", '    result.pushKV("vbavailable", std::move(vbavailable));', "GBT version-bits fields"),
+        ("src/rpc/mining.cpp", '    result.pushKV("rules", std::move(aRules));', "GBT version-bits fields"),
+        ("src/rpc/mining.cpp", '        throw JSONRPCError(RPC_INVALID_PARAMETER, "getblocktemplate must be called with the segwit rule set (call with {\\"rules\\": [\\"segwit\\"]})");', "GBT version-bits fields"),
+        ("src/node/miner.cpp", "    pblock->nVersion = m_chainstate.m_chainman.m_versionbitscache.ComputeBlockVersion(pindexPrev, chainparams.GetConsensus());", "removed version-bits machinery"),
+        ("src/consensus/params.h", "    BIP9Deployment vDeployments[MAX_VERSION_BITS_DEPLOYMENTS];", "removed version-bits machinery"),
+        ("src/consensus/params.h", "    uint32_t nMinerConfirmationWindow;", "removed version-bits machinery"),
+        ("src/kernel/chainparams.cpp", "        consensus.nRuleChangeActivationThreshold = 1815; // 90% of 2016", "removed version-bits machinery"),
+        ("src/kernel/warning.h", "    UNKNOWN_NEW_RULES_ACTIVATED,", "removed version-bits machinery"),
+        ("src/validation.h", "    std::array<ThresholdConditionCache, VERSIONBITS_NUM_BITS> m_warningcache GUARDED_BY(::cs_main);", "removed version-bits machinery"),
+        ("src/chainparamsbase.cpp", '    argsman.AddArg("-vbparams=deployment:start:end[:min_activation_height]", "", 0, OptionsCategory::CHAINPARAMS);', "removed version-bits machinery"),
+        ("src/rpc/blockchain.cpp", '        {"blockchain", &getdeploymentinfo},', "removed version-bits machinery"),
+        ("src/rpc/blockchain.cpp", "#include <deploymentstatus.h>", "removed version-bits machinery"),
+        ("src/CMakeLists.txt", "  versionbits.cpp", "removed version-bits machinery"),
+        ("test/functional/rpc_blockchain.py", "        gdi = self.nodes[0].getdeploymentinfo()", "removed version-bits machinery"),
+        ("test/functional/test_framework/util.py", "def softfork_active(node, key):", "removed version-bits machinery"),
+        ("test/functional/mining_basic.py", "VERSIONBITS_DEPLOYMENT_TESTDUMMY_BIT = 28", "removed version-bits machinery"),
+        # Old release notes may name the removed RPC; only code and tests are scanned.
+        ("doc/release-notes.md", "  | `/rest/deploymentinfo.json`, `/rest/deploymentinfo/<hash>.json` | `getdeploymentinfo` |", None),
+        ("test/functional/feature_rest_removed.py", '    "/rest/deploymentinfo.json",', None),
+        ("test/functional/mining_basic.py", "        assert 'vbavailable' not in tmpl", None),
+        ("src/node/miner.h", "static constexpr int32_t BLOCK_VERSION{0x20000000};", None),
         ("src/rpc/mining.cpp", '    result.pushKV("noncerange", "00000000ffffffff");', "GBT hashing-miner noncerange"),
         ("src/rpc/mining.cpp", '                {RPCResult::Type::STR_HEX, "noncerange", "A range of valid nonces"},', "GBT hashing-miner noncerange"),
         ("src/vault/rpc/spend.cpp", '                    {"verbose", RPCArg::Type::BOOL, RPCArg::Default{false}, "If true, return a JSON object with the transaction id instead of a hex string."},', "dropped send* verbose wrapper"),
@@ -960,7 +996,7 @@ def self_test() -> int:
         ("src/logging.cpp", '    {"tor", HgLog::TOR},', None),
         ("src/test/txpackage_tests.cpp", "    // low-feerate \"invalid on its own\" parent, package-feerate assertions) is dropped.", None),
         ("doc/design/network-naming.md", "| `regtest` | Quicksilver Sandbox | `sandbox` | `ChainType::SANDBOX` |", None),
-        ("test/functional/vault_taproot.py", '        "xpub": "squb6UShJgvLuWbXipGNCNRv3Pr9txKiTmqRtD1GWiRyb5xMMpJrjaZwsaKr48tBeXTbipjPmwadie4Fw2FLhDFVjJSYBtDxkazyNGqfbkLi4ut",', None),
+        ("test/functional/rpc_generate.py", "        ranged_descriptor = 'pkh(squb6UShJgvLuWbXifcdv9236UbQnqJyJC366H4WRQv13dM5EtcbGQV5ahXqyZc5qzCq5un1uN9CY3TbSwdukftSEkdcimAvyXU6X7wfmCNR8eu/0/*)'", None),
         ("src/vault/rpc/spend.cpp", "        + HelpExampleCli(\"send\", \"'{\\\"\" + EXAMPLE_ADDRESS[0] + \"\\\": 0.1}'\\n\") +", None),
     ]
     # (relpath, line, must_be_allowed) — exercises the ALLOWED exemption map,

@@ -212,7 +212,6 @@ static const std::map<std::string, HgLog::LogFlags, std::less<>> LOG_CATEGORIES_
 #endif
     {"blockstore", HgLog::BLOCKSTORE},
     {"scan", HgLog::SCAN},
-    {"txpackages", HgLog::TXPACKAGES},
     {"txpow", HgLog::TXPOW},
     {"vault", HgLog::VAULT},
     {"init", HgLog::INIT},

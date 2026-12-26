@@ -218,16 +218,17 @@ class RelayPoolPackagesTest(QuicksilverTestFramework):
         # Check that node1's relaypool is as expected, containing:
         # - txs from previous ancestor test (-> custom ancestor limit)
         # - parent tx for descendant test
-        # - txs chained off parent tx (-> custom descendant limit)
+        # - txs chained off parent tx (-> custom descendant limit, which counts the parent itself;
+        #   there is no child carve-out for one more)
         self.wait_until(lambda: len(self.nodes[1].getrawrelaypool()) ==
-                                CUSTOM_ANCESTOR_LIMIT + 1 + CUSTOM_DESCENDANT_LIMIT, timeout=10)
+                                CUSTOM_ANCESTOR_LIMIT + CUSTOM_DESCENDANT_LIMIT, timeout=10)
         relaypool0 = self.nodes[0].getrawrelaypool(False)
         relaypool1 = self.nodes[1].getrawrelaypool(False)
         assert set(relaypool1).issubset(set(relaypool0))
         assert parent_transaction in relaypool1
-        for tx in chain[:CUSTOM_DESCENDANT_LIMIT]:
+        for tx in chain[:CUSTOM_DESCENDANT_LIMIT - 1]:
             assert tx in relaypool1
-        for tx in chain[CUSTOM_DESCENDANT_LIMIT:]:
+        for tx in chain[CUSTOM_DESCENDANT_LIMIT - 1:]:
             assert tx not in relaypool1
         for tx in relaypool1:
             entry0 = self.nodes[0].getrelaypoolentry(tx)

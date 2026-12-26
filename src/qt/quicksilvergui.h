@@ -163,7 +163,6 @@ private:
     QAction* sendCoinsAction = nullptr;
     QAction* usedSendingAddressesAction = nullptr;
     QAction* usedReceivingAddressesAction = nullptr;
-    QAction* signMessageAction = nullptr;
     QAction* verifyMessageAction = nullptr;
     QAction* m_load_psqt_action = nullptr;
     QAction* m_load_psqt_clipboard_action = nullptr;
@@ -364,9 +363,7 @@ public Q_SLOTS:
     /** Switch to transfer page */
     void gotoSendCoinsPage(QString addr = "");
 
-    /** Show Sign/Verify Message dialog and switch to sign message tab */
-    void gotoSignMessageTab(QString addr = "");
-    /** Show Sign/Verify Message dialog and switch to verify message tab */
+    /** Show the Verify Message dialog */
     void gotoVerifyMessageTab(QString addr = "");
     /** Load Partially Signed Quicksilver Transaction from file or clipboard */
     void gotoLoadPSQT(bool from_clipboard = false);

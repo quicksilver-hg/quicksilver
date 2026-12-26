@@ -493,8 +493,6 @@ void QuicksilverGUI::createActions()
     backupVaultAction->setStatusTip(tr("Backup vault to another location"));
     changePassphraseAction = new QAction(tr("&Change Passphrase…"), this);
     changePassphraseAction->setStatusTip(tr("Change the passphrase used for vault encryption"));
-    signMessageAction = new QAction(tr("Sign &message…"), this);
-    signMessageAction->setStatusTip(tr("Sign messages with your Quicksilver addresses to prove you own them"));
     verifyMessageAction = new QAction(tr("&Verify message…"), this);
     verifyMessageAction->setStatusTip(tr("Verify messages to ensure they were signed with specified Quicksilver addresses"));
     m_load_psqt_action = new QAction(tr("&Load PSQT from file…"), this);
@@ -561,8 +559,6 @@ void QuicksilverGUI::createActions()
         connect(encryptVaultAction, &QAction::triggered, vaultFrame, &VaultFrame::encryptVault);
         connect(backupVaultAction, &QAction::triggered, vaultFrame, &VaultFrame::backupVault);
         connect(changePassphraseAction, &QAction::triggered, vaultFrame, &VaultFrame::changePassphrase);
-        connect(signMessageAction, &QAction::triggered, [this]{ showNormalIfMinimized(); });
-        connect(signMessageAction, &QAction::triggered, [this]{ gotoSignMessageTab(); });
         connect(m_load_psqt_action, &QAction::triggered, [this]{ gotoLoadPSQT(); });
         connect(m_load_psqt_clipboard_action, &QAction::triggered, [this]{ gotoLoadPSQT(true); });
         connect(verifyMessageAction, &QAction::triggered, [this]{ showNormalIfMinimized(); });
@@ -659,7 +655,6 @@ void QuicksilverGUI::createMenuBar()
         file->addAction(m_restore_vault_action);
         file->addSeparator();
         file->addAction(openAction);
-        file->addAction(signMessageAction);
         file->addAction(verifyMessageAction);
         file->addAction(m_load_psqt_action);
         file->addAction(m_load_psqt_clipboard_action);
@@ -1377,7 +1372,6 @@ void QuicksilverGUI::setVaultActionsEnabled(bool enabled)
     encryptVaultAction->setEnabled(enabled);
     backupVaultAction->setEnabled(enabled);
     changePassphraseAction->setEnabled(enabled);
-    signMessageAction->setEnabled(enabled);
     verifyMessageAction->setEnabled(enabled);
     usedSendingAddressesAction->setEnabled(enabled);
     usedReceivingAddressesAction->setEnabled(enabled);
@@ -1521,13 +1515,11 @@ void QuicksilverGUI::createTrayIconMenu()
 
     QAction* send_action{nullptr};
     QAction* receive_action{nullptr};
-    QAction* sign_action{nullptr};
     QAction* verify_action{nullptr};
     if (enableVault) {
         send_action = trayIconMenu->addAction(sendCoinsAction->text(), sendCoinsAction, &QAction::trigger);
         receive_action = trayIconMenu->addAction(receiveCoinsAction->text(), receiveCoinsAction, &QAction::trigger);
         trayIconMenu->addSeparator();
-        sign_action = trayIconMenu->addAction(signMessageAction->text(), signMessageAction, &QAction::trigger);
         verify_action = trayIconMenu->addAction(verifyMessageAction->text(), verifyMessageAction, &QAction::trigger);
         trayIconMenu->addSeparator();
     }
@@ -1550,7 +1542,7 @@ void QuicksilverGUI::createTrayIconMenu()
         // Using QSystemTrayIcon::Context is not reliable.
         // See https://bugreports.qt.io/browse/QTBUG-91697
         trayIconMenu.get(), &QMenu::aboutToShow,
-        [this, show_hide_action, send_action, receive_action, sign_action, verify_action, options_action, node_window_action, quit_action] {
+        [this, show_hide_action, send_action, receive_action, verify_action, options_action, node_window_action, quit_action] {
             if (m_node.shutdownRequested()) return; // nothing to do, node is shutting down.
 
             if (show_hide_action) show_hide_action->setText(
@@ -1566,7 +1558,6 @@ void QuicksilverGUI::createTrayIconMenu()
                 if (enableVault) {
                     send_action->setEnabled(sendCoinsAction->isEnabled());
                     receive_action->setEnabled(receiveCoinsAction->isEnabled());
-                    sign_action->setEnabled(signMessageAction->isEnabled());
                     verify_action->setEnabled(verifyMessageAction->isEnabled());
                 }
                 options_action->setEnabled(optionsAction->isEnabled());
@@ -1681,11 +1672,6 @@ void QuicksilverGUI::gotoSendCoinsPage(QString addr)
 {
     sendCoinsAction->setChecked(true);
     if (vaultFrame) vaultFrame->gotoSendCoinsPage(addr);
-}
-
-void QuicksilverGUI::gotoSignMessageTab(QString addr)
-{
-    if (vaultFrame) vaultFrame->gotoSignMessageTab(addr);
 }
 
 void QuicksilverGUI::gotoVerifyMessageTab(QString addr)

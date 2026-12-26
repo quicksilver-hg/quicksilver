@@ -16,7 +16,6 @@
 #include <core_io.h>
 #include <key.h>
 #include <policy/policy.h>
-#include <policy/settings.h>
 #include <script/script.h>
 #include <script/script_error.h>
 #include <script/sigcache.h>
@@ -48,28 +47,17 @@ using util::ToString;
 typedef std::vector<unsigned char> valtype;
 
 static std::map<std::string, unsigned int> mapFlagNames = {
-    {std::string("P2SH"), (unsigned int)SCRIPT_VERIFY_P2SH},
     {std::string("STRICTENC"), (unsigned int)SCRIPT_VERIFY_STRICTENC},
     {std::string("DERSIG"), (unsigned int)SCRIPT_VERIFY_DERSIG},
     {std::string("LOW_S"), (unsigned int)SCRIPT_VERIFY_LOW_S},
     {std::string("SIGPUSHONLY"), (unsigned int)SCRIPT_VERIFY_SIGPUSHONLY},
     {std::string("MINIMALDATA"), (unsigned int)SCRIPT_VERIFY_MINIMALDATA},
-    {std::string("NULLDUMMY"), (unsigned int)SCRIPT_VERIFY_NULLDUMMY},
     {std::string("DISCOURAGE_UPGRADABLE_NOPS"), (unsigned int)SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_NOPS},
     {std::string("CLEANSTACK"), (unsigned int)SCRIPT_VERIFY_CLEANSTACK},
-    {std::string("MINIMALIF"), (unsigned int)SCRIPT_VERIFY_MINIMALIF},
     {std::string("NULLFAIL"), (unsigned int)SCRIPT_VERIFY_NULLFAIL},
-    {std::string("CHECKLOCKTIMEVERIFY"), (unsigned int)SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY},
-    {std::string("CHECKSEQUENCEVERIFY"), (unsigned int)SCRIPT_VERIFY_CHECKSEQUENCEVERIFY},
     {std::string("WITNESS"), (unsigned int)SCRIPT_VERIFY_WITNESS},
-    {std::string("DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM"), (unsigned int)SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM},
     {std::string("WITNESS_PUBKEYTYPE"), (unsigned int)SCRIPT_VERIFY_WITNESS_PUBKEYTYPE},
     {std::string("CONST_SCRIPTCODE"), (unsigned int)SCRIPT_VERIFY_CONST_SCRIPTCODE},
-    {std::string("TAPROOT"), (unsigned int)SCRIPT_VERIFY_TAPROOT},
-    {std::string("DISCOURAGE_UPGRADABLE_PUBKEYTYPE"), (unsigned int)SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE},
-    {std::string("DISCOURAGE_OP_SUCCESS"), (unsigned int)SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS},
-    {std::string("DISCOURAGE_UPGRADABLE_TAPROOT_VERSION"), (unsigned int)SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION},
-    {std::string("PQ"), (unsigned int)SCRIPT_VERIFY_PQ},
     // SCRIPT_VERIFY_NO_SECP is deliberately absent: it invalidates every secp256k1 signature, so no
     // vector in tx_valid.json could be valid under "all flags". tx_valid treats it as always excluded,
     // and pq_tests covers it.
@@ -149,17 +137,12 @@ bool CheckTxScripts(const CTransaction& tx, const std::map<COutPoint, CScript>& 
 }
 
 /*
- * Trim or fill flags to make the combination valid:
- * WITNESS must be used with P2SH
- * CLEANSTACK must be used WITNESS and P2SH
+ * Trim or fill flags to make the combination valid: CLEANSTACK must be used with WITNESS.
  */
 
 unsigned int TrimFlags(unsigned int flags)
 {
-    // WITNESS requires P2SH
-    if (!(flags & SCRIPT_VERIFY_P2SH)) flags &= ~(unsigned int)SCRIPT_VERIFY_WITNESS;
-
-    // CLEANSTACK requires WITNESS (and transitively CLEANSTACK requires P2SH)
+    // CLEANSTACK requires WITNESS
     if (!(flags & SCRIPT_VERIFY_WITNESS)) flags &= ~(unsigned int)SCRIPT_VERIFY_CLEANSTACK;
     Assert(IsValidFlagCombination(flags));
     return flags;
@@ -169,9 +152,6 @@ unsigned int FillFlags(unsigned int flags)
 {
     // CLEANSTACK implies WITNESS
     if (flags & SCRIPT_VERIFY_CLEANSTACK) flags |= SCRIPT_VERIFY_WITNESS;
-
-    // WITNESS implies P2SH (and transitively CLEANSTACK implies P2SH)
-    if (flags & SCRIPT_VERIFY_WITNESS) flags |= SCRIPT_VERIFY_P2SH;
     Assert(IsValidFlagCombination(flags));
     return flags;
 }
@@ -468,7 +448,7 @@ BOOST_AUTO_TEST_CASE(test_Get)
     t1.vin.resize(3);
     t1.vin[0].prevout.hash = dummyTransactions[0].GetHash();
     t1.vin[0].prevout.n = 1;
-    t1.vin[0].scriptSig << std::vector<unsigned char>(65, 0);
+    t1.vin[0].scriptWitness.stack = {std::vector<unsigned char>(65, 0), std::vector<unsigned char>(33, 4)};
     t1.vin[1].prevout.hash = dummyTransactions[1].GetHash();
     t1.vin[1].prevout.n = 0;
     t1.vin[1].scriptSig << std::vector<unsigned char>(65, 0) << std::vector<unsigned char>(33, 4);
@@ -529,32 +509,6 @@ static void CheckWithFlag(const CTransactionRef& output, const CMutableTransacti
     CTransaction inputi(input);
     bool ret = VerifyScript(inputi.vin[0].scriptSig, output->vout[0].scriptPubKey, &inputi.vin[0].scriptWitness, flags, TransactionSignatureChecker(&inputi, 0, output->vout[0].nValue, MissingDataBehavior::ASSERT_FAIL), &error);
     assert(ret == success);
-}
-
-static CScript PushAll(const std::vector<valtype>& values)
-{
-    CScript result;
-    for (const valtype& v : values) {
-        if (v.size() == 0) {
-            result << OP_0;
-        } else if (v.size() == 1 && v[0] >= 1 && v[0] <= 16) {
-            result << CScript::EncodeOP_N(v[0]);
-        } else if (v.size() == 1 && v[0] == 0x81) {
-            result << OP_1NEGATE;
-        } else {
-            result << v;
-        }
-    }
-    return result;
-}
-
-static void ReplaceRedeemScript(CScript& script, const CScript& redeemScript)
-{
-    std::vector<valtype> stack;
-    EvalScript(stack, script, SCRIPT_VERIFY_STRICTENC, BaseSignatureChecker(), SigVersion::BASE);
-    assert(stack.size() > 0);
-    stack.back() = std::vector<unsigned char>(redeemScript.begin(), redeemScript.end());
-    script = PushAll(stack);
 }
 
 BOOST_AUTO_TEST_CASE(test_big_witness_transaction)
@@ -620,7 +574,7 @@ BOOST_AUTO_TEST_CASE(test_big_witness_transaction)
 
     for(uint32_t i = 0; i < mtx.vin.size(); i++) {
         std::vector<CScriptCheck> vChecks;
-        vChecks.emplace_back(coins[tx.vin[i].prevout.n].out, tx, signature_cache, i, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS, false, &txdata);
+        vChecks.emplace_back(coins[tx.vin[i].prevout.n].out, tx, signature_cache, i, SCRIPT_VERIFY_WITNESS, false, &txdata);
         control.Add(std::move(vChecks));
     }
 
@@ -628,169 +582,72 @@ BOOST_AUTO_TEST_CASE(test_big_witness_transaction)
     assert(controlCheck);
 }
 
-SignatureData CombineSignatures(const CMutableTransaction& input1, const CMutableTransaction& input2, const CTransactionRef tx)
-{
-    SignatureData sigdata;
-    sigdata = DataFromTransaction(input1, 0, tx->vout[0]);
-    sigdata.MergeSignatureData(DataFromTransaction(input2, 0, tx->vout[0]));
-    ProduceSignature(DUMMY_SIGNING_PROVIDER, MutableTransactionSignatureCreator(input1, 0, tx->vout[0].nValue, SIGHASH_ALL), tx->vout[0].scriptPubKey, sigdata);
-    return sigdata;
-}
-
+// F-726: the spendable secp256k1 types are P2PKH and P2WPKH; pay-to-pubkey, P2SH, bare and witness
+// multisig are gone.
 BOOST_AUTO_TEST_CASE(test_witness)
 {
-    FillableSigningProvider keystore, keystore2;
+    FillableSigningProvider keystore;
     CKey key1 = GenerateRandomKey();
     CKey key2 = GenerateRandomKey();
-    CKey key3 = GenerateRandomKey();
     CKey key1L = GenerateRandomKey(/*compressed=*/false);
     CKey key2L = GenerateRandomKey(/*compressed=*/false);
     CPubKey pubkey1 = key1.GetPubKey();
     CPubKey pubkey2 = key2.GetPubKey();
-    CPubKey pubkey3 = key3.GetPubKey();
     CPubKey pubkey1L = key1L.GetPubKey();
     CPubKey pubkey2L = key2L.GetPubKey();
     BOOST_CHECK(keystore.AddKeyPubKey(key1, pubkey1));
     BOOST_CHECK(keystore.AddKeyPubKey(key2, pubkey2));
     BOOST_CHECK(keystore.AddKeyPubKey(key1L, pubkey1L));
     BOOST_CHECK(keystore.AddKeyPubKey(key2L, pubkey2L));
-    CScript scriptPubkey1, scriptPubkey2, scriptPubkey1L, scriptPubkey2L, scriptMulti;
-    scriptPubkey1 << ToByteVector(pubkey1) << OP_CHECKSIG;
-    scriptPubkey2 << ToByteVector(pubkey2) << OP_CHECKSIG;
-    scriptPubkey1L << ToByteVector(pubkey1L) << OP_CHECKSIG;
-    scriptPubkey2L << ToByteVector(pubkey2L) << OP_CHECKSIG;
-    std::vector<CPubKey> oneandthree;
-    oneandthree.push_back(pubkey1);
-    oneandthree.push_back(pubkey3);
-    scriptMulti = GetScriptForMultisig(2, oneandthree);
-    BOOST_CHECK(keystore.AddCScript(scriptPubkey1));
-    BOOST_CHECK(keystore.AddCScript(scriptPubkey2));
-    BOOST_CHECK(keystore.AddCScript(scriptPubkey1L));
-    BOOST_CHECK(keystore.AddCScript(scriptPubkey2L));
-    BOOST_CHECK(keystore.AddCScript(scriptMulti));
-    CScript destination_script_1, destination_script_2, destination_script_1L, destination_script_2L, destination_script_multi;
-    destination_script_1 = GetScriptForDestination(WitnessV0KeyHash(pubkey1));
-    destination_script_2 = GetScriptForDestination(WitnessV0KeyHash(pubkey2));
-    destination_script_1L = GetScriptForDestination(WitnessV0KeyHash(pubkey1L));
-    destination_script_2L = GetScriptForDestination(WitnessV0KeyHash(pubkey2L));
-    destination_script_multi = GetScriptForDestination(WitnessV0ScriptHash(scriptMulti));
-    BOOST_CHECK(keystore.AddCScript(destination_script_1));
-    BOOST_CHECK(keystore.AddCScript(destination_script_2));
-    BOOST_CHECK(keystore.AddCScript(destination_script_1L));
-    BOOST_CHECK(keystore.AddCScript(destination_script_2L));
-    BOOST_CHECK(keystore.AddCScript(destination_script_multi));
-    BOOST_CHECK(keystore2.AddCScript(scriptMulti));
-    BOOST_CHECK(keystore2.AddCScript(destination_script_multi));
-    BOOST_CHECK(keystore2.AddKeyPubKey(key3, pubkey3));
+    const CScript p2pkh_1{GetScriptForDestination(PKHash(pubkey1))};
+    const CScript p2pkh_2{GetScriptForDestination(PKHash(pubkey2))};
+    const CScript p2pkh_1L{GetScriptForDestination(PKHash(pubkey1L))};
+    const CScript p2pkh_2L{GetScriptForDestination(PKHash(pubkey2L))};
+    const CScript destination_script_1{GetScriptForDestination(WitnessV0KeyHash(pubkey1))};
+    const CScript destination_script_2{GetScriptForDestination(WitnessV0KeyHash(pubkey2))};
+    const CScript destination_script_1L{GetScriptForDestination(WitnessV0KeyHash(pubkey1L))};
+    const CScript destination_script_2L{GetScriptForDestination(WitnessV0KeyHash(pubkey2L))};
 
     CTransactionRef output1, output2;
     CMutableTransaction input1, input2;
 
-    // Normal pay-to-compressed-pubkey.
-    CreateCreditAndSpend(keystore, scriptPubkey1, output1, input1);
-    CreateCreditAndSpend(keystore, scriptPubkey2, output2, input2);
+    // Pay-to-compressed-pubkey-hash.
+    CreateCreditAndSpend(keystore, p2pkh_1, output1, input1);
+    CreateCreditAndSpend(keystore, p2pkh_2, output2, input2);
     CheckWithFlag(output1, input1, SCRIPT_VERIFY_NONE, true);
-    CheckWithFlag(output1, input1, SCRIPT_VERIFY_P2SH, true);
-    CheckWithFlag(output1, input1, SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2SH, true);
+    CheckWithFlag(output1, input1, SCRIPT_VERIFY_WITNESS, true);
     CheckWithFlag(output1, input1, STANDARD_SCRIPT_VERIFY_FLAGS, true);
     CheckWithFlag(output1, input2, SCRIPT_VERIFY_NONE, false);
-    CheckWithFlag(output1, input2, SCRIPT_VERIFY_P2SH, false);
-    CheckWithFlag(output1, input2, SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2SH, false);
-    CheckWithFlag(output1, input2, STANDARD_SCRIPT_VERIFY_FLAGS, false);
-
-    // P2SH pay-to-compressed-pubkey.
-    CreateCreditAndSpend(keystore, GetScriptForDestination(ScriptHash(scriptPubkey1)), output1, input1);
-    CreateCreditAndSpend(keystore, GetScriptForDestination(ScriptHash(scriptPubkey2)), output2, input2);
-    ReplaceRedeemScript(input2.vin[0].scriptSig, scriptPubkey1);
-    CheckWithFlag(output1, input1, SCRIPT_VERIFY_NONE, true);
-    CheckWithFlag(output1, input1, SCRIPT_VERIFY_P2SH, true);
-    CheckWithFlag(output1, input1, SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2SH, true);
-    CheckWithFlag(output1, input1, STANDARD_SCRIPT_VERIFY_FLAGS, true);
-    CheckWithFlag(output1, input2, SCRIPT_VERIFY_NONE, true);
-    CheckWithFlag(output1, input2, SCRIPT_VERIFY_P2SH, false);
-    CheckWithFlag(output1, input2, SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2SH, false);
+    CheckWithFlag(output1, input2, SCRIPT_VERIFY_WITNESS, false);
     CheckWithFlag(output1, input2, STANDARD_SCRIPT_VERIFY_FLAGS, false);
 
     // Witness pay-to-compressed-pubkey (v0).
     CreateCreditAndSpend(keystore, destination_script_1, output1, input1);
     CreateCreditAndSpend(keystore, destination_script_2, output2, input2);
     CheckWithFlag(output1, input1, SCRIPT_VERIFY_NONE, true);
-    CheckWithFlag(output1, input1, SCRIPT_VERIFY_P2SH, true);
-    CheckWithFlag(output1, input1, SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2SH, true);
+    CheckWithFlag(output1, input1, SCRIPT_VERIFY_WITNESS, true);
     CheckWithFlag(output1, input1, STANDARD_SCRIPT_VERIFY_FLAGS, true);
     CheckWithFlag(output1, input2, SCRIPT_VERIFY_NONE, true);
-    CheckWithFlag(output1, input2, SCRIPT_VERIFY_P2SH, true);
-    CheckWithFlag(output1, input2, SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2SH, false);
+    CheckWithFlag(output1, input2, SCRIPT_VERIFY_WITNESS, false);
     CheckWithFlag(output1, input2, STANDARD_SCRIPT_VERIFY_FLAGS, false);
 
-    // Signing does not solve a P2SH output whose redeem script is a witness program.
-    SignatureData wrapped_witness_sigdata;
-    BOOST_CHECK(!ProduceSignature(keystore, DUMMY_SIGNATURE_CREATOR,
-                                  GetScriptForDestination(ScriptHash(destination_script_1)),
-                                  wrapped_witness_sigdata));
-
-    // Normal pay-to-uncompressed-pubkey.
-    CreateCreditAndSpend(keystore, scriptPubkey1L, output1, input1);
-    CreateCreditAndSpend(keystore, scriptPubkey2L, output2, input2);
+    // Pay-to-uncompressed-pubkey-hash.
+    CreateCreditAndSpend(keystore, p2pkh_1L, output1, input1);
+    CreateCreditAndSpend(keystore, p2pkh_2L, output2, input2);
     CheckWithFlag(output1, input1, SCRIPT_VERIFY_NONE, true);
-    CheckWithFlag(output1, input1, SCRIPT_VERIFY_P2SH, true);
-    CheckWithFlag(output1, input1, SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2SH, true);
+    CheckWithFlag(output1, input1, SCRIPT_VERIFY_WITNESS, true);
     CheckWithFlag(output1, input1, STANDARD_SCRIPT_VERIFY_FLAGS, true);
     CheckWithFlag(output1, input2, SCRIPT_VERIFY_NONE, false);
-    CheckWithFlag(output1, input2, SCRIPT_VERIFY_P2SH, false);
-    CheckWithFlag(output1, input2, SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2SH, false);
+    CheckWithFlag(output1, input2, SCRIPT_VERIFY_WITNESS, false);
     CheckWithFlag(output1, input2, STANDARD_SCRIPT_VERIFY_FLAGS, false);
 
-    // P2SH pay-to-uncompressed-pubkey.
-    CreateCreditAndSpend(keystore, GetScriptForDestination(ScriptHash(scriptPubkey1L)), output1, input1);
-    CreateCreditAndSpend(keystore, GetScriptForDestination(ScriptHash(scriptPubkey2L)), output2, input2);
-    ReplaceRedeemScript(input2.vin[0].scriptSig, scriptPubkey1L);
-    CheckWithFlag(output1, input1, SCRIPT_VERIFY_NONE, true);
-    CheckWithFlag(output1, input1, SCRIPT_VERIFY_P2SH, true);
-    CheckWithFlag(output1, input1, SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2SH, true);
-    CheckWithFlag(output1, input1, STANDARD_SCRIPT_VERIFY_FLAGS, true);
-    CheckWithFlag(output1, input2, SCRIPT_VERIFY_NONE, true);
-    CheckWithFlag(output1, input2, SCRIPT_VERIFY_P2SH, false);
-    CheckWithFlag(output1, input2, SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2SH, false);
-    CheckWithFlag(output1, input2, STANDARD_SCRIPT_VERIFY_FLAGS, false);
-
-    // Signing disabled for witness pay-to-uncompressed-pubkey (v1).
+    // Signing disabled for witness pay-to-uncompressed-pubkey (v0).
     CreateCreditAndSpend(keystore, destination_script_1L, output1, input1, false);
     CreateCreditAndSpend(keystore, destination_script_2L, output2, input2, false);
 
-    // Normal 2-of-2 multisig
-    CreateCreditAndSpend(keystore, scriptMulti, output1, input1, false);
-    CheckWithFlag(output1, input1, SCRIPT_VERIFY_NONE, false);
-    CreateCreditAndSpend(keystore2, scriptMulti, output2, input2, false);
-    CheckWithFlag(output2, input2, SCRIPT_VERIFY_NONE, false);
-    BOOST_CHECK(*output1 == *output2);
-    UpdateInput(input1.vin[0], CombineSignatures(input1, input2, output1));
-    CheckWithFlag(output1, input1, STANDARD_SCRIPT_VERIFY_FLAGS, true);
-
-    // P2SH 2-of-2 multisig
-    CreateCreditAndSpend(keystore, GetScriptForDestination(ScriptHash(scriptMulti)), output1, input1, false);
-    CheckWithFlag(output1, input1, SCRIPT_VERIFY_NONE, true);
-    CheckWithFlag(output1, input1, SCRIPT_VERIFY_P2SH, false);
-    CreateCreditAndSpend(keystore2, GetScriptForDestination(ScriptHash(scriptMulti)), output2, input2, false);
-    CheckWithFlag(output2, input2, SCRIPT_VERIFY_NONE, true);
-    CheckWithFlag(output2, input2, SCRIPT_VERIFY_P2SH, false);
-    BOOST_CHECK(*output1 == *output2);
-    UpdateInput(input1.vin[0], CombineSignatures(input1, input2, output1));
-    CheckWithFlag(output1, input1, SCRIPT_VERIFY_P2SH, true);
-    CheckWithFlag(output1, input1, STANDARD_SCRIPT_VERIFY_FLAGS, true);
-
-    // Witness 2-of-2 multisig
-    CreateCreditAndSpend(keystore, destination_script_multi, output1, input1, false);
-    CheckWithFlag(output1, input1, SCRIPT_VERIFY_NONE, true);
-    CheckWithFlag(output1, input1, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS, false);
-    CreateCreditAndSpend(keystore2, destination_script_multi, output2, input2, false);
-    CheckWithFlag(output2, input2, SCRIPT_VERIFY_NONE, true);
-    CheckWithFlag(output2, input2, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS, false);
-    BOOST_CHECK(*output1 == *output2);
-    UpdateInput(input1.vin[0], CombineSignatures(input1, input2, output1));
-    CheckWithFlag(output1, input1, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS, true);
-    CheckWithFlag(output1, input1, STANDARD_SCRIPT_VERIFY_FLAGS, true);
-
+    // Signing does not solve a pay-to-pubkey output (F-726).
+    SignatureData p2pk_sigdata;
+    BOOST_CHECK(!ProduceSignature(keystore, DUMMY_SIGNATURE_CREATOR, CScript() << ToByteVector(pubkey1) << OP_CHECKSIG, p2pk_sigdata));
 }
 
 BOOST_AUTO_TEST_CASE(test_IsStandard)
@@ -813,12 +670,12 @@ BOOST_AUTO_TEST_CASE(test_IsStandard)
 
     constexpr auto CheckIsStandard = [](const auto& t) {
         std::string reason;
-        BOOST_CHECK(IsStandardTx(CTransaction{t}, MAX_OP_RETURN_RELAY, /*pq_active=*/false, reason));
+        BOOST_CHECK(IsStandardTx(CTransaction{t}, MAX_OP_RETURN_RELAY, reason));
         BOOST_CHECK(reason.empty());
     };
     constexpr auto CheckIsNotStandard = [](const auto& t, const std::string& reason_in) {
         std::string reason;
-        BOOST_CHECK(!IsStandardTx(CTransaction{t}, MAX_OP_RETURN_RELAY, /*pq_active=*/false, reason));
+        BOOST_CHECK(!IsStandardTx(CTransaction{t}, MAX_OP_RETURN_RELAY, reason));
         BOOST_CHECK_EQUAL(reason_in, reason);
     };
 
@@ -969,11 +826,8 @@ BOOST_AUTO_TEST_CASE(test_IsStandard)
     BOOST_CHECK_EQUAL(GetTransactionWeight(CTransaction(t)), 400004);
     CheckIsNotStandard(t, "tx-size");
 
-    // Check bare multisig (an IsStandardTx template; the relay pool refuses it earlier, F-677)
-    t.vout[0].scriptPubKey = GetScriptForMultisig(1, {key.GetPubKey()}); // simple 1-of-1
     t.vin.resize(1);
     t.vin[0].scriptSig = CScript() << std::vector<unsigned char>(65, 0);
-    CheckIsStandard(t);
 
     // Quicksilver is feeless/exact-change: there is no per-output-type dust threshold. Verify each
     // standard output type is relayable even at a 1-atom value.
@@ -982,23 +836,32 @@ BOOST_AUTO_TEST_CASE(test_IsStandard)
     t.vout.resize(1);
     t.vout[0].nValue = 1;
     const std::vector<CScript> standard_spks{
-        CScript() << std::vector<unsigned char>(33, 0x02) << OP_CHECKSIG,                                       // compressed P2PK
-        CScript() << std::vector<unsigned char>(65, 0x04) << OP_CHECKSIG,                                       // uncompressed P2PK
         CScript() << OP_DUP << OP_HASH160 << std::vector<unsigned char>(20, 0) << OP_EQUALVERIFY << OP_CHECKSIG, // P2PKH
-        CScript() << OP_HASH160 << std::vector<unsigned char>(20, 0) << OP_EQUAL,                               // P2SH
         CScript() << OP_0 << std::vector<unsigned char>(20, 0),                                                 // P2WPKH
-        CScript() << OP_0 << std::vector<unsigned char>(32, 0),                                                 // P2WSH
-        CScript() << OP_1 << std::vector<unsigned char>(32, 0),                                                 // P2TR
+        CScript() << OP_2 << std::vector<unsigned char>(32, 0),                                                 // witness v2
     };
     for (const CScript& spk : standard_spks) {
         t.vout[0].scriptPubKey = spk;
         CheckIsStandard(t);
     }
 
-    // Future witness program versions are standard at any positive value too.
+    // F-726: every other output type is no spendable type, so no standard output: pay-to-pubkey, bare
+    // multisig, P2SH, P2WSH, Taproot and every other witness program.
+    const std::vector<CScript> removed_spks{
+        CScript() << std::vector<unsigned char>(33, 0x02) << OP_CHECKSIG,                                       // compressed P2PK
+        CScript() << std::vector<unsigned char>(65, 0x04) << OP_CHECKSIG,                                       // uncompressed P2PK
+        CScript() << OP_1 << ToByteVector(key.GetPubKey()) << OP_1 << OP_CHECKMULTISIG,                         // bare 1-of-1
+        CScript() << OP_HASH160 << std::vector<unsigned char>(20, 0) << OP_EQUAL,                               // P2SH
+        CScript() << OP_0 << std::vector<unsigned char>(32, 0),                                                 // P2WSH
+        CScript() << OP_1 << std::vector<unsigned char>(32, 0),                                                 // P2TR
+    };
+    for (const CScript& spk : removed_spks) {
+        t.vout[0].scriptPubKey = spk;
+        CheckIsNotStandard(t, "scriptpubkey");
+    }
     for (int op = OP_1; op <= OP_16; op += 1) {
         t.vout[0].scriptPubKey = CScript() << (opcodetype)op << std::vector<unsigned char>(2, 0);
-        CheckIsStandard(t);
+        CheckIsNotStandard(t, "scriptpubkey");
     }
 
 }
@@ -1010,91 +873,37 @@ BOOST_AUTO_TEST_CASE(max_standard_legacy_sigops)
     CKey key;
     key.MakeNewKey(true);
 
-    // Create a pathological P2SH script padded with as many sigops as is standard.
-    CScript max_sigops_redeem_script{CScript() << std::vector<unsigned char>{} << key.GetPubKey()};
-    for (unsigned i{0}; i < MAX_P2SH_SIGOPS - 1; ++i) max_sigops_redeem_script << OP_2DUP << OP_CHECKSIG << OP_DROP;
-    max_sigops_redeem_script << OP_CHECKSIG << OP_NOT;
-    const CScript max_sigops_p2sh{GetScriptForDestination(ScriptHash(max_sigops_redeem_script))};
-
-    // Create a transaction fanning out as many such P2SH outputs as is standard to spend in a
-    // single transaction, and a transaction spending them.
+    // F-726: P2PKH is the only spendable output type with legacy sigops (one, in its scriptPubKey), and
+    // a standard scriptSig is push-only, so it has none. Reach the BIP54 limit with P2PKH inputs.
+    const CScript p2pkh{GetScriptForDestination(PKHash(key.GetPubKey()))};
     CMutableTransaction tx_create, tx_max_sigops;
-    const unsigned p2sh_inputs_count{MAX_TX_LEGACY_SIGOPS / MAX_P2SH_SIGOPS};
-    tx_create.vout.reserve(p2sh_inputs_count);
-    for (unsigned i{0}; i < p2sh_inputs_count; ++i) {
-        tx_create.vout.emplace_back(424242 + i, max_sigops_p2sh);
+    tx_create.vout.reserve(MAX_TX_LEGACY_SIGOPS + 1);
+    for (unsigned i{0}; i < MAX_TX_LEGACY_SIGOPS + 1; ++i) {
+        tx_create.vout.emplace_back(424242 + i, p2pkh);
     }
-    auto prev_txid{tx_create.GetHash()};
-    tx_max_sigops.vin.reserve(p2sh_inputs_count);
-    for (unsigned i{0}; i < p2sh_inputs_count; ++i) {
-        tx_max_sigops.vin.emplace_back(prev_txid, i, CScript() << ToByteVector(max_sigops_redeem_script));
-    }
-
-    // p2sh_inputs_count is truncated to 166 (from 166.6666..)
-    BOOST_CHECK_LT(p2sh_inputs_count * MAX_P2SH_SIGOPS, MAX_TX_LEGACY_SIGOPS);
+    const auto prev_txid{tx_create.GetHash()};
     AddCoins(coins, CTransaction(tx_create), 0, false);
+    const CScript script_sig{CScript() << std::vector<unsigned char>(72, 0) << ToByteVector(key.GetPubKey())};
+    for (unsigned i{0}; i < MAX_TX_LEGACY_SIGOPS; ++i) {
+        tx_max_sigops.vin.emplace_back(prev_txid, i, script_sig);
+    }
 
-    // 2490 sigops is below the limit.
-    BOOST_CHECK_EQUAL(GetP2SHSigOpCount(CTransaction(tx_max_sigops), coins), 2490);
+    // Exactly MAX_TX_LEGACY_SIGOPS sigops: the check passes.
     BOOST_CHECK(::AreInputsStandard(CTransaction(tx_max_sigops), coins));
 
-    // Adding one more input will bump this to 2505, hitting the limit.
-    tx_create.vout.emplace_back(424242, max_sigops_p2sh);
-    prev_txid = tx_create.GetHash();
-    for (unsigned i{0}; i < p2sh_inputs_count; ++i) {
-        tx_max_sigops.vin[i] = CTxIn(COutPoint(prev_txid, i), CScript() << ToByteVector(max_sigops_redeem_script));
-    }
-    tx_max_sigops.vin.emplace_back(prev_txid, p2sh_inputs_count, CScript() << ToByteVector(max_sigops_redeem_script));
-    AddCoins(coins, CTransaction(tx_create), 0, false);
-    BOOST_CHECK_GT((p2sh_inputs_count + 1) * MAX_P2SH_SIGOPS, MAX_TX_LEGACY_SIGOPS);
-    BOOST_CHECK_EQUAL(GetP2SHSigOpCount(CTransaction(tx_max_sigops), coins), 2505);
-    BOOST_CHECK(!::AreInputsStandard(CTransaction(tx_max_sigops), coins));
-
-    // Now, check the limit can be reached with regular P2PK outputs too. Use a separate
-    // preparation transaction, to demonstrate spending coins from a single tx is irrelevant.
-    CMutableTransaction tx_create_p2pk;
-    const auto p2pk_script{CScript() << key.GetPubKey() << OP_CHECKSIG};
-    unsigned p2pk_inputs_count{10}; // From 2490 to 2500.
-    for (unsigned i{0}; i < p2pk_inputs_count; ++i) {
-        tx_create_p2pk.vout.emplace_back(212121 + i, p2pk_script);
-    }
-    prev_txid = tx_create_p2pk.GetHash();
-    tx_max_sigops.vin.resize(p2sh_inputs_count); // Drop the extra input.
-    for (unsigned i{0}; i < p2pk_inputs_count; ++i) {
-        tx_max_sigops.vin.emplace_back(prev_txid, i);
-    }
-    AddCoins(coins, CTransaction(tx_create_p2pk), 0, false);
-
-    // The transaction now contains exactly 2500 sigops, the check should pass.
-    BOOST_CHECK_EQUAL(p2sh_inputs_count * MAX_P2SH_SIGOPS + p2pk_inputs_count * 1, MAX_TX_LEGACY_SIGOPS);
-    BOOST_CHECK(::AreInputsStandard(CTransaction(tx_max_sigops), coins));
-
-    // Now, add some Segwit inputs. We add one for each defined Segwit output type. The limit
-    // is exclusively on non-witness sigops and therefore those should not be counted.
+    // Witness inputs, P2WPKH and witness v2, carry no legacy sigops and are not counted.
     CMutableTransaction tx_create_segwit;
-    const auto witness_script{CScript() << key.GetPubKey() << OP_CHECKSIG};
     tx_create_segwit.vout.emplace_back(121212, GetScriptForDestination(WitnessV0KeyHash(key.GetPubKey())));
-    tx_create_segwit.vout.emplace_back(131313, GetScriptForDestination(WitnessV0ScriptHash(witness_script)));
-    tx_create_segwit.vout.emplace_back(141414, GetScriptForDestination(WitnessV1Taproot{XOnlyPubKey(key.GetPubKey())}));
-    prev_txid = tx_create_segwit.GetHash();
-    for (unsigned i{0}; i < tx_create_segwit.vout.size(); ++i) {
-        tx_max_sigops.vin.emplace_back(prev_txid, i);
-    }
-
-    // The transaction now still contains exactly 2500 sigops, the check should pass.
+    tx_create_segwit.vout.emplace_back(131313, CScript() << OP_2 << std::vector<unsigned char>(32, 0x07));
+    const auto segwit_txid{tx_create_segwit.GetHash()};
     AddCoins(coins, CTransaction(tx_create_segwit), 0, false);
+    for (unsigned i{0}; i < tx_create_segwit.vout.size(); ++i) {
+        tx_max_sigops.vin.emplace_back(segwit_txid, i);
+    }
     BOOST_REQUIRE(::AreInputsStandard(CTransaction(tx_max_sigops), coins));
 
-    // Add one more P2PK input. We'll reach the limit.
-    tx_create_p2pk.vout.emplace_back(212121, p2pk_script);
-    prev_txid = tx_create_p2pk.GetHash();
-    tx_max_sigops.vin.resize(p2sh_inputs_count);
-    ++p2pk_inputs_count;
-    for (unsigned i{0}; i < p2pk_inputs_count; ++i) {
-        tx_max_sigops.vin.emplace_back(prev_txid, i);
-    }
-    AddCoins(coins, CTransaction(tx_create_p2pk), 0, false);
-    BOOST_CHECK_GT(p2sh_inputs_count * MAX_P2SH_SIGOPS + p2pk_inputs_count * 1, MAX_TX_LEGACY_SIGOPS);
+    // One more P2PKH input reaches the limit.
+    tx_max_sigops.vin.emplace_back(prev_txid, MAX_TX_LEGACY_SIGOPS, script_sig);
     BOOST_CHECK(!::AreInputsStandard(CTransaction(tx_max_sigops), coins));
 }
 

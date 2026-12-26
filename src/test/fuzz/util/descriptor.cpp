@@ -24,8 +24,9 @@ void MockedDescriptorConverter::Init() {
                 CPubKey pubkey{privkey.GetPubKey()};
                 keys_str[i] = HexStr(pubkey);
             } else if (IdIsXOnlyPubKey(i)) {
-                const XOnlyPubKey pubkey{privkey.GetPubKey()};
-                keys_str[i] = HexStr(pubkey);
+                // F-726: no x-only key type is left; the 32-byte form stays so the parser still meets it.
+                const CPubKey pubkey{privkey.GetPubKey()};
+                keys_str[i] = HexStr(Span{pubkey}.subspan(1, 32));
             } else {
                 keys_str[i] = EncodeSecret(privkey);
             }

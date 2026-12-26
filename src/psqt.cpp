@@ -54,7 +54,6 @@ bool PartiallySignedQuicksilverTransaction::AddInput(const CTxIn& txin, PSQTInpu
         return false;
     }
     tx->vin.push_back(txin);
-    psqtin.partial_sigs.clear();
     psqtin.final_script_sig.clear();
     psqtin.final_script_witness.SetNull();
     inputs.push_back(psqtin);
@@ -90,7 +89,7 @@ bool PartiallySignedQuicksilverTransaction::GetInputUTXO(CTxOut& utxo, int input
 
 bool PSQTInput::IsNull() const
 {
-    return !non_witness_utxo && witness_utxo.IsNull() && partial_sigs.empty() && unknown.empty() && hd_keypaths.empty() && redeem_script.empty() && witness_script.empty();
+    return !non_witness_utxo && witness_utxo.IsNull() && unknown.empty();
 }
 
 void PSQTInput::FillSignatureData(SignatureData& sigdata) const
@@ -107,60 +106,14 @@ void PSQTInput::FillSignatureData(SignatureData& sigdata) const
         return;
     }
 
-    sigdata.signatures.insert(partial_sigs.begin(), partial_sigs.end());
-    if (!redeem_script.empty()) {
-        sigdata.redeem_script = redeem_script;
-    }
-    if (!witness_script.empty()) {
-        sigdata.witness_script = witness_script;
-    }
-    for (const auto& key_pair : hd_keypaths) {
-        sigdata.misc_pubkeys.emplace(key_pair.first.GetID(), key_pair);
-    }
-    if (!m_tap_key_sig.empty()) {
-        sigdata.taproot_key_path_sig = m_tap_key_sig;
-    }
     if (!m_slhdsa_sig.empty()) {
         sigdata.slhdsa_sig = m_slhdsa_sig;
-    }
-    for (const auto& [pubkey_leaf, sig] : m_tap_script_sigs) {
-        sigdata.taproot_script_sigs.emplace(pubkey_leaf, sig);
-    }
-    if (!m_tap_internal_key.IsNull()) {
-        sigdata.tr_spenddata.internal_key = m_tap_internal_key;
-    }
-    if (!m_tap_merkle_root.IsNull()) {
-        sigdata.tr_spenddata.merkle_root = m_tap_merkle_root;
-    }
-    for (const auto& [leaf_script, control_block] : m_tap_scripts) {
-        sigdata.tr_spenddata.scripts.emplace(leaf_script, control_block);
-    }
-    for (const auto& [pubkey, leaf_origin] : m_tap_bip32_paths) {
-        sigdata.taproot_misc_pubkeys.emplace(pubkey, leaf_origin);
-        sigdata.tap_pubkeys.emplace(Hash160(pubkey), pubkey);
-    }
-    for (const auto& [hash, preimage] : ripemd160_preimages) {
-        sigdata.ripemd160_preimages.emplace(std::vector<unsigned char>(hash.begin(), hash.end()), preimage);
-    }
-    for (const auto& [hash, preimage] : sha256_preimages) {
-        sigdata.sha256_preimages.emplace(std::vector<unsigned char>(hash.begin(), hash.end()), preimage);
-    }
-    for (const auto& [hash, preimage] : hash160_preimages) {
-        sigdata.hash160_preimages.emplace(std::vector<unsigned char>(hash.begin(), hash.end()), preimage);
-    }
-    for (const auto& [hash, preimage] : hash256_preimages) {
-        sigdata.hash256_preimages.emplace(std::vector<unsigned char>(hash.begin(), hash.end()), preimage);
     }
 }
 
 void PSQTInput::FromSignatureData(const SignatureData& sigdata)
 {
     if (sigdata.complete) {
-        partial_sigs.clear();
-        hd_keypaths.clear();
-        redeem_script.clear();
-        witness_script.clear();
-
         if (!sigdata.scriptSig.empty()) {
             final_script_sig = sigdata.scriptSig;
         }
@@ -170,36 +123,8 @@ void PSQTInput::FromSignatureData(const SignatureData& sigdata)
         return;
     }
 
-    partial_sigs.insert(sigdata.signatures.begin(), sigdata.signatures.end());
-    if (redeem_script.empty() && !sigdata.redeem_script.empty()) {
-        redeem_script = sigdata.redeem_script;
-    }
-    if (witness_script.empty() && !sigdata.witness_script.empty()) {
-        witness_script = sigdata.witness_script;
-    }
-    for (const auto& entry : sigdata.misc_pubkeys) {
-        hd_keypaths.emplace(entry.second);
-    }
-    if (!sigdata.taproot_key_path_sig.empty()) {
-        m_tap_key_sig = sigdata.taproot_key_path_sig;
-    }
     if (!sigdata.slhdsa_sig.empty()) {
         m_slhdsa_sig = sigdata.slhdsa_sig;
-    }
-    for (const auto& [pubkey_leaf, sig] : sigdata.taproot_script_sigs) {
-        m_tap_script_sigs.emplace(pubkey_leaf, sig);
-    }
-    if (!sigdata.tr_spenddata.internal_key.IsNull()) {
-        m_tap_internal_key = sigdata.tr_spenddata.internal_key;
-    }
-    if (!sigdata.tr_spenddata.merkle_root.IsNull()) {
-        m_tap_merkle_root = sigdata.tr_spenddata.merkle_root;
-    }
-    for (const auto& [leaf_script, control_block] : sigdata.tr_spenddata.scripts) {
-        m_tap_scripts.emplace(leaf_script, control_block);
-    }
-    for (const auto& [pubkey, leaf_origin] : sigdata.taproot_misc_pubkeys) {
-        m_tap_bip32_paths.emplace(pubkey, leaf_origin);
     }
 }
 
@@ -210,97 +135,25 @@ void PSQTInput::Merge(const PSQTInput& input)
         witness_utxo = input.witness_utxo;
     }
 
-    partial_sigs.insert(input.partial_sigs.begin(), input.partial_sigs.end());
-    ripemd160_preimages.insert(input.ripemd160_preimages.begin(), input.ripemd160_preimages.end());
-    sha256_preimages.insert(input.sha256_preimages.begin(), input.sha256_preimages.end());
-    hash160_preimages.insert(input.hash160_preimages.begin(), input.hash160_preimages.end());
-    hash256_preimages.insert(input.hash256_preimages.begin(), input.hash256_preimages.end());
-    hd_keypaths.insert(input.hd_keypaths.begin(), input.hd_keypaths.end());
     unknown.insert(input.unknown.begin(), input.unknown.end());
     m_proprietary.insert(input.m_proprietary.begin(), input.m_proprietary.end());
-    m_tap_script_sigs.insert(input.m_tap_script_sigs.begin(), input.m_tap_script_sigs.end());
-    m_tap_scripts.insert(input.m_tap_scripts.begin(), input.m_tap_scripts.end());
-    m_tap_bip32_paths.insert(input.m_tap_bip32_paths.begin(), input.m_tap_bip32_paths.end());
 
-    if (redeem_script.empty() && !input.redeem_script.empty()) redeem_script = input.redeem_script;
-    if (witness_script.empty() && !input.witness_script.empty()) witness_script = input.witness_script;
     if (final_script_sig.empty() && !input.final_script_sig.empty()) final_script_sig = input.final_script_sig;
     if (final_script_witness.IsNull() && !input.final_script_witness.IsNull()) final_script_witness = input.final_script_witness;
-    if (m_tap_key_sig.empty() && !input.m_tap_key_sig.empty()) m_tap_key_sig = input.m_tap_key_sig;
     if (m_slhdsa_sig.empty() && !input.m_slhdsa_sig.empty()) m_slhdsa_sig = input.m_slhdsa_sig;
-    if (m_tap_internal_key.IsNull() && !input.m_tap_internal_key.IsNull()) m_tap_internal_key = input.m_tap_internal_key;
-    if (m_tap_merkle_root.IsNull() && !input.m_tap_merkle_root.IsNull()) m_tap_merkle_root = input.m_tap_merkle_root;
     // First one set wins, as for every other single-valued field above.
     if (!sighash_type && input.sighash_type) sighash_type = input.sighash_type;
 }
 
-void PSQTOutput::FillSignatureData(SignatureData& sigdata) const
-{
-    if (!redeem_script.empty()) {
-        sigdata.redeem_script = redeem_script;
-    }
-    if (!witness_script.empty()) {
-        sigdata.witness_script = witness_script;
-    }
-    for (const auto& key_pair : hd_keypaths) {
-        sigdata.misc_pubkeys.emplace(key_pair.first.GetID(), key_pair);
-    }
-    if (!m_tap_tree.empty() && m_tap_internal_key.IsFullyValid()) {
-        TaprootBuilder builder;
-        for (const auto& [depth, leaf_ver, script] : m_tap_tree) {
-            builder.Add((int)depth, script, (int)leaf_ver, /*track=*/true);
-        }
-        assert(builder.IsComplete());
-        builder.Finalize(m_tap_internal_key);
-        TaprootSpendData spenddata = builder.GetSpendData();
-
-        sigdata.tr_spenddata.internal_key = m_tap_internal_key;
-        sigdata.tr_spenddata.Merge(spenddata);
-    }
-    for (const auto& [pubkey, leaf_origin] : m_tap_bip32_paths) {
-        sigdata.taproot_misc_pubkeys.emplace(pubkey, leaf_origin);
-        sigdata.tap_pubkeys.emplace(Hash160(pubkey), pubkey);
-    }
-}
-
-void PSQTOutput::FromSignatureData(const SignatureData& sigdata)
-{
-    if (redeem_script.empty() && !sigdata.redeem_script.empty()) {
-        redeem_script = sigdata.redeem_script;
-    }
-    if (witness_script.empty() && !sigdata.witness_script.empty()) {
-        witness_script = sigdata.witness_script;
-    }
-    for (const auto& entry : sigdata.misc_pubkeys) {
-        hd_keypaths.emplace(entry.second);
-    }
-    if (!sigdata.tr_spenddata.internal_key.IsNull()) {
-        m_tap_internal_key = sigdata.tr_spenddata.internal_key;
-    }
-    if (sigdata.tr_builder.has_value() && sigdata.tr_builder->HasScripts()) {
-        m_tap_tree = sigdata.tr_builder->GetTreeTuples();
-    }
-    for (const auto& [pubkey, leaf_origin] : sigdata.taproot_misc_pubkeys) {
-        m_tap_bip32_paths.emplace(pubkey, leaf_origin);
-    }
-}
-
 bool PSQTOutput::IsNull() const
 {
-    return redeem_script.empty() && witness_script.empty() && hd_keypaths.empty() && unknown.empty();
+    return unknown.empty();
 }
 
 void PSQTOutput::Merge(const PSQTOutput& output)
 {
-    hd_keypaths.insert(output.hd_keypaths.begin(), output.hd_keypaths.end());
     unknown.insert(output.unknown.begin(), output.unknown.end());
     m_proprietary.insert(output.m_proprietary.begin(), output.m_proprietary.end());
-    m_tap_bip32_paths.insert(output.m_tap_bip32_paths.begin(), output.m_tap_bip32_paths.end());
-
-    if (redeem_script.empty() && !output.redeem_script.empty()) redeem_script = output.redeem_script;
-    if (witness_script.empty() && !output.witness_script.empty()) witness_script = output.witness_script;
-    if (m_tap_internal_key.IsNull() && !output.m_tap_internal_key.IsNull()) m_tap_internal_key = output.m_tap_internal_key;
-    if (m_tap_tree.empty() && !output.m_tap_tree.empty()) m_tap_tree = output.m_tap_tree;
 }
 
 bool PSQTInputSigned(const PSQTInput& input)
@@ -331,9 +184,9 @@ bool PSQTInputSignedAndVerified(const PartiallySignedQuicksilverTransaction psqt
     }
 
     if (txdata) {
-        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, SignerVerifyFlags(utxo.scriptPubKey), MutableTransactionSignatureChecker{&(*psqt.tx), input_index, utxo.nValue, *txdata, MissingDataBehavior::FAIL});
+        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, STANDARD_SCRIPT_VERIFY_FLAGS, MutableTransactionSignatureChecker{&(*psqt.tx), input_index, utxo.nValue, *txdata, MissingDataBehavior::FAIL});
     } else {
-        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, SignerVerifyFlags(utxo.scriptPubKey), MutableTransactionSignatureChecker{&(*psqt.tx), input_index, utxo.nValue, MissingDataBehavior::FAIL});
+        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, STANDARD_SCRIPT_VERIFY_FLAGS, MutableTransactionSignatureChecker{&(*psqt.tx), input_index, utxo.nValue, MissingDataBehavior::FAIL});
     }
 }
 
@@ -346,26 +199,6 @@ size_t CountPSQTUnsignedInputs(const PartiallySignedQuicksilverTransaction& psqt
     }
 
     return count;
-}
-
-void UpdatePSQTOutput(const SigningProvider& provider, PartiallySignedQuicksilverTransaction& psqt, int index)
-{
-    CMutableTransaction& tx = *Assert(psqt.tx);
-    const CTxOut& out = tx.vout.at(index);
-    PSQTOutput& psqt_out = psqt.outputs.at(index);
-
-    // Fill a SignatureData with output info
-    SignatureData sigdata;
-    psqt_out.FillSignatureData(sigdata);
-
-    // Construct a would-be spend of this output, to update sigdata with.
-    // Note that ProduceSignature is used to fill in metadata (not actual signatures),
-    // so provider does not need to provide any private keys (it can be a HidingSigningProvider).
-    MutableTransactionSignatureCreator creator(tx, /*input_idx=*/0, out.nValue, SIGHASH_ALL);
-    ProduceSignature(provider, creator, out.scriptPubKey, sigdata);
-
-    // Put redeem_script, witness_script, key paths, into PSQTOutput.
-    psqt_out.FromSignatureData(sigdata);
 }
 
 PrecomputedTransactionData PrecomputePSQTData(const PartiallySignedQuicksilverTransaction& psqt)
@@ -451,8 +284,7 @@ bool SignPSQTInput(const SigningProvider& provider, PartiallySignedQuicksilverTr
     if (out_sigdata) {
         out_sigdata->missing_pubkeys = sigdata.missing_pubkeys;
         out_sigdata->missing_sigs = sigdata.missing_sigs;
-        out_sigdata->missing_redeem_script = sigdata.missing_redeem_script;
-        out_sigdata->missing_witness_script = sigdata.missing_witness_script;
+        out_sigdata->missing_slhdsa_sigs = sigdata.missing_slhdsa_sigs;
     }
 
     return sig_complete;

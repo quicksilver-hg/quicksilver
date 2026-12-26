@@ -17,8 +17,6 @@
 #include <consensus/params.h>
 #include <consensus/validation.h>
 #include <core_io.h>
-#include <deploymentinfo.h>
-#include <deploymentstatus.h>
 #include <interfaces/mining.h>
 #include <key_io.h>
 #include <net.h>
@@ -28,7 +26,6 @@
 #include <node/mining_service.h>
 #include <node/warnings.h>
 #include <policy/policy.h>
-#include <policy/settings.h>
 #include <arith_uint256.h>
 #include <crypto/cuckatoo/cuckatoo.h>
 #include <pow.h>
@@ -687,15 +684,6 @@ static UniValue BIP22ValidationResult(const BlockValidationState& state)
     return "valid?";
 }
 
-static std::string gbt_vb_name(const Consensus::DeploymentPos pos) {
-    const struct VBDeploymentInfo& vbinfo = VersionBitsDeploymentInfo[pos];
-    std::string s = vbinfo.name;
-    if (!vbinfo.gbt_force) {
-        s.insert(s.begin(), '!');
-    }
-    return s;
-}
-
 UniValue BlockPowDescriptor(const Consensus::Params& params, const arith_uint256& hashTarget)
 {
     UniValue pow(UniValue::VOBJ);
@@ -731,14 +719,9 @@ static RPCHelpMan getblocktemplate()
         "refuses while the node has no peers or is still syncing. To mine while bootstrapping a chain,\n"
         "use startmining, which builds templates in-process and is not gated on peer count.\n",
         {
-            {"template_request", RPCArg::Type::OBJ, RPCArg::Optional::NO, "Format of the template",
+            {"template_request", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "Format of the template",
             {
                 {"mode", RPCArg::Type::STR, /* treat as named arg */ RPCArg::Optional::OMITTED, "This must be set to \"template\", \"proposal\" (see BIP 23), or omitted"},
-                {"rules", RPCArg::Type::ARR, RPCArg::Optional::NO, "A list of strings",
-                {
-                    {"segwit", RPCArg::Type::STR, RPCArg::Optional::NO, "(literal) indicates client side segwit support"},
-                    {"str", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "other client side supported softfork deployment"},
-                }},
                 {"longpollid", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "delay processing request until the result would vary significantly from the \"longpollid\" of a prior template"},
                 {"data", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "proposed block data to check, encoded in hexadecimal; valid only for mode=\"proposal\""},
             },
@@ -750,14 +733,6 @@ static RPCHelpMan getblocktemplate()
             RPCResult{"Otherwise", RPCResult::Type::OBJ, "", "",
             {
                 {RPCResult::Type::NUM, "version", "The preferred block version"},
-                {RPCResult::Type::ARR, "rules", "specific block rules that are to be enforced",
-                {
-                    {RPCResult::Type::STR, "", "name of a rule the client must understand to some extent; see BIP 9 for format"},
-                }},
-                {RPCResult::Type::OBJ_DYN, "vbavailable", "set of pending, supported versionbit (BIP 9) softfork deployments",
-                {
-                    {RPCResult::Type::NUM, "rulename", "identifies the bit number as indicating acceptance and readiness for the named softfork rule"},
-                }},
                 {RPCResult::Type::ARR, "capabilities", "",
                 {
                     {RPCResult::Type::STR, "value", "A supported feature, for example 'proposal'"},
@@ -821,8 +796,8 @@ static RPCHelpMan getblocktemplate()
             }},
         },
         RPCExamples{
-                    HelpExampleCli("getblocktemplate", "'{\"rules\": [\"segwit\"]}'")
-            + HelpExampleRpc("getblocktemplate", "{\"rules\": [\"segwit\"]}")
+                    HelpExampleCli("getblocktemplate", "")
+            + HelpExampleRpc("getblocktemplate", "")
                 },
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
@@ -834,7 +809,6 @@ static RPCHelpMan getblocktemplate()
 
     std::string strMode = "template";
     UniValue lpval = NullUniValue;
-    std::set<std::string> setClientRules;
     if (!request.params[0].isNull())
     {
         const UniValue& oparam = request.params[0].get_obj();
@@ -876,14 +850,6 @@ static RPCHelpMan getblocktemplate()
             BlockValidationState state;
             TestBlockValidity(state, chainman.GetParams(), chainman.ActiveChainstate(), block, chainman.m_blockman.LookupBlockIndex(block.hashPrevBlock), /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/true);
             return BIP22ValidationResult(state);
-        }
-
-        const UniValue& aClientRules = oparam.find_value("rules");
-        if (aClientRules.isArray()) {
-            for (unsigned int i = 0; i < aClientRules.size(); ++i) {
-                const UniValue& v = aClientRules[i];
-                setClientRules.insert(v.get_str());
-            }
         }
     }
 
@@ -956,11 +922,6 @@ static RPCHelpMan getblocktemplate()
 
     const Consensus::Params& consensusParams = chainman.GetParams().GetConsensus();
 
-    // GBT must be called with 'segwit' set in the rules
-    if (setClientRules.count("segwit") != 1) {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "getblocktemplate must be called with the segwit rule set (call with {\"rules\": [\"segwit\"]})");
-    }
-
     // Update block
     static CBlockIndex* pindexPrev;
     static int64_t time_start;
@@ -1030,7 +991,7 @@ static RPCHelpMan getblocktemplate()
             CheckTxProofOfWork(tx, GetTxPowTarget(consensusParams, tx_anchor, tx), tx_anchor->GetBlockHash(), consensusParams)};
         const arith_uint256 txwork{GetTxActualWork(tx)};
         const arith_uint256 txwork_surplus{GetTxWorkSurplus(tx, tx_anchor, consensusParams)};
-        const int64_t virtual_size{GetVirtualTransactionSize(tx, tx_sigops.at(index_in_template), ::nBytesPerSigOp)};
+        const int64_t virtual_size{GetVirtualTransactionSize(tx)};
         entry.pushKV("mintvalue", mints ? static_cast<int64_t>(consensusParams.nTxPowMint) : int64_t{0});
         entry.pushKV("txwork", txwork.ToString());
         entry.pushKV("txwork_surplus", txwork_surplus.ToString());
@@ -1049,53 +1010,7 @@ static RPCHelpMan getblocktemplate()
     UniValue result(UniValue::VOBJ);
     result.pushKV("capabilities", std::move(aCaps));
 
-    UniValue aRules(UniValue::VARR);
-    aRules.push_back("csv");
-    aRules.push_back("!segwit");
-
-    UniValue vbavailable(UniValue::VOBJ);
-    for (int j = 0; j < (int)Consensus::MAX_VERSION_BITS_DEPLOYMENTS; ++j) {
-        Consensus::DeploymentPos pos = Consensus::DeploymentPos(j);
-        ThresholdState state = chainman.m_versionbitscache.State(pindexPrev, consensusParams, pos);
-        switch (state) {
-            case ThresholdState::DEFINED:
-            case ThresholdState::FAILED:
-                // Not exposed to GBT at all
-                break;
-            case ThresholdState::LOCKED_IN:
-                // Ensure bit is set in block version
-                block.nVersion |= chainman.m_versionbitscache.Mask(consensusParams, pos);
-                [[fallthrough]];
-            case ThresholdState::STARTED:
-            {
-                const struct VBDeploymentInfo& vbinfo = VersionBitsDeploymentInfo[pos];
-                vbavailable.pushKV(gbt_vb_name(pos), consensusParams.vDeployments[pos].bit);
-                if (setClientRules.find(vbinfo.name) == setClientRules.end()) {
-                    if (!vbinfo.gbt_force) {
-                        // If the client doesn't support this, don't indicate it in the [default] version
-                        block.nVersion &= ~chainman.m_versionbitscache.Mask(consensusParams, pos);
-                    }
-                }
-                break;
-            }
-            case ThresholdState::ACTIVE:
-            {
-                // Add to rules only
-                const struct VBDeploymentInfo& vbinfo = VersionBitsDeploymentInfo[pos];
-                aRules.push_back(gbt_vb_name(pos));
-                if (setClientRules.find(vbinfo.name) == setClientRules.end()) {
-                    // Not supported by the client; make sure it's safe to proceed
-                    if (!vbinfo.gbt_force) {
-                        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Support for '%s' rule requires explicit client support", vbinfo.name));
-                    }
-                }
-                break;
-            }
-        }
-    }
     result.pushKV("version", block.nVersion);
-    result.pushKV("rules", std::move(aRules));
-    result.pushKV("vbavailable", std::move(vbavailable));
 
     result.pushKV("previousblockhash", block.hashPrevBlock.GetHex());
     result.pushKV("congestion", (int64_t)block.nCongestion);

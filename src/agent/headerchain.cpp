@@ -134,10 +134,9 @@ HeaderAcceptResult HeaderChain::AcceptHeader(const CBlockHeader& header)
         return {HeaderAcceptCode::TIME_TOO_NEW, hash, prev->nHeight + 1};
     }
 
+    // A header with a parent is above genesis, where the version floor (BIP34, BIP66, BIP65) is 4.
     const int height{prev->nHeight + 1};
-    if ((header.nVersion < 2 && height >= m_params.DeploymentHeight(Consensus::DEPLOYMENT_HEIGHTINCB)) ||
-        (header.nVersion < 3 && height >= m_params.DeploymentHeight(Consensus::DEPLOYMENT_DERSIG)) ||
-        (header.nVersion < 4 && height >= m_params.DeploymentHeight(Consensus::DEPLOYMENT_CLTV))) {
+    if (header.nVersion < MIN_BLOCK_VERSION) {
         return {HeaderAcceptCode::BAD_VERSION, hash, height};
     }
 

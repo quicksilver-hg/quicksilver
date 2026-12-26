@@ -3,9 +3,14 @@
 # Copyright (c) 2026 The Quicksilver developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""Test segwit transactions and blocks on P2P network."""
+"""Test segwit v0 transactions and blocks on the P2P network, on P2WPKH and P2PKH coins.
+
+The chain runs with the post-quantum fork off (pqfork@never): mainnet's history holds P2PKH,
+P2WPKH and OP_RETURN outputs only, and segwit is always active. What is tested here is what
+that history still needs: witness serialization, wtxid against txid, the witness commitment and
+the block malleability it guards against, block weight with witnesses, unexpected and
+superfluous witness data, the BIP143 amount commitment, and witness and wtxid relay."""
 from decimal import Decimal
-import random
 
 from test_framework.blocktools import (
     WITNESS_COMMITMENT_HEADER,
@@ -15,7 +20,6 @@ from test_framework.blocktools import (
     rederive_block_congestion,
 )
 from test_framework.messages import (
-    SEQUENCE_NONFINAL,
     CBlockHeader,
     CInv,
     COIN,
@@ -42,7 +46,6 @@ from test_framework.messages import (
     msg_no_witness_tx,
     ser_uint256,
     ser_vector,
-    sha256,
 )
 from test_framework.p2p import (
     P2PInterface,
@@ -52,35 +55,22 @@ from test_framework.p2p import (
 from test_framework.script import (
     CScript,
     CScriptNum,
-    CScriptOp,
-    MAX_SCRIPT_ELEMENT_SIZE,
+    LegacySignatureHash,
     OP_0,
-    OP_1,
-    OP_2,
-    OP_16,
-    OP_2DROP,
-    OP_CHECKMULTISIG,
-    OP_CHECKSIG,
-    OP_DROP,
-    OP_ELSE,
-    OP_ENDIF,
-    OP_IF,
     OP_RETURN,
     OP_TRUE,
     SIGHASH_ALL,
     SIGHASH_ANYONECANPAY,
     SIGHASH_NONE,
     SIGHASH_SINGLE,
+    SegwitV0SignatureHash,
     hash160,
     sign_input_legacy,
     sign_input_segwitv0,
 )
 from test_framework.script_util import (
-    key_to_p2pk_script,
     key_to_p2wpkh_script,
     keyhash_to_p2pkh_script,
-    script_to_p2sh_script,
-    script_to_p2wsh_script,
 )
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.txpow import prove_tx_pow
@@ -88,15 +78,9 @@ from test_framework.util import (
     assert_equal,
     assert_raises_rpc_error,
     ensure_for,
-    softfork_active,
 )
-from test_framework.vault import MiniVault
 from test_framework.vault_util import generate_keypair
 
-
-MAX_SIGOP_COST = 80000
-
-SEGWIT_HEIGHT = 120
 
 
 def _txid_from_uint256(txid):
@@ -141,34 +125,26 @@ def balance_and_prove_tx(node, tx, *, anchor_height=None, available_outputs=None
     tx.rehash()
     prove_tx_pow(tx, anchor_height=anchor_height if anchor_height is not None else node.getblockcount(), target_int=target_int)
 
+
 class UTXO():
-    """Used to keep track of anyone-can-spend outputs that we can use in the tests."""
-    def __init__(self, sha256, n, value):
+    """A P2WPKH or P2PKH coin of the test's key, for later subtests to spend."""
+    def __init__(self, sha256, n, value, script_pubkey):
         self.sha256 = sha256
         self.n = n
         self.nValue = value
+        self.script_pubkey = script_pubkey
 
 
 def subtest(func):
     """Wraps the subtests for logging and state assertions."""
     def func_wrapper(self, *args, **kwargs):
-        self.log.info("Subtest: {} (Segwit active = {})".format(func.__name__, self.segwit_active))
-        # Assert segwit status is as expected
-        assert_equal(softfork_active(self.nodes[0], 'segwit'), self.segwit_active)
+        self.log.info("Subtest: {}".format(func.__name__))
         func(self, *args, **kwargs)
         # Each subtest should leave some utxos for the next subtest
         assert self.utxo
         self.sync_blocks()
-        # Assert segwit status is as expected at end of subtest
-        assert_equal(softfork_active(self.nodes[0], 'segwit'), self.segwit_active)
 
     return func_wrapper
-
-
-def sign_p2pk_witness_input(script, tx_to, in_idx, hashtype, value, key):
-    """Add signature for a P2PK witness script."""
-    tx_to.wit.vtxinwit[in_idx].scriptWitness.stack = [script]
-    sign_input_segwitv0(tx_to, in_idx, script, value, key, hashtype)
 
 def test_transaction_acceptance(node, p2p, tx, with_witness, accepted, reason=None, available_outputs=None, target_int=(1 << 248) - 1):
     """Send a transaction to the node and check that it's accepted to the relaypool
@@ -254,26 +230,28 @@ class TestP2PConn(P2PInterface):
         self.wait_for_block(blockhash, timeout=timeout)
         return self.last_message["block"].block
 
+
 class SegWitTest(QuicksilverTestFramework):
     def set_test_params(self):
         self.setup_clean_chain = True
         self.num_nodes = 2
+        # The historic rules: P2PKH and P2WPKH coins, so the post-quantum fork is off.
+        self.pq_activation = "never"
         # whitelist peers to speed up tx relay / relaypool sync
         self.noban_tx_relay = True
-        # This test tests SegWit both pre and post-activation, so use the normal BIP9 activation.
         self.extra_args = [
             # -par=1 should not affect validation outcome or logging/reported failures. It is kept
             # here to exercise the code path still (as it is distinct for multithread script
             # validation).
-            ["-acceptnonstdtxn=1", f"-testactivationheight=segwit@{SEGWIT_HEIGHT}", "-par=1", "-txpownocycle=1"],
-            ["-acceptnonstdtxn=0", f"-testactivationheight=segwit@{SEGWIT_HEIGHT}", "-txpownocycle=1"],
+            ["-acceptnonstdtxn=1", "-par=1", "-txpownocycle=1"],
+            ["-acceptnonstdtxn=0", "-txpownocycle=1"],
         ]
         self.supports_cli = False
 
     # Helper functions
 
-    def build_next_block(self):
-        """Build a block on top of node0's tip."""
+    def build_next_block(self, *, script_pubkey=None):
+        """Build a block on top of node0's tip. Its coinbase pays script_pubkey, or OP_RETURN."""
         tip = self.nodes[0].getbestblockhash()
         height = self.nodes[0].getblockcount() + 1
         tip_header = self.nodes[0].getblockheader(tip)
@@ -281,7 +259,7 @@ class SegWitTest(QuicksilverTestFramework):
         # Seed the congestion recurrence from the real parent, not from the floor: this
         # test mines a MAX_BLOCK_WEIGHT block partway through, which drives the multiplier
         # well above CONGESTION_ONE for every block after it.
-        block = create_block(int(tip, 16), create_coinbase(height), block_time,
+        block = create_block(int(tip, 16), create_coinbase(height, script_pubkey=script_pubkey), block_time,
                              prev_congestion=tip_header["congestion"])
         block.rehash()
         return block
@@ -302,6 +280,59 @@ class SegWitTest(QuicksilverTestFramework):
         rederive_block_congestion(block, self.nodes[0])
         block.solve()
 
+    def der_signature(self, sighash, length=None):
+        """A deterministic DER signature of sighash by the test key, of length bytes if given."""
+        counter = 0
+        while True:
+            sig = self.key.sign_ecdsa(sighash, rfc6979=True, extra_entropy=counter.to_bytes(4, 'little') if counter else b'')
+            if length is None or len(sig) == length:
+                return sig
+            counter += 1
+
+    def sign(self, tx, coins, *, hashtype=SIGHASH_ALL, values=None, sig_lengths=None):
+        """Sign every input of tx, which spends coins (UTXOs of the test key) in order: a P2WPKH
+        input gets the witness [sig, pubkey], a P2PKH input the scriptSig [sig, pubkey].
+        values overrides the amount a P2WPKH signature commits to; sig_lengths fixes the DER
+        length of each signature. Neither a legacy nor a v0 signature covers the PoW tail, so
+        tx is proved after it is signed."""
+        tx.wit.vtxinwit = [CTxInWitness() for _ in tx.vin]
+        for i, coin in enumerate(coins):
+            length = sig_lengths[i] if sig_lengths else None
+            if coin.script_pubkey == self.p2wpkh:
+                value = values[i] if values else coin.nValue
+                sighash = SegwitV0SignatureHash(self.script_code, tx, i, hashtype, value)
+                tx.wit.vtxinwit[i].scriptWitness.stack = [self.der_signature(sighash, length) + bytes([hashtype]), self.pubkey]
+            else:
+                assert_equal(coin.script_pubkey, self.p2pkh)
+                sighash, err = LegacySignatureHash(self.p2pkh, tx, i, hashtype)
+                assert err is None
+                tx.vin[i].scriptSig = CScript([self.der_signature(sighash, length) + bytes([hashtype]), self.pubkey])
+        tx.rehash()
+
+    def spend(self, coins, outputs, **kwargs):
+        """A signed and proved transaction spending coins to outputs, [(value, script_pubkey)].
+        Its outputs must hold exactly what the coins hold: then balance_and_prove_tx adds no
+        output, and the signatures over the outputs stay valid."""
+        tx = CTransaction()
+        tx.vin = [CTxIn(COutPoint(coin.sha256, coin.n), b"") for coin in coins]
+        tx.vout = [CTxOut(value, script) for value, script in outputs]
+        assert_equal(sum(coin.nValue for coin in coins), sum(txout.nValue for txout in tx.vout))
+        self.sign(tx, coins, **kwargs)
+        balance_and_prove_tx(self.nodes[0], tx, available_outputs={(coin.sha256, coin.n): coin.nValue for coin in coins})
+        return tx
+
+    def take(self, script_pubkey):
+        """Remove and return the first saved coin paying script_pubkey."""
+        for i, coin in enumerate(self.utxo):
+            if coin.script_pubkey == script_pubkey:
+                return self.utxo.pop(i)
+        assert False, "no coin left of that type"
+
+    def save_outputs(self, tx, indexes=None):
+        """Save outputs of tx (all, or the indexes given) for later subtests."""
+        for n in (range(len(tx.vout)) if indexes is None else indexes):
+            self.utxo.append(UTXO(tx.sha256, n, tx.vout[n].nValue, tx.vout[n].scriptPubKey))
+
     def run_test(self):
         # Setup the p2p connections
         # self.test_node sets P2P_SERVICES, i.e. NODE_WITNESS | NODE_NETWORK
@@ -315,44 +346,28 @@ class SegWitTest(QuicksilverTestFramework):
 
         assert self.test_node.nServices & NODE_WITNESS != 0
 
+        # The test's key and its two output types.
+        self.key, self.pubkey = generate_keypair()
+        self.p2wpkh = key_to_p2wpkh_script(self.pubkey)
+        self.p2pkh = keyhash_to_p2pkh_script(hash160(self.pubkey))
+        # The BIP143 scriptCode of a P2WPKH input.
+        self.script_code = self.p2pkh
+
         # Keep a place to store utxo's that can be used in later tests
         self.utxo = []
 
-        self.log.info("Starting tests before segwit activation")
-        self.segwit_active = False
-        self.vault = MiniVault(self.nodes[0])
-
         self.test_non_witness_transaction()
-        self.test_v0_outputs_arent_spendable()
         self.test_block_relay()
-        self.test_unnecessary_witness_before_segwit_activation()
-        self.test_witness_tx_relay_before_segwit_activation()
-        self.test_standardness_v0()
-
-        self.log.info("Advancing to segwit activation")
-        self.advance_to_segwit_active()
-
-        # Segwit status 'active'
-
-        self.test_wrapped_witness_rejected()
         self.test_witness_commitments()
         self.test_block_malleability()
         self.test_witness_block_size()
         self.test_submit_block()
         self.test_extra_witness_data()
-        self.test_max_witness_push_length()
-        self.test_max_witness_script_length()
         self.test_witness_input_length()
-        self.test_block_relay()
-        self.test_tx_relay_after_segwit_activation()
-        self.test_standardness_v0()
-        self.test_segwit_versions()
+        self.test_tx_relay()
         self.test_premature_coinbase_witness_spend()
         self.test_uncompressed_pubkey()
         self.test_signature_version_1()
-        self.test_non_standard_witness_blinding()
-        self.test_non_standard_witness()
-        self.test_witness_sigops()
         self.test_superfluous_witness()
         self.test_wtxid_relay()
 
@@ -360,74 +375,42 @@ class SegWitTest(QuicksilverTestFramework):
 
     @subtest
     def test_non_witness_transaction(self):
-        """See if sending a regular transaction works, and create a utxo to use in later tests."""
-        # Mine a block with an anyone-can-spend coinbase,
+        """See if sending a regular transaction works, and create the utxos later tests use."""
+        # Mine a block whose coinbase pays the test key's P2PKH script,
         # let it mature, then try to spend it.
 
-        block = self.build_next_block()
+        block = self.build_next_block(script_pubkey=self.p2pkh)
         # Every block here is mutated after create_block -- witness commitments,
         # inflated witnesses, swapped coinbases -- and all of that moves the weight
         # that nCongestion folds in. Re-derive before the grind; it sits in the pre-pow.
         rederive_block_congestion(block, self.nodes[0])
         block.solve()
         self.test_node.send_and_ping(msg_no_witness_block(block))  # make sure the block was processed
-        txid = block.vtx[0].sha256
+        assert_equal(self.nodes[0].getbestblockhash(), block.hash)
+        coinbase = UTXO(block.vtx[0].sha256, 0, block.vtx[0].vout[0].nValue, self.p2pkh)
 
-        self.generate(self.vault, 99)  # let the block mature
+        self.generate(self.nodes[0], 99)  # let the block mature
 
-        # Create a transaction that spends the coinbase
-        tx = CTransaction()
-        tx.vin.append(CTxIn(COutPoint(txid, 0), b""))
-        tx.vout.append(CTxOut(49 * 100000000, CScript([OP_TRUE, OP_DROP] * 15 + [OP_TRUE])))
-        tx.calc_sha256()
+        # Create a transaction that spends the coinbase into six P2PKH and six P2WPKH coins.
+        split = coinbase.nValue // 12
+        outputs = [(split, self.p2pkh)] * 6 + [(split, self.p2wpkh)] * 6
+        outputs[0] = (coinbase.nValue - 11 * split, self.p2pkh)
+        tx = self.spend([coinbase], outputs)
 
         # Check that serializing it with or without witness is the same
         # This is a sanity check of our testing framework.
         assert_equal(msg_no_witness_tx(tx).serialize(), msg_tx(tx).serialize())
 
-        balance_and_prove_tx(self.nodes[0], tx)
         self.test_node.send_and_ping(msg_tx(tx))  # make sure the block was processed
         assert tx.hash in self.nodes[0].getrawrelaypool()
         # Save this transaction for later
-        self.utxo.append(UTXO(tx.sha256, 0, 49 * 100000000))
+        self.save_outputs(tx)
         self.generate(self.nodes[0], 1)
-
-    @subtest
-    def test_unnecessary_witness_before_segwit_activation(self):
-        """Verify that blocks with witnesses are rejected before activation."""
-
-        tx = CTransaction()
-        tx.vin.append(CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b""))
-        tx.vout.append(CTxOut(self.utxo[0].nValue - 1000, CScript([OP_TRUE])))
-        tx.wit.vtxinwit.append(CTxInWitness())
-        tx.wit.vtxinwit[0].scriptWitness.stack = [CScript([CScriptNum(1)])]
-
-        # Verify the hash with witness differs from the txid
-        # (otherwise our testing framework must be broken!)
-        tx.rehash()
-        assert tx.sha256 != tx.calc_sha256(with_witness=True)
-
-        # Construct a block that includes the transaction.
-        block = self.build_next_block()
-        self.update_witness_block_with_transactions(block, [tx])
-        # Sending witness data before activation is not allowed (anti-spam
-        # rule).
-        test_witness_block(self.nodes[0], self.test_node, block, accepted=False, reason='unexpected-witness')
-
-        # But it should not be permanently marked bad...
-        # Resend without witness information.
-        self.test_node.send_and_ping(msg_no_witness_block(block))  # make sure the block was processed
-        assert_equal(self.nodes[0].getbestblockhash(), block.hash)
-
-        # Update our utxo list; we spent the first entry.
-        self.utxo.pop(0)
-        self.utxo.append(UTXO(tx.sha256, 0, tx.vout[0].nValue))
 
     @subtest
     def test_block_relay(self):
         """Test that block requests to NODE_WITNESS peer are with MSG_WITNESS_FLAG.
 
-        This is true regardless of segwit activation.
         Also test that we don't ask for blocks from unupgraded peers."""
 
         blocktype = 2 | MSG_WITNESS_FLAG
@@ -454,336 +437,50 @@ class SegWitTest(QuicksilverTestFramework):
         assert self.test_node.last_message["getdata"].inv[0].type == blocktype
         test_witness_block(self.nodes[0], self.test_node, block2, True)
 
-        # Check that we can getdata for witness blocks or regular blocks,
-        # and the right thing happens.
-        if not self.segwit_active:
-            # Before activation, we should be able to request old blocks with
-            # or without witness, and they should be the same.
-            chain_height = self.nodes[0].getblockcount()
-            # Pick 10 random blocks on main chain, and verify that getdata's
-            # for MSG_BLOCK, MSG_WITNESS_BLOCK, and rpc getblock() are equal.
-            all_heights = list(range(chain_height + 1))
-            random.shuffle(all_heights)
-            all_heights = all_heights[0:10]
-            for height in all_heights:
-                block_hash = self.nodes[0].getblockhash(height)
-                rpc_block = self.nodes[0].getblock(block_hash, 0)
-                block_hash = int(block_hash, 16)
-                block = self.test_node.request_block(block_hash, 2)
-                wit_block = self.test_node.request_block(block_hash, 2 | MSG_WITNESS_FLAG)
-                assert_equal(block.serialize(), wit_block.serialize())
-                assert_equal(block.serialize(), bytes.fromhex(rpc_block))
-        else:
-            # After activation, witness blocks and non-witness blocks should
-            # be different.  Verify rpc getblock() returns witness blocks, while
-            # getdata respects the requested type.
-            block = self.build_next_block()
-            self.update_witness_block_with_transactions(block, [])
-            # This gives us a witness commitment.
-            assert len(block.vtx[0].wit.vtxinwit) == 1
-            assert len(block.vtx[0].wit.vtxinwit[0].scriptWitness.stack) == 1
-            test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
-            # Now try to retrieve it...
-            rpc_block = self.nodes[0].getblock(block.hash, 0)
-            non_wit_block = self.test_node.request_block(block.sha256, 2)
-            wit_block = self.test_node.request_block(block.sha256, 2 | MSG_WITNESS_FLAG)
-            assert_equal(wit_block.serialize(), bytes.fromhex(rpc_block))
-            assert_equal(wit_block.serialize(False), non_wit_block.serialize())
-            assert_equal(wit_block.serialize(), block.serialize())
-
-            # Test size, vsize, weight
-            rpc_details = self.nodes[0].getblock(block.hash, 1)
-            assert_equal(rpc_details["size"], len(block.serialize()))
-            assert_equal(rpc_details["strippedsize"], len(block.serialize(False)))
-            assert_equal(rpc_details["weight"], block.get_weight())
-
-            # Upgraded node should not ask for blocks from unupgraded
-            block4 = self.build_next_block()
-            block4.solve()
-            self.old_node.getdataset = set()
-
-            # Blocks can be requested via direct-fetch (immediately upon processing the announcement)
-            # or via parallel download (with an indeterminate delay from processing the announcement)
-            # so to test that a block is NOT requested, we could guess a time period to sleep for,
-            # and then check. We can avoid the sleep() by taking advantage of transaction getdata's
-            # being processed after block getdata's, and announce a transaction as well,
-            # and then check to see if that particular getdata has been received.
-            # Since 0.14, inv's will only be responded to with a getheaders, so send a header
-            # to announce this block.
-            msg = msg_headers()
-            msg.headers = [CBlockHeader(block4)]
-            self.old_node.send_message(msg)
-            self.old_node.announce_tx_and_wait_for_getdata(block4.vtx[0])
-            assert block4.sha256 not in self.old_node.getdataset
-
-    @subtest
-    def test_v0_outputs_arent_spendable(self):
-        """Test that v0 outputs aren't spendable before segwit activation.
-
-        ~6 months after segwit activation, the SCRIPT_VERIFY_WITNESS flag was
-        backdated so that it applies to all blocks, going back to the genesis
-        block.
-
-        Consequently, version 0 witness outputs are never spendable without
-        witness, and so can't be spent before segwit activation (the point at which
-        blocks are permitted to contain witnesses)."""
-
-        # Create a native P2WSH output.
-        witness_script = CScript([OP_TRUE])
-        script_pubkey = script_to_p2wsh_script(witness_script)
-
-        value = self.utxo[0].nValue // 2
-
-        tx = CTransaction()
-        tx.vin = [CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b'')]
-        tx.vout = [CTxOut(value, script_pubkey), CTxOut(value, CScript([OP_TRUE]))]
-        tx.rehash()
-
-        # Add it to a block
+        # Witness blocks and non-witness blocks should be different. Verify rpc getblock()
+        # returns witness blocks, while getdata respects the requested type.
         block = self.build_next_block()
-        self.update_witness_block_with_transactions(block, [tx])
-        txid = tx.sha256
-        # Verify that segwit isn't activated. A block serialized with witness
-        # should be rejected prior to activation.
-        test_witness_block(self.nodes[0], self.test_node, block, accepted=False, with_witness=True, reason='unexpected-witness')
-        # Now send the block without witness. It should be accepted
-        test_witness_block(self.nodes[0], self.test_node, block, accepted=True, with_witness=False)
+        self.update_witness_block_with_transactions(block, [])
+        # This gives us a witness commitment.
+        assert len(block.vtx[0].wit.vtxinwit) == 1
+        assert len(block.vtx[0].wit.vtxinwit[0].scriptWitness.stack) == 1
+        test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
+        # Now try to retrieve it...
+        rpc_block = self.nodes[0].getblock(block.hash, 0)
+        non_wit_block = self.test_node.request_block(block.sha256, 2)
+        wit_block = self.test_node.request_block(block.sha256, 2 | MSG_WITNESS_FLAG)
+        assert_equal(wit_block.serialize(), bytes.fromhex(rpc_block))
+        assert_equal(wit_block.serialize(False), non_wit_block.serialize())
+        assert_equal(wit_block.serialize(), block.serialize())
 
-        # Now try to spend the outputs. This should fail since SCRIPT_VERIFY_WITNESS is always enabled.
-        p2wsh_tx = CTransaction()
-        p2wsh_tx.vin = [CTxIn(COutPoint(txid, 0), b'')]
-        p2wsh_tx.vout = [CTxOut(value, CScript([OP_TRUE]))]
-        p2wsh_tx.wit.vtxinwit.append(CTxInWitness())
-        p2wsh_tx.wit.vtxinwit[0].scriptWitness.stack = [CScript([OP_TRUE])]
-        p2wsh_tx.rehash()
+        # Test size, vsize, weight
+        rpc_details = self.nodes[0].getblock(block.hash, 1)
+        assert_equal(rpc_details["size"], len(block.serialize()))
+        assert_equal(rpc_details["strippedsize"], len(block.serialize(False)))
+        assert_equal(rpc_details["weight"], block.get_weight())
 
-        block = self.build_next_block()
-        self.update_witness_block_with_transactions(block, [p2wsh_tx])
+        # Upgraded node should not ask for blocks from unupgraded
+        block4 = self.build_next_block()
+        block4.solve()
+        self.old_node.getdataset = set()
 
-        # When the block is serialized with a witness, the block will be rejected because witness
-        # data isn't allowed in blocks that don't commit to witness data.
-        test_witness_block(self.nodes[0], self.test_node, block, accepted=False, with_witness=True, reason='unexpected-witness')
-
-        # When the block is serialized without witness, validation fails because the transaction is
-        # invalid (transactions are always validated with SCRIPT_VERIFY_WITNESS so a segwit v0 transaction
-        # without a witness is invalid).
-        test_witness_block(self.nodes[0], self.test_node, block, accepted=False, with_witness=False,
-                           reason='mandatory-script-verify-flag-failed (Witness program was passed an empty witness)')
-
-        self.utxo.pop(0)
-        self.utxo.append(UTXO(txid, 1, value))
-
-    @subtest
-    def test_witness_tx_relay_before_segwit_activation(self):
-
-        # Generate a transaction that doesn't require a witness, but send it
-        # with a witness.  Should be rejected for premature-witness, but should
-        # not be added to recently rejected list.
-        tx = CTransaction()
-        tx.vin.append(CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b""))
-        tx.vout.append(CTxOut(self.utxo[0].nValue - 1000, CScript([OP_TRUE, OP_DROP] * 15 + [OP_TRUE])))
-        tx.wit.vtxinwit.append(CTxInWitness())
-        tx.wit.vtxinwit[0].scriptWitness.stack = [b'a']
-        tx.rehash()
-
-        # Verify that if a peer doesn't set nServices to include NODE_WITNESS,
-        # the getdata is just for the non-witness portion.
-        self.old_node.announce_tx_and_wait_for_getdata(tx)
-        assert self.old_node.last_message["getdata"].inv[0].type == MSG_TX
-
-        # Since we haven't delivered the tx yet, inv'ing the same tx from
-        # a witness transaction ought not result in a getdata.
-        self.test_node.announce_tx_and_wait_for_getdata(tx, success=False)
-
-        # Delivering this transaction with witness should fail (no matter who
-        # its from)
-        assert_equal(len(self.nodes[0].getrawrelaypool()), 0)
-        assert_equal(len(self.nodes[1].getrawrelaypool()), 0)
-        test_transaction_acceptance(self.nodes[0], self.old_node, tx, with_witness=True, accepted=False)
-        test_transaction_acceptance(self.nodes[0], self.test_node, tx, with_witness=True, accepted=False)
-
-        # But eliminating the witness should fix it
-        test_transaction_acceptance(self.nodes[0], self.test_node, tx, with_witness=False, accepted=True)
-        tx_hash = tx.sha256
-        tx_value = tx.vout[0].nValue
-
-        # Cleanup: mine the first transaction and update utxo
-        self.generate(self.nodes[0], 1)
-        assert_equal(len(self.nodes[0].getrawrelaypool()), 0)
-
-        self.utxo.pop(0)
-        self.utxo.append(UTXO(tx_hash, 0, tx_value))
-
-    @subtest
-    def test_standardness_v0(self):
-        """Test V0 txout standardness.
-
-        Since F-677 the relay pool refuses P2WSH (and P2SH) outputs at every height, so the
-        P2WSH coins this subtest spends are mined directly. Spending a V0 segwit input stays
-        standard; V0 segwit inputs may only be mined after activation, but not before."""
-
-        witness_script = CScript([OP_TRUE])
-        script_pubkey = script_to_p2wsh_script(witness_script)
-        p2sh_script_pubkey = script_to_p2sh_script(witness_script)
-        handoff_script = CScript([OP_TRUE, OP_DROP] * 15 + [OP_TRUE])
-
-        # First prepare a p2sh output (so that spending it will pass standardness)
-        p2sh_tx = CTransaction()
-        p2sh_tx.vin = [CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b"")]
-        p2sh_tx.vout = [CTxOut(self.utxo[0].nValue - 1000, p2sh_script_pubkey)]
-        if not self.segwit_active:
-            # Before activation no block takes a spend of the P2WSH outputs below, so the coin
-            # the later subtests use is split off here.
-            half = p2sh_tx.vout[0].nValue // 2
-            p2sh_tx.vout = [CTxOut(half, p2sh_script_pubkey), CTxOut(half, handoff_script)]
-        p2sh_tx.rehash()
-
-        # Mine it on test_node to create the confirmed output.
-        test_transaction_acceptance(self.nodes[0], self.test_node, p2sh_tx, with_witness=True, accepted=True)
-        self.generate(self.nodes[0], 1)
-
-        # Now test standardness of v0 P2WSH outputs.
-        # Start by creating a transaction with two outputs.
-        tx = CTransaction()
-        tx.vin = [CTxIn(COutPoint(p2sh_tx.sha256, 0), CScript([witness_script]))]
-        tx.vout = [CTxOut(p2sh_tx.vout[0].nValue - 10000, script_pubkey)]
-        tx.vout.append(CTxOut(8000, script_pubkey))  # Might burn this later
-        tx.vin[0].nSequence = SEQUENCE_NONFINAL  # Non-final, so nLockTime would bind; replaceability does not depend on it
-        tx.rehash()
-
-        # The relay pool refuses P2WSH outputs at every height (F-677).
-        test_transaction_acceptance(self.nodes[1], self.std_node, tx, with_witness=True, accepted=False, reason='output-type-not-allowed')
-
-        # Mine tx directly, so its P2WSH outputs exist for the spends below.
-        block = self.build_next_block()
-        self.update_witness_block_with_transactions(block, [tx])
-        test_witness_block(self.nodes[0], self.test_node, block, accepted=True, with_witness=self.segwit_active)
-        self.sync_blocks()
-
-        # Now create something that looks like a P2PKH output. This won't be spendable.
-        witness_hash = sha256(witness_script)
-        script_pubkey = CScript([OP_0, hash160(witness_hash)])
-        tx2 = CTransaction()
-        # tx was mined, so we spend the second output.
-        tx2.vin = [CTxIn(COutPoint(tx.sha256, 1), b"")]
-        tx2.vout = [CTxOut(7000, script_pubkey)]
-        tx2.wit.vtxinwit.append(CTxInWitness())
-        tx2.wit.vtxinwit[0].scriptWitness.stack = [witness_script]
-        tx2.rehash()
-
-        # Spending a V0 segwit input is standard, before activation too.
-        if self.segwit_active:
-            test_transaction_acceptance(self.nodes[1], self.std_node, tx2, with_witness=True, accepted=True)
-        else:
-            # Before activation no block could take tx2 and nothing would evict it from the
-            # relay pool, so check acceptance without adding it.
-            balance_and_prove_tx(self.nodes[1], tx2)
-            testres2 = self.nodes[1].testrelaypoolaccept([tx2.serialize_with_witness().hex()])
-            assert_equal(testres2,
-                [{
-                    'txid': tx2.hash,
-                    'wtxid': tx2.getwtxid(),
-                    'allowed': True,
-                    'vsize': tx2.get_vsize(),
-                }],
-            )
-
-        # Now update self.utxo for later tests.
-        tx3 = CTransaction()
-        # Don't bother trying to reclaim the P2PKH output; just send tx's first output back
-        # to an anyone-can-spend.
-        self.sync_relaypools([self.nodes[0], self.nodes[1]])
-        tx3.vin = [CTxIn(COutPoint(tx.sha256, 0), b"")]
-        tx3.vout = [CTxOut(tx.vout[0].nValue - 1000, handoff_script)]
-        tx3.wit.vtxinwit.append(CTxInWitness())
-        tx3.wit.vtxinwit[0].scriptWitness.stack = [witness_script]
-        tx3.rehash()
-        if not self.segwit_active:
-            # Just check relaypool acceptance, but don't add the transaction to the relaypool, since witness is disallowed
-            # in blocks and the tx is impossible to mine right now.
-            balance_and_prove_tx(self.nodes[0], tx3)
-            testres3 = self.nodes[0].testrelaypoolaccept([tx3.serialize_with_witness().hex()])
-            assert_equal(testres3,
-                [{
-                    'txid': tx3.hash,
-                    'wtxid': tx3.getwtxid(),
-                    'allowed': True,
-                    'vsize': tx3.get_vsize(),
-                }],
-            )
-            self.utxo.pop(0)
-            self.utxo.append(UTXO(p2sh_tx.sha256, 1, p2sh_tx.vout[1].nValue))
-        else:
-            test_transaction_acceptance(self.nodes[0], self.test_node, tx3, with_witness=True, accepted=True, target_int=(1 << 244) - 1)
-            self.generate(self.nodes[0], 1)
-            self.utxo.pop(0)
-            self.utxo.append(UTXO(tx3.sha256, 0, tx3.vout[0].nValue))
-        assert_equal(len(self.nodes[1].getrawrelaypool()), 0)
-
-    @subtest
-    def advance_to_segwit_active(self):
-        """Mine enough blocks to activate segwit."""
-        assert not softfork_active(self.nodes[0], 'segwit')
-        height = self.nodes[0].getblockcount()
-        self.generate(self.nodes[0], SEGWIT_HEIGHT - height - 2)
-        assert not softfork_active(self.nodes[0], 'segwit')
-        self.generate(self.nodes[0], 1)
-        assert softfork_active(self.nodes[0], 'segwit')
-        self.segwit_active = True
-
-    @subtest
-    def test_wrapped_witness_rejected(self):
-        """Test that P2SH-wrapped witness programs are rejected by consensus."""
-
-        # Prepare a P2SH output whose redeem script is a witness program.
-        witness_script = CScript([OP_DROP, OP_TRUE])
-        p2wsh_pubkey = script_to_p2wsh_script(witness_script)
-        script_pubkey = script_to_p2sh_script(p2wsh_pubkey)
-        script_sig = CScript([p2wsh_pubkey])  # a push of the redeem script
-
-        # Fund the P2SH output
-        tx = CTransaction()
-        tx.vin.append(CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b""))
-        value = self.utxo[0].nValue // 2
-        tx.vout.append(CTxOut(value, script_pubkey))
-        tx.vout.append(CTxOut(value, CScript([OP_TRUE])))
-        tx.rehash()
-
-        # Verify relaypool acceptance and block validity
-        test_transaction_acceptance(self.nodes[0], self.test_node, tx, with_witness=False, accepted=True)
-        block = self.build_next_block()
-        self.update_witness_block_with_transactions(block, [tx])
-        test_witness_block(self.nodes[0], self.test_node, block, accepted=True, with_witness=True)
-        self.sync_blocks()
-
-        # A witness cannot make the wrapped output spendable.
-        spend_tx = CTransaction()
-        spend_tx.vin.append(CTxIn(COutPoint(tx.sha256, 0), script_sig))
-        spend_tx.vout.append(CTxOut(tx.vout[0].nValue, CScript([OP_TRUE])))
-        spend_tx.wit.vtxinwit.append(CTxInWitness())
-        spend_tx.wit.vtxinwit[0].scriptWitness.stack = [b'a', witness_script]
-        spend_tx.rehash()
-
-        balance_and_prove_tx(self.nodes[0], spend_tx)
-        with self.nodes[0].assert_debug_log(
-                expected_msgs=[spend_tx.hash, 'was not accepted: mandatory-script-verify-flag-failed (P2SH-wrapped witness programs are not supported)']):
-            test_transaction_acceptance(self.nodes[0], self.test_node, spend_tx, with_witness=True, accepted=False)
-
-        # The same rule is mandatory in blocks.
-        block = self.build_next_block()
-        self.update_witness_block_with_transactions(block, [spend_tx])
-        test_witness_block(self.nodes[0], self.test_node, block, accepted=False,
-                           reason='mandatory-script-verify-flag-failed (P2SH-wrapped witness programs are not supported)')
-
-        # Update self.utxo
-        self.utxo.pop(0)
-        self.utxo.append(UTXO(tx.sha256, 1, tx.vout[1].nValue))
+        # Blocks can be requested via direct-fetch (immediately upon processing the announcement)
+        # or via parallel download (with an indeterminate delay from processing the announcement)
+        # so to test that a block is NOT requested, we could guess a time period to sleep for,
+        # and then check. We can avoid the sleep() by taking advantage of transaction getdata's
+        # being processed after block getdata's, and announce a transaction as well,
+        # and then check to see if that particular getdata has been received.
+        # Since 0.14, inv's will only be responded to with a getheaders, so send a header
+        # to announce this block.
+        msg = msg_headers()
+        msg.headers = [CBlockHeader(block4)]
+        self.old_node.send_message(msg)
+        self.old_node.announce_tx_and_wait_for_getdata(block4.vtx[0])
+        assert block4.sha256 not in self.old_node.getdataset
 
     @subtest
     def test_witness_commitments(self):
-        """Test witness commitments.
-
-        This test can only be run after segwit has activated."""
+        """Test witness commitments."""
 
         # First try a correct witness commitment.
         block = self.build_next_block()
@@ -811,23 +508,11 @@ class SegWitTest(QuicksilverTestFramework):
         # This should also be valid.
         test_witness_block(self.nodes[0], self.test_node, block_2, accepted=True)
 
-        # Now test commitments with actual transactions
-        tx = CTransaction()
-        tx.vin.append(CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b""))
-
-        # Let's construct a witness script
-        witness_script = CScript([OP_TRUE])
-        script_pubkey = script_to_p2wsh_script(witness_script)
-        tx.vout.append(CTxOut(self.utxo[0].nValue - 1000, script_pubkey))
-        balance_and_prove_tx(self.nodes[0], tx)
-
-        # tx2 will spend tx1, and send back to a regular anyone-can-spend address
-        tx2 = CTransaction()
-        tx2.vin.append(CTxIn(COutPoint(tx.sha256, 0), b""))
-        tx2.vout.append(CTxOut(tx.vout[0].nValue, witness_script))
-        tx2.wit.vtxinwit.append(CTxInWitness())
-        tx2.wit.vtxinwit[0].scriptWitness.stack = [witness_script]
-        balance_and_prove_tx(self.nodes[0], tx2, available_outputs={(tx.sha256, 0): tx.vout[0].nValue})
+        # Now test commitments with actual transactions: tx pays a P2WPKH output, and
+        # tx2 spends it, with a witness, back to a P2PKH output.
+        coin = self.take(self.p2pkh)
+        tx = self.spend([coin], [(coin.nValue, self.p2wpkh)])
+        tx2 = self.spend([UTXO(tx.sha256, 0, tx.vout[0].nValue, self.p2wpkh)], [(tx.vout[0].nValue, self.p2pkh)])
 
         block_3 = self.build_next_block()
         self.update_witness_block_with_transactions(block_3, [tx, tx2], nonce=1)
@@ -857,18 +542,15 @@ class SegWitTest(QuicksilverTestFramework):
         # Finally test that a block with no witness transactions can
         # omit the commitment.
         block_4 = self.build_next_block()
-        tx3 = CTransaction()
-        tx3.vin.append(CTxIn(COutPoint(tx2.sha256, 0), b""))
-        tx3.vout.append(CTxOut(tx2.vout[0].nValue, witness_script))
-        balance_and_prove_tx(self.nodes[0], tx3, available_outputs={(tx2.sha256, 0): tx2.vout[0].nValue})
+        tx3 = self.spend([UTXO(tx2.sha256, 0, tx2.vout[0].nValue, self.p2pkh)], [(tx2.vout[0].nValue, self.p2pkh)])
+        assert tx3.wit.is_null()
         block_4.vtx.append(tx3)
         block_4.hashMerkleRoot = block_4.calc_merkle_root()
         block_4.solve()
         test_witness_block(self.nodes[0], self.test_node, block_4, with_witness=False, accepted=True)
 
         # Update available utxo's for use in later test.
-        self.utxo.pop(0)
-        self.utxo.append(UTXO(tx3.sha256, 0, tx3.vout[0].nValue))
+        self.save_outputs(tx3)
 
     @subtest
     def test_block_malleability(self):
@@ -920,96 +602,55 @@ class SegWitTest(QuicksilverTestFramework):
 
     @subtest
     def test_witness_block_size(self):
-        # TODO: Test that non-witness carrying blocks can't exceed 1MB
-        # Skipping this test for now; this is covered in feature_block.py
+        """Test that witness-bearing blocks are limited at base * 3 + total <= MAX_BLOCK_WEIGHT.
 
-        # Test that witness-bearing blocks are limited at ceil(base + wit/4) <= 1MB.
-        block = self.build_next_block()
+        A P2WPKH input's witness is two items, so the block is filled to the limit with
+        base bytes (an OP_RETURN output of the coinbase, 4 weight units a byte), and the
+        last few units are set with the witness: each signature of the child transaction
+        is made 70 or 71 bytes long, 1 weight unit apart."""
+        NUM_INPUTS = 4
 
-        assert len(self.utxo) > 0
+        # A parent splitting one P2WPKH coin into NUM_INPUTS, and a child spending them all.
+        coin = self.take(self.p2wpkh)
+        child_value = coin.nValue // NUM_INPUTS
+        outputs = [(child_value, self.p2wpkh)] * NUM_INPUTS
+        outputs[0] = (coin.nValue - (NUM_INPUTS - 1) * child_value, self.p2wpkh)
+        parent_tx = self.spend([coin], outputs)
+        child_coins = [UTXO(parent_tx.sha256, i, parent_tx.vout[i].nValue, self.p2wpkh) for i in range(NUM_INPUTS)]
 
-        # Create a P2WSH transaction.
-        # The witness script will be a bunch of OP_2DROP's, followed by OP_TRUE.
-        # This should give us plenty of room to tweak the spending tx's
-        # virtual size.
-        NUM_DROPS = 200  # 201 max ops per script!
-        NUM_OUTPUTS = 50
+        def build(pad_length, sig_lengths):
+            block = self.build_next_block()
+            block.vtx[0].vout.append(CTxOut(0, CScript([OP_RETURN, b'\x00' * pad_length])))
+            block.vtx[0].rehash()
+            child_tx = self.spend(child_coins, [(coin.nValue, self.p2wpkh)], sig_lengths=sig_lengths)
+            self.update_witness_block_with_transactions(block, [parent_tx, child_tx])
+            return block
 
-        witness_script = CScript([OP_2DROP] * NUM_DROPS + [OP_TRUE])
-        script_pubkey = script_to_p2wsh_script(witness_script)
-
-        prevout = COutPoint(self.utxo[0].sha256, self.utxo[0].n)
-        value = self.utxo[0].nValue
-
-        parent_tx = CTransaction()
-        parent_tx.vin.append(CTxIn(prevout, b""))
-        child_value = int(value / NUM_OUTPUTS)
-        for _ in range(NUM_OUTPUTS):
-            parent_tx.vout.append(CTxOut(child_value, script_pubkey))
-        parent_tx.vout[0].nValue -= 50000
-        assert parent_tx.vout[0].nValue > 0
-        balance_and_prove_tx(self.nodes[0], parent_tx)
-
-        child_tx = CTransaction()
-        child_input_value = 0
-        for i in range(NUM_OUTPUTS):
-            child_tx.vin.append(CTxIn(COutPoint(parent_tx.sha256, i), b""))
-            child_input_value += parent_tx.vout[i].nValue
-        child_tx.vout = [CTxOut(child_input_value, CScript([OP_TRUE]))]
-        for _ in range(NUM_OUTPUTS):
-            child_tx.wit.vtxinwit.append(CTxInWitness())
-            child_tx.wit.vtxinwit[-1].scriptWitness.stack = [b'a' * 195] * (2 * NUM_DROPS) + [witness_script]
-        balance_and_prove_tx(self.nodes[0], child_tx, available_outputs={(parent_tx.sha256, i): parent_tx.vout[i].nValue for i in range(NUM_OUTPUTS)})
-        self.update_witness_block_with_transactions(block, [parent_tx, child_tx])
-
-        additional_bytes = MAX_BLOCK_WEIGHT - block.get_weight()
-        i = 0
-        while additional_bytes > 0:
-            # Add some more bytes to each input until we hit MAX_BLOCK_WEIGHT+1
-            extra_bytes = min(additional_bytes + 1, 55)
-            block.vtx[-1].wit.vtxinwit[int(i / (2 * NUM_DROPS))].scriptWitness.stack[i % (2 * NUM_DROPS)] = b'a' * (195 + extra_bytes)
-            additional_bytes -= extra_bytes
-            i += 1
-
-        # The witness was inflated by megabytes after child_tx was proved, and
-        # required tx-PoW scales with serialized WITH-witness bytes, so the tail
-        # attached earlier no longer covers this body. Re-prove before committing,
-        # or the block is rejected as tx-pow-invalid and never reaches the weight
-        # check this subtest is about.
-        prove_tx_pow(block.vtx[-1], anchor_height=self.nodes[0].getblockcount())
-
-        block.vtx[0].vout.pop()  # Remove old commitment
-        add_witness_commitment(block)
-        # Every block here is mutated after create_block -- witness commitments,
-        # inflated witnesses, swapped coinbases -- and all of that moves the weight
-        # that nCongestion folds in. Re-derive before the grind; it sits in the pre-pow.
-        rederive_block_congestion(block, self.nodes[0])
-        block.solve()
+        # A pad of this size is pushed with OP_PUSHDATA4 and its script length is a 5-byte
+        # compact size, so each byte more or less of it moves the weight by exactly 4.
+        pad_length = 900000
+        block = build(pad_length, [70] * NUM_INPUTS)
+        additional_weight = MAX_BLOCK_WEIGHT + 1 - block.get_weight()
+        assert additional_weight > 0
+        # Lengthen 1 to NUM_INPUTS signatures by a byte, and the pad by the rest / 4.
+        longer_sigs = (additional_weight - 1) % 4 + 1
+        pad_length += (additional_weight - longer_sigs) // 4
+        sig_lengths = [71] * longer_sigs + [70] * (NUM_INPUTS - longer_sigs)
+        block = build(pad_length, sig_lengths)
         assert_equal(block.get_weight(), MAX_BLOCK_WEIGHT + 1)
-        # Make sure that our test case would exceed the old max-network-message
-        # limit
-        assert len(block.serialize()) > 2 * 1024 * 1024
+        assert len(block.vtx[-1].wit.vtxinwit[0].scriptWitness.stack) == 2
 
         test_witness_block(self.nodes[0], self.test_node, block, accepted=False, reason='bad-blk-weight')
 
-        # Now resize the second transaction to make the block fit.
-        cur_length = len(block.vtx[-1].wit.vtxinwit[0].scriptWitness.stack[0])
-        block.vtx[-1].wit.vtxinwit[0].scriptWitness.stack[0] = b'a' * (cur_length - 1)
-        prove_tx_pow(block.vtx[-1], anchor_height=self.nodes[0].getblockcount())
-        block.vtx[0].vout.pop()
-        add_witness_commitment(block)
-        # Every block here is mutated after create_block -- witness commitments,
-        # inflated witnesses, swapped coinbases -- and all of that moves the weight
-        # that nCongestion folds in. Re-derive before the grind; it sits in the pre-pow.
-        rederive_block_congestion(block, self.nodes[0])
-        block.solve()
+        # Now shorten a signature of the second transaction by a byte to make the block fit.
+        sig_lengths[0] = 70
+        block = build(pad_length, sig_lengths)
         assert block.get_weight() == MAX_BLOCK_WEIGHT
 
         test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
 
         # Update available utxo's
-        self.utxo.pop(0)
-        self.utxo.append(UTXO(block.vtx[-1].sha256, 0, block.vtx[-1].vout[0].nValue))
+        self.save_outputs(block.vtx[-1])
 
     @subtest
     def test_submit_block(self):
@@ -1058,19 +699,13 @@ class SegWitTest(QuicksilverTestFramework):
     def test_extra_witness_data(self):
         """Test extra witness data in a transaction."""
 
-        block = self.build_next_block()
-
-        witness_script = CScript([OP_DROP, OP_TRUE])
-        script_pubkey = script_to_p2wsh_script(witness_script)
-
         # First try extra witness data on a tx that doesn't require a witness
-        tx = CTransaction()
-        tx.vin.append(CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b""))
-        tx.vout.append(CTxOut(self.utxo[0].nValue - 2000, script_pubkey))
-        tx.vout.append(CTxOut(1000, CScript([OP_TRUE])))  # non-witness output
-        tx.wit.vtxinwit.append(CTxInWitness())
+        coin = self.take(self.p2pkh)
+        half = coin.nValue // 2
+        tx = self.spend([coin], [(coin.nValue - half, self.p2wpkh), (half, self.p2pkh)])  # witness and non-witness output
+        tx.wit.vtxinwit = [CTxInWitness()]
         tx.wit.vtxinwit[0].scriptWitness.stack = [CScript([])]
-        tx.rehash()
+        block = self.build_next_block()
         self.update_witness_block_with_transactions(block, [tx])
 
         # Extra witness data should not be allowed.
@@ -1078,15 +713,10 @@ class SegWitTest(QuicksilverTestFramework):
                            reason='mandatory-script-verify-flag-failed (Witness provided for non-witness script)')
 
         # Try extra signature data.  Ok if we're not spending a witness output.
-        block.vtx[1].wit.vtxinwit = []
-        block.vtx[1].vin[0].scriptSig = CScript([OP_0])
-        block.vtx[1].rehash()
-        add_witness_commitment(block)
-        # Every block here is mutated after create_block -- witness commitments,
-        # inflated witnesses, swapped coinbases -- and all of that moves the weight
-        # that nCongestion folds in. Re-derive before the grind; it sits in the pre-pow.
-        rederive_block_congestion(block, self.nodes[0])
-        block.solve()
+        tx.wit.vtxinwit = []
+        tx.vin[0].scriptSig = CScript(bytes(CScript([OP_0])) + bytes(tx.vin[0].scriptSig))
+        block = self.build_next_block()
+        self.update_witness_block_with_transactions(block, [tx])
 
         test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
 
@@ -1095,30 +725,28 @@ class SegWitTest(QuicksilverTestFramework):
         tx2 = CTransaction()
         tx2.vin.append(CTxIn(COutPoint(tx.sha256, 0), b""))  # witness output
         tx2.vin.append(CTxIn(COutPoint(tx.sha256, 1), b""))  # non-witness
-        tx2.vout.append(CTxOut(tx.vout[0].nValue, CScript([OP_TRUE])))
-        tx2.wit.vtxinwit.extend([CTxInWitness(), CTxInWitness()])
-        tx2.wit.vtxinwit[0].scriptWitness.stack = [CScript([CScriptNum(1)]), CScript([CScriptNum(1)]), witness_script]
+        tx2.vout.append(CTxOut(coin.nValue, self.p2wpkh))
+        self.sign(tx2, [UTXO(tx.sha256, 0, tx.vout[0].nValue, self.p2wpkh), UTXO(tx.sha256, 1, tx.vout[1].nValue, self.p2pkh)])
+        witness_stack = tx2.wit.vtxinwit[0].scriptWitness.stack
+        p2pkh_script_sig = tx2.vin[1].scriptSig
+        tx2.wit.vtxinwit[0].scriptWitness.stack = [CScript([CScriptNum(1)])] + witness_stack
         tx2.wit.vtxinwit[1].scriptWitness.stack = []
 
         block = self.build_next_block()
         self.update_witness_block_with_transactions(block, [tx2])
 
-        # This has extra witness data, so it should fail.
+        # This has extra witness data, so it should fail: a P2WPKH witness is exactly
+        # [signature, pubkey].
         test_witness_block(self.nodes[0], self.test_node, block, accepted=False,
-                           reason='mandatory-script-verify-flag-failed (Stack size must be exactly one after execution)')
+                           reason='mandatory-script-verify-flag-failed (Witness program hash mismatch)')
 
         # Now get rid of the extra witness, but add extra scriptSig data
         tx2.vin[0].scriptSig = CScript([OP_TRUE])
-        tx2.vin[1].scriptSig = CScript([OP_TRUE])
-        tx2.wit.vtxinwit[0].scriptWitness.stack.pop(0)
+        tx2.vin[1].scriptSig = CScript(bytes(CScript([OP_TRUE])) + bytes(p2pkh_script_sig))
+        tx2.wit.vtxinwit[0].scriptWitness.stack = witness_stack
         tx2.wit.vtxinwit[1].scriptWitness.stack = []
-        tx2.rehash()
-        add_witness_commitment(block)
-        # Every block here is mutated after create_block -- witness commitments,
-        # inflated witnesses, swapped coinbases -- and all of that moves the weight
-        # that nCongestion folds in. Re-derive before the grind; it sits in the pre-pow.
-        rederive_block_congestion(block, self.nodes[0])
-        block.solve()
+        block = self.build_next_block()
+        self.update_witness_block_with_transactions(block, [tx2])
 
         # This has extra signature data for a witness input, so it should fail.
         test_witness_block(self.nodes[0], self.test_node, block, accepted=False,
@@ -1127,123 +755,24 @@ class SegWitTest(QuicksilverTestFramework):
         # Now get rid of the extra scriptsig on the witness input, and verify
         # success (even with extra scriptsig data in the non-witness input)
         tx2.vin[0].scriptSig = b""
-        tx2.rehash()
-        add_witness_commitment(block)
-        # Every block here is mutated after create_block -- witness commitments,
-        # inflated witnesses, swapped coinbases -- and all of that moves the weight
-        # that nCongestion folds in. Re-derive before the grind; it sits in the pre-pow.
-        rederive_block_congestion(block, self.nodes[0])
-        block.solve()
+        block = self.build_next_block()
+        self.update_witness_block_with_transactions(block, [tx2])
 
         test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
 
         # Update utxo for later tests
-        self.utxo.pop(0)
-        self.utxo.append(UTXO(tx2.sha256, 0, tx2.vout[0].nValue))
-
-    @subtest
-    def test_max_witness_push_length(self):
-        """Test that witness stack can only allow up to MAX_SCRIPT_ELEMENT_SIZE byte pushes."""
-
-        block = self.build_next_block()
-
-        witness_script = CScript([OP_DROP, OP_TRUE])
-        script_pubkey = script_to_p2wsh_script(witness_script)
-
-        tx = CTransaction()
-        tx.vin.append(CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b""))
-        tx.vout.append(CTxOut(self.utxo[0].nValue - 1000, script_pubkey))
-        balance_and_prove_tx(self.nodes[0], tx)
-
-        tx2 = CTransaction()
-        tx2.vin.append(CTxIn(COutPoint(tx.sha256, 0), b""))
-        tx2.vout.append(CTxOut(tx.vout[0].nValue, CScript([OP_TRUE])))
-        tx2.wit.vtxinwit.append(CTxInWitness())
-        # First try a 521-byte stack element
-        tx2.wit.vtxinwit[0].scriptWitness.stack = [b'a' * (MAX_SCRIPT_ELEMENT_SIZE + 1), witness_script]
-        balance_and_prove_tx(self.nodes[0], tx2, available_outputs={(tx.sha256, 0): tx.vout[0].nValue})
-
-        self.update_witness_block_with_transactions(block, [tx, tx2])
-        test_witness_block(self.nodes[0], self.test_node, block, accepted=False,
-                           reason='mandatory-script-verify-flag-failed (Push value size limit exceeded)')
-
-        # Now reduce the length of the stack element
-        tx2.wit.vtxinwit[0].scriptWitness.stack[0] = b'a' * (MAX_SCRIPT_ELEMENT_SIZE)
-
-        add_witness_commitment(block)
-        # Every block here is mutated after create_block -- witness commitments,
-        # inflated witnesses, swapped coinbases -- and all of that moves the weight
-        # that nCongestion folds in. Re-derive before the grind; it sits in the pre-pow.
-        rederive_block_congestion(block, self.nodes[0])
-        block.solve()
-        test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
-
-        # Update the utxo for later tests
-        self.utxo.pop()
-        self.utxo.append(UTXO(tx2.sha256, 0, tx2.vout[0].nValue))
-
-    @subtest
-    def test_max_witness_script_length(self):
-        """Test that witness outputs greater than 10kB can't be spent."""
-
-        MAX_WITNESS_SCRIPT_LENGTH = 10000
-
-        # This script is 19 max pushes (9937 bytes), then 64 more opcode-bytes.
-        long_witness_script = CScript([b'a' * MAX_SCRIPT_ELEMENT_SIZE] * 19 + [OP_DROP] * 63 + [OP_TRUE])
-        assert len(long_witness_script) == MAX_WITNESS_SCRIPT_LENGTH + 1
-        long_script_pubkey = script_to_p2wsh_script(long_witness_script)
-
-        block = self.build_next_block()
-
-        tx = CTransaction()
-        tx.vin.append(CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b""))
-        tx.vout.append(CTxOut(self.utxo[0].nValue - 1000, long_script_pubkey))
-        balance_and_prove_tx(self.nodes[0], tx)
-
-        tx2 = CTransaction()
-        tx2.vin.append(CTxIn(COutPoint(tx.sha256, 0), b""))
-        tx2.vout.append(CTxOut(tx.vout[0].nValue, CScript([OP_TRUE])))
-        tx2.wit.vtxinwit.append(CTxInWitness())
-        tx2.wit.vtxinwit[0].scriptWitness.stack = [b'a'] * 44 + [long_witness_script]
-        balance_and_prove_tx(self.nodes[0], tx2, available_outputs={(tx.sha256, 0): tx.vout[0].nValue})
-
-        self.update_witness_block_with_transactions(block, [tx, tx2])
-
-        test_witness_block(self.nodes[0], self.test_node, block, accepted=False,
-                           reason='mandatory-script-verify-flag-failed (Script is too big)')
-
-        # Try again with one less byte in the witness script
-        witness_script = CScript([b'a' * MAX_SCRIPT_ELEMENT_SIZE] * 19 + [OP_DROP] * 62 + [OP_TRUE])
-        assert len(witness_script) == MAX_WITNESS_SCRIPT_LENGTH
-        script_pubkey = script_to_p2wsh_script(witness_script)
-
-        tx.vout[0] = CTxOut(tx.vout[0].nValue, script_pubkey)
-        balance_and_prove_tx(self.nodes[0], tx)
-        tx2.vin[0].prevout.hash = tx.sha256
-        tx2.wit.vtxinwit[0].scriptWitness.stack = [b'a'] * 43 + [witness_script]
-        balance_and_prove_tx(self.nodes[0], tx2, available_outputs={(tx.sha256, 0): tx.vout[0].nValue})
-        block.vtx = [block.vtx[0]]
-        self.update_witness_block_with_transactions(block, [tx, tx2])
-        test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
-
-        self.utxo.pop()
-        self.utxo.append(UTXO(tx2.sha256, 0, tx2.vout[0].nValue))
+        self.save_outputs(tx2)
 
     @subtest
     def test_witness_input_length(self):
         """Test that vin length must match vtxinwit length."""
 
-        witness_script = CScript([OP_DROP, OP_TRUE])
-        script_pubkey = script_to_p2wsh_script(witness_script)
-
         # Create a transaction that splits our utxo into many outputs
-        tx = CTransaction()
-        tx.vin.append(CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b""))
-        value = self.utxo[0].nValue
-        for _ in range(10):
-            tx.vout.append(CTxOut(int(value / 10), script_pubkey))
-        tx.vout[0].nValue -= 1000
-        assert tx.vout[0].nValue >= 0
+        coin = self.take(self.p2wpkh)
+        value = coin.nValue // 10
+        outputs = [(value, self.p2wpkh)] * 10
+        outputs[0] = (coin.nValue - 9 * value, self.p2wpkh)
+        tx = self.spend([coin], outputs)
 
         block = self.build_next_block()
         self.update_witness_block_with_transactions(block, [tx])
@@ -1274,12 +803,13 @@ class SegWitTest(QuicksilverTestFramework):
         tx2 = BrokenCTransaction()
         for i in range(10):
             tx2.vin.append(CTxIn(COutPoint(tx.sha256, i), b""))
-        tx2.vout.append(CTxOut(sum(tx.vout[i].nValue for i in range(10)), CScript([OP_TRUE])))
+        tx2.vout.append(CTxOut(coin.nValue, self.p2wpkh))
+        self.sign(tx2, [UTXO(tx.sha256, i, tx.vout[i].nValue, self.p2wpkh) for i in range(10)])
+        witness_stacks = [w.scriptWitness.stack for w in tx2.wit.vtxinwit]
 
         # First try using a too long vtxinwit
-        for i in range(11):
-            tx2.wit.vtxinwit.append(CTxInWitness())
-            tx2.wit.vtxinwit[i].scriptWitness.stack = [b'a', witness_script]
+        tx2.wit.vtxinwit.append(CTxInWitness())
+        tx2.wit.vtxinwit[10].scriptWitness.stack = list(witness_stacks[9])
 
         block = self.build_next_block()
         self.update_witness_block_with_transactions(block, [tx2])
@@ -1295,30 +825,30 @@ class SegWitTest(QuicksilverTestFramework):
         # "Exception 'CDataStream::read(): end of data: unspecified iostream_category error' (...) caught"
         test_witness_block(self.nodes[0], self.test_node, block, accepted=False)
 
-        # Now make one of the intermediate witnesses be incorrect
+        # Now make one of the intermediate witnesses be incorrect: input 5 loses its
+        # signature, and a P2WPKH witness is exactly [signature, pubkey].
         tx2.wit.vtxinwit.append(CTxInWitness())
-        tx2.wit.vtxinwit[-1].scriptWitness.stack = [b'a', witness_script]
-        tx2.wit.vtxinwit[5].scriptWitness.stack = [witness_script]
+        tx2.wit.vtxinwit[-1].scriptWitness.stack = witness_stacks[9]
+        tx2.wit.vtxinwit[5].scriptWitness.stack = witness_stacks[5][1:]
 
         block.vtx = [block.vtx[0]]
         self.update_witness_block_with_transactions(block, [tx2])
         test_witness_block(self.nodes[0], self.test_node, block, accepted=False,
-                           reason='mandatory-script-verify-flag-failed (Operation not valid with the current stack size)')
+                           reason='mandatory-script-verify-flag-failed (Witness program hash mismatch)')
 
         # Fix the broken witness and the block should be accepted.
-        tx2.wit.vtxinwit[5].scriptWitness.stack = [b'a', witness_script]
+        tx2.wit.vtxinwit[5].scriptWitness.stack = witness_stacks[5]
         block.vtx = [block.vtx[0]]
         self.update_witness_block_with_transactions(block, [tx2])
         test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
 
-        self.utxo.pop()
-        self.utxo.append(UTXO(tx2.sha256, 0, tx2.vout[0].nValue))
+        self.save_outputs(tx2)
 
     @subtest
-    def test_tx_relay_after_segwit_activation(self):
-        """Test transaction relay after segwit activation.
+    def test_tx_relay(self):
+        """Test transaction relay with segwit active.
 
-        After segwit activates, verify that relaypool:
+        Verify that relaypool:
         - rejects transactions with unnecessary/extra witnesses
         - accepts transactions with valid witnesses
         and that witness transactions are relayed to non-upgraded peers."""
@@ -1326,10 +856,9 @@ class SegWitTest(QuicksilverTestFramework):
         # Generate a transaction that doesn't require a witness, but send it
         # with a witness.  Should be rejected because we can't use a witness
         # when spending a non-witness output.
-        tx = CTransaction()
-        tx.vin.append(CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b""))
-        tx.vout.append(CTxOut(self.utxo[0].nValue - 1000, CScript([OP_TRUE, OP_DROP] * 15 + [OP_TRUE])))
-        tx.wit.vtxinwit.append(CTxInWitness())
+        coin = self.take(self.p2pkh)
+        tx = self.spend([coin], [(coin.nValue, self.p2wpkh)])
+        tx.wit.vtxinwit = [CTxInWitness()]
         tx.wit.vtxinwit[0].scriptWitness.stack = [b'a']
         tx.rehash()
 
@@ -1343,23 +872,14 @@ class SegWitTest(QuicksilverTestFramework):
         tx_hash = tx.sha256
 
         # Now try to add extra witness data to a valid witness tx.
-        witness_script = CScript([OP_TRUE])
-        script_pubkey = script_to_p2wsh_script(witness_script)
-        tx2 = CTransaction()
-        tx2.vin.append(CTxIn(COutPoint(tx_hash, 0), b""))
-        tx2.vout.append(CTxOut(tx.vout[0].nValue, script_pubkey))
-        balance_and_prove_tx(self.nodes[0], tx2, available_outputs={(tx_hash, 0): tx.vout[0].nValue})
+        tx2 = self.spend([UTXO(tx_hash, 0, tx.vout[0].nValue, self.p2wpkh)], [(tx.vout[0].nValue, self.p2wpkh)])
+        tx2_coin = UTXO(tx2.sha256, 0, tx2.vout[0].nValue, self.p2wpkh)
 
-        tx3 = CTransaction()
-        tx3.vin.append(CTxIn(COutPoint(tx2.sha256, 0), b""))
-        tx3.wit.vtxinwit.append(CTxInWitness())
+        tx3 = self.spend([tx2_coin], [(tx2.vout[0].nValue, self.p2wpkh)])
+        witness_stack = tx3.wit.vtxinwit[0].scriptWitness.stack
 
         # Add too-large for IsStandard witness and check that it does not enter reject filter
-        p2sh_script = CScript([OP_TRUE])
-        witness_script2 = CScript([b'a' * 400000])
-        # A key-hash output: a P2SH one would be refused for its type (F-677) before the size check.
-        tx3.vout.append(CTxOut(tx2.vout[0].nValue, CScript([OP_0, hash160(p2sh_script)])))
-        tx3.wit.vtxinwit[0].scriptWitness.stack = [witness_script2]
+        tx3.wit.vtxinwit[0].scriptWitness.stack = [b'a' * 400000]
         balance_and_prove_tx(self.nodes[0], tx3, available_outputs={(tx2.sha256, 0): tx2.vout[0].nValue})
 
         # Node will not be blinded to the transaction, requesting it any number of times
@@ -1372,15 +892,14 @@ class SegWitTest(QuicksilverTestFramework):
         self.std_wtx_node.announce_tx_and_wait_for_getdata(tx3, use_wtxid=True, success=False)
 
         # Remove witness stuffing, instead add extra witness push on stack
-        tx3.vout[0] = CTxOut(tx2.vout[0].nValue, CScript([OP_TRUE, OP_DROP] * 15 + [OP_TRUE]))
-        tx3.wit.vtxinwit[0].scriptWitness.stack = [CScript([CScriptNum(1)]), witness_script]
+        tx3.wit.vtxinwit[0].scriptWitness.stack = [CScript([CScriptNum(1)])] + witness_stack
         balance_and_prove_tx(self.nodes[0], tx3, available_outputs={(tx2.sha256, 0): tx2.vout[0].nValue})
 
         test_transaction_acceptance(self.nodes[0], self.test_node, tx2, with_witness=True, accepted=True)
         test_transaction_acceptance(self.nodes[0], self.test_node, tx3, with_witness=True, accepted=False)
 
         # Get rid of the extra witness, and verify acceptance.
-        tx3.wit.vtxinwit[0].scriptWitness.stack = [witness_script]
+        tx3.wit.vtxinwit[0].scriptWitness.stack = witness_stack
         # Also check that old_node gets a tx announcement, even though this is
         # a witness transaction.
         self.old_node.wait_for_inv([CInv(MSG_TX, tx2.sha256)])  # wait until tx2 was inv'ed
@@ -1395,138 +914,30 @@ class SegWitTest(QuicksilverTestFramework):
         vsize = tx3.get_vsize()
         assert_equal(raw_tx["vsize"], vsize)
         assert_equal(raw_tx["weight"], tx3.get_weight())
-        assert_equal(len(raw_tx["vin"][0]["txinwitness"]), 1)
-        assert_equal(raw_tx["vin"][0]["txinwitness"][0], witness_script.hex())
+        # A P2WPKH witness: [signature, pubkey].
+        assert_equal(len(raw_tx["vin"][0]["txinwitness"]), 2)
+        assert_equal(raw_tx["vin"][0]["txinwitness"][0], witness_stack[0].hex())
+        assert_equal(raw_tx["vin"][0]["txinwitness"][1], self.pubkey.hex())
         assert vsize != raw_tx["size"]
 
         # Cleanup: mine the transactions and update utxo for next test
         self.generate(self.nodes[0], 1)
         assert_equal(len(self.nodes[0].getrawrelaypool()), 0)
 
-        self.utxo.pop(0)
-        self.utxo.append(UTXO(tx3.sha256, 0, tx3.vout[0].nValue))
-
-    @subtest
-    def test_segwit_versions(self):
-        """Test validity of future segwit version transactions.
-
-        Future segwit versions are non-standard to spend, but valid in blocks.
-        Sending to future segwit versions is refused by the relay pool (F-677), but valid in blocks.
-        Can run this before and after segwit activation."""
-
-        NUM_SEGWIT_VERSIONS = 17  # will test OP_0, OP1, ..., OP_16
-        if len(self.utxo) < NUM_SEGWIT_VERSIONS:
-            tx = CTransaction()
-            tx.vin.append(CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b""))
-            split_value = (self.utxo[0].nValue - 4000) // NUM_SEGWIT_VERSIONS
-            for _ in range(NUM_SEGWIT_VERSIONS):
-                tx.vout.append(CTxOut(split_value, CScript([OP_TRUE])))
-            tx.rehash()
-            block = self.build_next_block()
-            self.update_witness_block_with_transactions(block, [tx])
-            test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
-            self.utxo.pop(0)
-            for i in range(NUM_SEGWIT_VERSIONS):
-                self.utxo.append(UTXO(tx.sha256, i, split_value))
-
-        self.sync_blocks()
-        temp_utxo = []
-        tx = CTransaction()
-        witness_script = CScript([OP_TRUE])
-        witness_hash = sha256(witness_script)
-        assert_equal(len(self.nodes[1].getrawrelaypool()), 0)
-        for version in list(range(OP_1, OP_16 + 1)) + [OP_0]:
-            # First try to spend to a future version segwit script_pubkey.
-            if version in (OP_1, OP_2):
-                # Don't use 32-byte v1 witness (used by Taproot; see BIP 341) or 32-byte v2
-                # witness (SLH-DSA public keys, F-724): those are not future versions.
-                script_pubkey = CScript([CScriptOp(version), witness_hash + b'\x00'])
-            else:
-                script_pubkey = CScript([CScriptOp(version), witness_hash])
-            tx.vin = [CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b"")]
-            tx.vout = [CTxOut(self.utxo[0].nValue - 1000, script_pubkey)]
-            tx.rehash()
-            test_transaction_acceptance(self.nodes[1], self.std_node, tx, with_witness=True, accepted=False)
-            test_transaction_acceptance(self.nodes[0], self.test_node, tx, with_witness=True, accepted=True)
-            self.utxo.pop(0)
-            temp_utxo.append(UTXO(tx.sha256, 0, tx.vout[0].nValue))
-
-        self.generate(self.nodes[0], 1)  # Mine all the transactions
-        assert len(self.nodes[0].getrawrelaypool()) == 0
-
-        # Finally, verify that version 0 -> version 2 transactions (for a program length that is
-        # not the 32-byte SLH-DSA key, F-724) are refused for their output type (F-677) by
-        # policy-enforcing nodes and accepted by others.
-        script_pubkey = CScript([CScriptOp(OP_2), witness_hash + b'\x00'])
-        tx2 = CTransaction()
-        tx2.vin = [CTxIn(COutPoint(tx.sha256, 0), b"")]
-        tx2.vout = [CTxOut(tx.vout[0].nValue - 1000, script_pubkey)]
-        tx2.wit.vtxinwit.append(CTxInWitness())
-        tx2.wit.vtxinwit[0].scriptWitness.stack = [witness_script]
-        tx2.rehash()
-        # The standard node first, before node 0 relays tx2 to it.
-        test_transaction_acceptance(self.nodes[1], self.std_node, tx2, with_witness=True, accepted=False, reason='output-type-not-allowed')
-        test_transaction_acceptance(self.nodes[0], self.test_node, tx2, with_witness=True, accepted=True)
-        # Mine tx2, so the standard node sees the coin tx3 below spends.
-        self.generate(self.nodes[0], 1)
-        assert_equal(len(self.nodes[0].getrawrelaypool()), 0)
-        temp_utxo.pop()  # last entry in temp_utxo was the output we just spent
-        temp_utxo.append(UTXO(tx2.sha256, 0, tx2.vout[0].nValue))
-
-        # Spend everything in temp_utxo into an segwit v1 output.
-        tx3 = CTransaction()
-        total_value = 0
-        for i in temp_utxo:
-            tx3.vin.append(CTxIn(COutPoint(i.sha256, i.n), b""))
-            tx3.wit.vtxinwit.append(CTxInWitness())
-            total_value += i.nValue
-        tx3.wit.vtxinwit[-1].scriptWitness.stack = [witness_script]
-        tx3.vout.append(CTxOut(total_value - 1000, script_pubkey))
-        tx3.rehash()
-
-        # First we test this transaction against std_node
-        # making sure the txid is added to the reject filter. The standard node gets a copy that
-        # pays a key-hash output, since it refuses tx3's output type (F-677) before its inputs.
-        tx3_std = CTransaction(tx3)
-        tx3_std.vout = [CTxOut(total_value - 1000, CScript([OP_0, hash160(witness_script)]))]
-        tx3_std.rehash()
-        self.std_node.announce_tx_and_wait_for_getdata(tx3_std)
-        test_transaction_acceptance(self.nodes[1], self.std_node, tx3_std, with_witness=True, accepted=False, reason="bad-txns-nonstandard-inputs")
-        # Now the node will no longer ask for getdata of this transaction when advertised by same txid
-        self.std_node.announce_tx_and_wait_for_getdata(tx3_std, success=False)
-
-        # Spending a higher version witness output is not allowed by policy,
-        # even with the node that accepts non-standard txs.
-        test_transaction_acceptance(self.nodes[0], self.test_node, tx3, with_witness=True, accepted=False, reason="reserved for soft-fork upgrades")
-
-        # Building a block with the transaction must be valid, however.
-        block = self.build_next_block()
-        self.update_witness_block_with_transactions(block, [tx3])
-        test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
-        self.sync_blocks()
-
-        # Add utxo to our list
-        self.utxo.append(UTXO(tx3.sha256, 0, tx3.vout[0].nValue))
+        self.save_outputs(tx3)
 
     @subtest
     def test_premature_coinbase_witness_spend(self):
 
-        block = self.build_next_block()
-        # Change the output of the block to be a witness output.
-        witness_script = CScript([OP_TRUE])
-        script_pubkey = script_to_p2wsh_script(witness_script)
-        block.vtx[0].vout[0].scriptPubKey = script_pubkey
+        # A block whose coinbase pays a witness output.
+        block = self.build_next_block(script_pubkey=self.p2wpkh)
         # This next line will rehash the coinbase and update the merkle
         # root, and solve.
         self.update_witness_block_with_transactions(block, [])
         test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
 
-        spend_tx = CTransaction()
-        spend_tx.vin = [CTxIn(COutPoint(block.vtx[0].sha256, 0), b"")]
-        spend_tx.vout = [CTxOut(block.vtx[0].vout[0].nValue, witness_script)]
-        spend_tx.wit.vtxinwit.append(CTxInWitness())
-        spend_tx.wit.vtxinwit[0].scriptWitness.stack = [witness_script]
-        spend_tx.rehash()
+        coinbase = UTXO(block.vtx[0].sha256, 0, block.vtx[0].vout[0].nValue, self.p2wpkh)
+        spend_tx = self.spend([coinbase], [(coinbase.nValue, self.p2wpkh)])
 
         # Now test a premature spend.
         self.generate(self.nodes[0], 98)
@@ -1553,35 +964,29 @@ class SegWitTest(QuicksilverTestFramework):
         key, pubkey = generate_keypair(compressed=False)
         assert_equal(len(pubkey), 65)  # This should be an uncompressed pubkey
 
-        utxo = self.utxo.pop(0)
+        utxo = self.take(self.p2pkh)
 
         # Test 1: P2WPKH
         # First create a P2WPKH output that uses an uncompressed pubkey
         pubkeyhash = hash160(pubkey)
         script_pkh = key_to_p2wpkh_script(pubkey)
-        tx = CTransaction()
-        tx.vin.append(CTxIn(COutPoint(utxo.sha256, utxo.n), b""))
-        tx.vout.append(CTxOut(utxo.nValue, script_pkh))
-        balance_and_prove_tx(self.nodes[0], tx, available_outputs={(utxo.sha256, utxo.n): utxo.nValue})
+        tx = self.spend([utxo], [(utxo.nValue, script_pkh)])
 
         # Confirm it in a block.
         block = self.build_next_block()
         self.update_witness_block_with_transactions(block, [tx])
         test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
 
-        # Now try to spend it. Send it to a P2WSH output, which we'll
+        # Now try to spend it. Send it to a P2PKH output of the same key, which we'll
         # use in the next test.
-        witness_script = key_to_p2pk_script(pubkey)
-        script_wsh = script_to_p2wsh_script(witness_script)
-
+        script_pubkey = keyhash_to_p2pkh_script(pubkeyhash)
         tx2 = CTransaction()
         tx2.vin.append(CTxIn(COutPoint(tx.sha256, 0), b""))
-        tx2.vout.append(CTxOut(tx.vout[0].nValue, script_wsh))
-        script = keyhash_to_p2pkh_script(pubkeyhash)
+        tx2.vout.append(CTxOut(tx.vout[0].nValue, script_pubkey))
         tx2.wit.vtxinwit.append(CTxInWitness())
         tx2.wit.vtxinwit[0].scriptWitness.stack = [pubkey]
+        sign_input_segwitv0(tx2, 0, script_pubkey, tx.vout[0].nValue, key)
         balance_and_prove_tx(self.nodes[0], tx2, available_outputs={(tx.sha256, 0): tx.vout[0].nValue})
-        sign_input_segwitv0(tx2, 0, script, tx.vout[0].nValue, key)
 
         # Should fail policy test.
         test_transaction_acceptance(self.nodes[0], self.test_node, tx2, True, False, 'non-mandatory-script-verify-flag (Using non-compressed keys in segwit)')
@@ -1590,456 +995,78 @@ class SegWitTest(QuicksilverTestFramework):
         self.update_witness_block_with_transactions(block, [tx2])
         test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
 
-        # Test 2: spend the native P2WSH output to P2PKH.
-        script_pubkey = keyhash_to_p2pkh_script(pubkeyhash)
-        tx3 = CTransaction()
-        tx3.vin.append(CTxIn(COutPoint(tx2.sha256, 0), b""))
-        tx3.vout.append(CTxOut(tx2.vout[0].nValue, script_pubkey))
-        tx3.wit.vtxinwit.append(CTxInWitness())
-        balance_and_prove_tx(self.nodes[0], tx3, available_outputs={(tx2.sha256, 0): tx2.vout[0].nValue})
-        sign_p2pk_witness_input(witness_script, tx3, 0, SIGHASH_ALL, tx2.vout[0].nValue, key)
-
-        # Should fail policy test.
-        test_transaction_acceptance(self.nodes[0], self.test_node, tx3, True, False, 'non-mandatory-script-verify-flag (Using non-compressed keys in segwit)')
-        # But passes consensus.
-        block = self.build_next_block()
-        self.update_witness_block_with_transactions(block, [tx3])
-        test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
-
-        # Test 3: Uncompressed pubkeys remain valid in non-witness transactions.
+        # Test 2: Uncompressed pubkeys remain valid in non-witness transactions.
         tx4 = CTransaction()
-        tx4.vin.append(CTxIn(COutPoint(tx3.sha256, 0), b""))
-        tx4.vout.append(CTxOut(tx3.vout[0].nValue, CScript([OP_TRUE])))
-        balance_and_prove_tx(self.nodes[0], tx4, available_outputs={(tx3.sha256, 0): tx3.vout[0].nValue})
+        tx4.vin.append(CTxIn(COutPoint(tx2.sha256, 0), b""))
+        tx4.vout.append(CTxOut(tx2.vout[0].nValue, self.p2wpkh))
         tx4.vin[0].scriptSig = CScript([pubkey])
         sign_input_legacy(tx4, 0, script_pubkey, key)
+        balance_and_prove_tx(self.nodes[0], tx4, available_outputs={(tx2.sha256, 0): tx2.vout[0].nValue})
         test_transaction_acceptance(self.nodes[0], self.test_node, tx4, False, True)
         block = self.build_next_block()
         self.update_witness_block_with_transactions(block, [tx4])
         test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
-        self.utxo.append(UTXO(tx4.sha256, 0, tx4.vout[0].nValue))
+        self.save_outputs(tx4)
 
     @subtest
     def test_signature_version_1(self):
-        key, pubkey = generate_keypair()
-        witness_script = key_to_p2pk_script(pubkey)
-        script_pubkey = script_to_p2wsh_script(witness_script)
-
-        # First create a witness output for use in the tests.
-        tx = CTransaction()
-        tx.vin.append(CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b""))
-        tx.vout.append(CTxOut(self.utxo[0].nValue - 1000, script_pubkey))
-        tx.rehash()
-
-        test_transaction_acceptance(self.nodes[0], self.test_node, tx, with_witness=True, accepted=True)
-        # Mine this transaction in preparation for following tests.
-        block = self.build_next_block()
-        self.update_witness_block_with_transactions(block, [tx])
-        test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
-        self.sync_blocks()
-        self.utxo.pop(0)
+        """Test the BIP143 signature hash of P2WPKH inputs: it commits to the spent amount."""
+        prev_utxo = self.take(self.p2wpkh)
 
         # Test each hashtype
-        prev_utxo = UTXO(tx.sha256, 0, tx.vout[0].nValue)
         for sigflag in [0, SIGHASH_ANYONECANPAY]:
             for hashtype in [SIGHASH_ALL, SIGHASH_NONE, SIGHASH_SINGLE]:
                 hashtype |= sigflag
-                block = self.build_next_block()
 
                 def signed_spend(input_value):
-                    tx = CTransaction()
-                    tx.vin.append(CTxIn(COutPoint(prev_utxo.sha256, prev_utxo.n), b""))
-                    tx.vout.append(CTxOut(prev_utxo.nValue, script_pubkey))
-                    tx.wit.vtxinwit.append(CTxInWitness())
-                    balance_and_prove_tx(self.nodes[0], tx, available_outputs={(prev_utxo.sha256, prev_utxo.n): prev_utxo.nValue})
-                    sign_p2pk_witness_input(witness_script, tx, 0, hashtype, input_value, key)
-                    return tx
+                    return self.spend([prev_utxo], [(prev_utxo.nValue, self.p2wpkh)], hashtype=hashtype, values=[input_value])
 
                 # Too-large input value
-                tx = signed_spend(prev_utxo.nValue + 1)
-                self.update_witness_block_with_transactions(block, [tx])
+                block = self.build_next_block()
+                self.update_witness_block_with_transactions(block, [signed_spend(prev_utxo.nValue + 1)])
                 test_witness_block(self.nodes[0], self.test_node, block, accepted=False,
                                    reason='mandatory-script-verify-flag-failed (Script evaluated without error '
                                           'but finished with a false/empty top stack element')
 
                 # Too-small input value
-                tx = signed_spend(prev_utxo.nValue - 1)
-                block.vtx.pop()  # remove last tx
-                self.update_witness_block_with_transactions(block, [tx])
+                block = self.build_next_block()
+                self.update_witness_block_with_transactions(block, [signed_spend(prev_utxo.nValue - 1)])
                 test_witness_block(self.nodes[0], self.test_node, block, accepted=False,
                                    reason='mandatory-script-verify-flag-failed (Script evaluated without error '
                                           'but finished with a false/empty top stack element')
 
                 # Now try correct value
                 tx = signed_spend(prev_utxo.nValue)
-                block.vtx.pop()
+                block = self.build_next_block()
                 self.update_witness_block_with_transactions(block, [tx])
                 test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
 
-                prev_utxo = UTXO(tx.sha256, 0, tx.vout[0].nValue)
+                prev_utxo = UTXO(tx.sha256, 0, tx.vout[0].nValue, self.p2wpkh)
 
-        # Test combinations of signature hashes.
-        # Split the utxo into a lot of outputs.
-        # Randomly choose up to 10 to spend, sign with different hashtypes, and
-        # output to a random number of outputs.  Repeat NUM_SIGHASH_TESTS times.
-        # Ensure that we've tested a situation where we use SIGHASH_SINGLE with
-        # an input index > number of outputs.
-        NUM_SIGHASH_TESTS = 500
-        temp_utxos = []
-        tx = CTransaction()
-        tx.vin.append(CTxIn(COutPoint(prev_utxo.sha256, prev_utxo.n), b""))
-        split_value = prev_utxo.nValue // NUM_SIGHASH_TESTS
-        split_values = [split_value] * NUM_SIGHASH_TESTS
-        split_values[0] += prev_utxo.nValue - split_value * NUM_SIGHASH_TESTS
-        for value in split_values:
-            tx.vout.append(CTxOut(value, script_pubkey))
-        tx.wit.vtxinwit.append(CTxInWitness())
-        balance_and_prove_tx(self.nodes[0], tx, available_outputs={(prev_utxo.sha256, prev_utxo.n): prev_utxo.nValue})
-        sign_p2pk_witness_input(witness_script, tx, 0, SIGHASH_ALL, prev_utxo.nValue, key)
-        for i in range(NUM_SIGHASH_TESTS):
-            temp_utxos.append(UTXO(tx.sha256, i, tx.vout[i].nValue))
-
-        block = self.build_next_block()
-        self.update_witness_block_with_transactions(block, [tx])
-        test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
-
-        block = self.build_next_block()
-        used_sighash_single_out_of_bounds = False
-        for i in range(NUM_SIGHASH_TESTS):
-            # Ping regularly to keep the connection alive
-            if (not i % 100):
-                self.test_node.sync_with_ping()
-            # Choose random number of inputs to use.
-            num_inputs = random.randint(1, 10)
-            # Create a slight bias for producing more utxos
-            num_outputs = random.randint(1, 11)
-            random.shuffle(temp_utxos)
-            assert len(temp_utxos) > num_inputs
-            tx = CTransaction()
-            total_value = 0
-            for i in range(num_inputs):
-                tx.vin.append(CTxIn(COutPoint(temp_utxos[i].sha256, temp_utxos[i].n), b""))
-                tx.wit.vtxinwit.append(CTxInWitness())
-                total_value += temp_utxos[i].nValue
-            split_value = total_value // num_outputs
-            output_values = [split_value] * num_outputs
-            output_values[0] += total_value - split_value * num_outputs
-            for value in output_values:
-                tx.vout.append(CTxOut(value, script_pubkey))
-            balance_and_prove_tx(self.nodes[0], tx, available_outputs={(temp_utxos[i].sha256, temp_utxos[i].n): temp_utxos[i].nValue for i in range(num_inputs)})
-            for i in range(num_inputs):
-                # Now try to sign each input, using a random hashtype.
-                anyonecanpay = 0
-                if random.randint(0, 1):
-                    anyonecanpay = SIGHASH_ANYONECANPAY
-                hashtype = random.randint(1, 3) | anyonecanpay
-                sign_p2pk_witness_input(witness_script, tx, i, hashtype, temp_utxos[i].nValue, key)
-                if (hashtype == SIGHASH_SINGLE and i >= num_outputs):
-                    used_sighash_single_out_of_bounds = True
-            for i in range(num_outputs):
-                temp_utxos.append(UTXO(tx.sha256, i, tx.vout[i].nValue))
-            temp_utxos = temp_utxos[num_inputs:]
-
-            block.vtx.append(tx)
-
-            # Test the block periodically, if we're close to maxblocksize
-            if block.get_weight() > MAX_BLOCK_WEIGHT - 4000:
-                self.update_witness_block_with_transactions(block, [])
-                test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
-                block = self.build_next_block()
-
-        if (not used_sighash_single_out_of_bounds):
-            self.log.info("WARNING: this test run didn't attempt SIGHASH_SINGLE with out-of-bounds index value")
-        # Test the transactions we've added to the block
-        if (len(block.vtx) > 1):
-            self.update_witness_block_with_transactions(block, [])
-            test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
-
-        # Now test witness version 0 P2PKH transactions
-        pubkeyhash = hash160(pubkey)
-        script_pkh = key_to_p2wpkh_script(pubkey)
-        tx = CTransaction()
-        tx.vin.append(CTxIn(COutPoint(temp_utxos[0].sha256, temp_utxos[0].n), b""))
-        tx.vout.append(CTxOut(temp_utxos[0].nValue, script_pkh))
-        tx.wit.vtxinwit.append(CTxInWitness())
-        balance_and_prove_tx(self.nodes[0], tx, available_outputs={(temp_utxos[0].sha256, temp_utxos[0].n): temp_utxos[0].nValue})
-        sign_p2pk_witness_input(witness_script, tx, 0, SIGHASH_ALL, temp_utxos[0].nValue, key)
-        tx2 = CTransaction()
-        tx2.vin.append(CTxIn(COutPoint(tx.sha256, 0), b""))
-        tx2.vout.append(CTxOut(tx.vout[0].nValue, CScript([OP_TRUE])))
-
-        script = keyhash_to_p2pkh_script(pubkeyhash)
-        tx2.wit.vtxinwit.append(CTxInWitness())
-        balance_and_prove_tx(self.nodes[0], tx2, available_outputs={(tx.sha256, 0): tx.vout[0].nValue})
-        sign_input_segwitv0(tx2, 0, script, tx.vout[0].nValue, key)
-        signature = tx2.wit.vtxinwit[0].scriptWitness.stack.pop()
+        # A P2WPKH input may not have a scriptSig.
+        tx2 = self.spend([prev_utxo], [(prev_utxo.nValue, self.p2wpkh)])
+        signature, pubkey = tx2.wit.vtxinwit[0].scriptWitness.stack
 
         # Check that we can't have a scriptSig
         tx2.vin[0].scriptSig = CScript([signature, pubkey])
+        tx2.wit.vtxinwit = []
         tx2.rehash()
         block = self.build_next_block()
-        self.update_witness_block_with_transactions(block, [tx, tx2])
+        self.update_witness_block_with_transactions(block, [tx2])
         test_witness_block(self.nodes[0], self.test_node, block, accepted=False,
                            reason='mandatory-script-verify-flag-failed (Witness requires empty scriptSig)')
 
         # Move the signature to the witness.
-        block.vtx.pop()
         tx2.wit.vtxinwit.append(CTxInWitness())
         tx2.wit.vtxinwit[0].scriptWitness.stack = [signature, pubkey]
         tx2.vin[0].scriptSig = b""
         tx2.rehash()
 
+        block = self.build_next_block()
         self.update_witness_block_with_transactions(block, [tx2])
         test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
 
-        temp_utxos.pop(0)
-
-        # Update self.utxos for later tests by creating two outputs
-        # that consolidate all the coins in temp_utxos.
-        total_value = sum(i.nValue for i in temp_utxos)
-        output_value = total_value // 2
-
-        tx = CTransaction()
-        index = 0
-        # Just spend to our usual anyone-can-spend output
-        tx.vout = [CTxOut(output_value, CScript([OP_TRUE])), CTxOut(total_value - output_value, CScript([OP_TRUE]))]
-        for i in temp_utxos:
-            # Use SIGHASH_ALL|SIGHASH_ANYONECANPAY so we can build up
-            # the signatures as we go.
-            tx.vin.append(CTxIn(COutPoint(i.sha256, i.n), b""))
-            tx.wit.vtxinwit.append(CTxInWitness())
-        balance_and_prove_tx(self.nodes[0], tx, available_outputs={(i.sha256, i.n): i.nValue for i in temp_utxos})
-        for i in temp_utxos:
-            sign_p2pk_witness_input(witness_script, tx, index, SIGHASH_ALL | SIGHASH_ANYONECANPAY, i.nValue, key)
-            index += 1
-        block = self.build_next_block()
-        self.update_witness_block_with_transactions(block, [tx])
-        test_witness_block(self.nodes[0], self.test_node, block, accepted=True)
-
-        for i in range(len(tx.vout)):
-            self.utxo.append(UTXO(tx.sha256, i, tx.vout[i].nValue))
-
-    @subtest
-    def test_non_standard_witness_blinding(self):
-        """Test behavior of unnecessary witnesses in transactions does not blind the node for the transaction"""
-
-        # Create a p2sh output -- this is so we can pass the standardness
-        # rules (an anyone-can-spend OP_TRUE would be rejected, if not wrapped
-        # in P2SH).
-        p2sh_program = CScript([OP_TRUE])
-        script_pubkey = script_to_p2sh_script(p2sh_program)
-
-        # Now check that unnecessary witnesses can't be used to blind a node
-        # to a transaction, eg by violating standardness checks.
-        # tx also pays the anyone-can-spend coin for the next test: tx2 below pays a key-hash
-        # output, since the standard node refuses a P2SH one for its type (F-677).
-        tx = CTransaction()
-        tx.vin.append(CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b""))
-        half = (self.utxo[0].nValue - 1000) // 2
-        tx.vout.append(CTxOut(half, script_pubkey))
-        tx.vout.append(CTxOut(half, CScript([OP_TRUE, OP_DROP] * 15 + [OP_TRUE])))
-        tx.rehash()
-        test_transaction_acceptance(self.nodes[0], self.test_node, tx, False, True)
-        self.generate(self.nodes[0], 1)
-
-        # We'll add an unnecessary witness to this transaction that would cause
-        # it to be non-standard, to test that violating policy with a witness
-        # doesn't blind a node to a transaction.  Transactions
-        # rejected for having a witness shouldn't be added
-        # to the rejection cache.
-        tx2 = CTransaction()
-        tx2.vin.append(CTxIn(COutPoint(tx.sha256, 0), CScript([p2sh_program])))
-        tx2.vout.append(CTxOut(tx.vout[0].nValue - 1000, CScript([OP_0, hash160(p2sh_program)])))
-        tx2.wit.vtxinwit.append(CTxInWitness())
-        tx2.wit.vtxinwit[0].scriptWitness.stack = [b'a' * 400]
-        tx2.rehash()
-        # This will be rejected due to a policy check:
-        # No witness is allowed, since it is not a witness program but a p2sh program
-        test_transaction_acceptance(self.nodes[1], self.std_node, tx2, True, False, 'bad-witness-nonstandard')
-
-        # If we send without witness, it should be accepted.
-        test_transaction_acceptance(self.nodes[1], self.std_node, tx2, False, True)
-
-        test_transaction_acceptance(self.nodes[0], self.test_node, tx2, False, True)
-
-        self.generate(self.nodes[0], 1)
-
-        # Update our utxo list; we spent the first entry. The new anyone-can-spend utxo is tx's second output.
-        self.utxo.pop(0)
-        self.utxo.append(UTXO(tx.sha256, 1, tx.vout[1].nValue))
-
-    @subtest
-    def test_non_standard_witness(self):
-        """Test detection of non-standard P2WSH witness"""
-        pad = chr(1).encode('latin-1')
-
-        # Create scripts for tests
-        scripts = []
-        scripts.append(CScript([OP_DROP] * 100))
-        scripts.append(CScript([OP_DROP] * 99))
-        scripts.append(CScript([pad * 59] * 59 + [OP_DROP] * 60))
-        scripts.append(CScript([pad * 59] * 59 + [OP_DROP] * 61))
-
-        tx = CTransaction()
-        tx.vin.append(CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b""))
-
-        # Generate one native P2WSH output for each script.
-        outputvalue = (self.utxo[0].nValue - 1000) // len(scripts)
-        for i in scripts:
-            tx.vout.append(CTxOut(outputvalue, script_to_p2wsh_script(i)))
-        tx.rehash()
-        test_transaction_acceptance(self.nodes[0], self.test_node, tx, with_witness=False, accepted=True)
-        txid = tx.sha256
-
-        self.generate(self.nodes[0], 1)
-        self.sync_blocks()
-
-        # Creating transactions for tests
-        p2wsh_txs = []
-        for i in range(len(scripts)):
-            p2wsh_tx = CTransaction()
-            p2wsh_tx.vin.append(CTxIn(COutPoint(txid, i)))
-            p2wsh_tx.vout.append(CTxOut(outputvalue - 5000, CScript([OP_0, hash160(b"")])))
-            p2wsh_tx.wit.vtxinwit.append(CTxInWitness())
-            p2wsh_tx.rehash()
-            p2wsh_txs.append(p2wsh_tx)
-
-        # Testing native P2WSH
-        # Witness stack size, excluding witnessScript, over 100 is non-standard
-        p2wsh_txs[0].wit.vtxinwit[0].scriptWitness.stack = [pad] * 101 + [scripts[0]]
-        test_transaction_acceptance(self.nodes[1], self.std_node, p2wsh_txs[0], True, False, 'bad-witness-nonstandard')
-        # Non-standard nodes should accept
-        test_transaction_acceptance(self.nodes[0], self.test_node, p2wsh_txs[0], True, True)
-
-        # Stack element size over 80 bytes is non-standard
-        p2wsh_txs[1].wit.vtxinwit[0].scriptWitness.stack = [pad * 81] * 100 + [scripts[1]]
-        test_transaction_acceptance(self.nodes[1], self.std_node, p2wsh_txs[1], True, False, 'bad-witness-nonstandard')
-        # Non-standard nodes should accept
-        test_transaction_acceptance(self.nodes[0], self.test_node, p2wsh_txs[1], True, True)
-        # Standard nodes should accept if element size is not over 80 bytes
-        p2wsh_txs[1].wit.vtxinwit[0].scriptWitness.stack = [pad * 80] * 100 + [scripts[1]]
-        test_transaction_acceptance(self.nodes[1], self.std_node, p2wsh_txs[1], True, True)
-
-        # witnessScript size at 3600 bytes is standard
-        p2wsh_txs[2].wit.vtxinwit[0].scriptWitness.stack = [pad, pad, scripts[2]]
-        test_transaction_acceptance(self.nodes[0], self.test_node, p2wsh_txs[2], True, True)
-        test_transaction_acceptance(self.nodes[1], self.std_node, p2wsh_txs[2], True, True)
-
-        # witnessScript size at 3601 bytes is non-standard
-        p2wsh_txs[3].wit.vtxinwit[0].scriptWitness.stack = [pad, pad, pad, scripts[3]]
-        test_transaction_acceptance(self.nodes[1], self.std_node, p2wsh_txs[3], True, False, 'bad-witness-nonstandard')
-        # Non-standard nodes should accept
-        test_transaction_acceptance(self.nodes[0], self.test_node, p2wsh_txs[3], True, True)
-
-        self.generate(self.nodes[0], 1)  # Mine and clean up the relaypool of non-standard node
-        # Valid but non-standard transactions in a block should be accepted by standard node
-        self.sync_blocks()
-        assert_equal(len(self.nodes[0].getrawrelaypool()), 0)
-        assert_equal(len(self.nodes[1].getrawrelaypool()), 0)
-
-        self.utxo.pop(0)
-
-    @subtest
-    def test_witness_sigops(self):
-        """Test sigop counting is correct inside witnesses."""
-
-        # Keep this under MAX_OPS_PER_SCRIPT (201)
-        witness_script = CScript([OP_TRUE, OP_IF, OP_TRUE, OP_ELSE] + [OP_CHECKMULTISIG] * 5 + [OP_CHECKSIG] * 193 + [OP_ENDIF])
-        script_pubkey = script_to_p2wsh_script(witness_script)
-
-        sigops_per_script = 20 * 5 + 193 * 1
-        # We'll produce 2 extra outputs, one with a program that would take us
-        # over max sig ops, and one with a program that would exactly reach max
-        # sig ops
-        outputs = (MAX_SIGOP_COST // sigops_per_script) + 2
-        extra_sigops_available = MAX_SIGOP_COST % sigops_per_script
-
-        # We chose the number of checkmultisigs/checksigs to make this work:
-        assert extra_sigops_available < 100  # steer clear of MAX_OPS_PER_SCRIPT
-
-        # This script, when spent with the first
-        # N(=MAX_SIGOP_COST//sigops_per_script) outputs of our transaction,
-        # would push us just over the block sigop limit.
-        witness_script_toomany = CScript([OP_TRUE, OP_IF, OP_TRUE, OP_ELSE] + [OP_CHECKSIG] * (extra_sigops_available + 1) + [OP_ENDIF])
-        script_pubkey_toomany = script_to_p2wsh_script(witness_script_toomany)
-
-        # If we spend this script instead, we would exactly reach our sigop
-        # limit (for witness sigops).
-        witness_script_justright = CScript([OP_TRUE, OP_IF, OP_TRUE, OP_ELSE] + [OP_CHECKSIG] * (extra_sigops_available) + [OP_ENDIF])
-        script_pubkey_justright = script_to_p2wsh_script(witness_script_justright)
-
-        # First split our available utxo into a bunch of outputs
-        split_value = self.utxo[0].nValue // outputs
-        tx = CTransaction()
-        tx.vin.append(CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b""))
-        for _ in range(outputs):
-            tx.vout.append(CTxOut(split_value, script_pubkey))
-        tx.vout[-2].scriptPubKey = script_pubkey_toomany
-        tx.vout[-1].scriptPubKey = script_pubkey_justright
-        tx.rehash()
-
-        block_1 = self.build_next_block()
-        self.update_witness_block_with_transactions(block_1, [tx])
-        test_witness_block(self.nodes[0], self.test_node, block_1, accepted=True)
-
-        tx2 = CTransaction()
-        # If we try to spend the first n-1 outputs from tx, that should be
-        # too many sigops.
-        total_value = 0
-        for i in range(outputs - 1):
-            tx2.vin.append(CTxIn(COutPoint(tx.sha256, i), b""))
-            tx2.wit.vtxinwit.append(CTxInWitness())
-            tx2.wit.vtxinwit[-1].scriptWitness.stack = [witness_script]
-            total_value += tx.vout[i].nValue
-        tx2.wit.vtxinwit[-1].scriptWitness.stack = [witness_script_toomany]
-        tx2.vout.append(CTxOut(total_value, CScript([OP_TRUE])))
-        tx2.rehash()
-
-        block_2 = self.build_next_block()
-        self.update_witness_block_with_transactions(block_2, [tx2])
-        test_witness_block(self.nodes[0], self.test_node, block_2, accepted=False, reason='bad-blk-sigops')
-
-        # Try dropping the last input in tx2, and add an output that has
-        # too many sigops (contributing to legacy sigop count).
-        checksig_count = (extra_sigops_available // 4) + 1
-        script_pubkey_checksigs = CScript([OP_CHECKSIG] * checksig_count)
-        tx2.vout.append(CTxOut(0, script_pubkey_checksigs))
-        tx2.vin.pop()
-        tx2.wit.vtxinwit.pop()
-        tx2.vout[0].nValue -= tx.vout[-2].nValue
-        tx2.rehash()
-        block_3 = self.build_next_block()
-        self.update_witness_block_with_transactions(block_3, [tx2])
-        test_witness_block(self.nodes[0], self.test_node, block_3, accepted=False, reason='bad-blk-sigops')
-
-        # If we drop the last checksig in this output, the tx should succeed.
-        block_4 = self.build_next_block()
-        tx2.vout[-1].scriptPubKey = CScript([OP_CHECKSIG] * (checksig_count - 1))
-        tx2.rehash()
-        self.update_witness_block_with_transactions(block_4, [tx2])
-        test_witness_block(self.nodes[0], self.test_node, block_4, accepted=True)
-
-        # Reset the tip back down for the next test
-        self.sync_blocks()
-        for x in self.nodes:
-            x.invalidateblock(block_4.hash)
-
-        # Try replacing the last input of tx2 to be spending the last
-        # output of tx
-        block_5 = self.build_next_block()
-        tx2.vout.pop()
-        tx2.vin.append(CTxIn(COutPoint(tx.sha256, outputs - 1), b""))
-        tx2.wit.vtxinwit.append(CTxInWitness())
-        tx2.wit.vtxinwit[-1].scriptWitness.stack = [witness_script_justright]
-        tx2.rehash()
-        self.update_witness_block_with_transactions(block_5, [tx2])
-        test_witness_block(self.nodes[0], self.test_node, block_5, accepted=True)
-
-        # TODO: test p2sh sigop counting
-
-        # Cleanup and prep for next test
-        self.utxo.pop(0)
-        self.utxo.append(UTXO(tx2.sha256, 0, tx2.vout[0].nValue))
+        self.save_outputs(tx2)
 
     @subtest
     def test_superfluous_witness(self):
@@ -2068,7 +1095,9 @@ class SegWitTest(QuicksilverTestFramework):
             def serialize(self):
                 return serialize_with_bogus_witness(self.tx)
 
-        tx = self.vault.create_self_transfer()['tx']
+        # A P2WPKH spend, which is never sent as it is (the coin stays saved).
+        coin = next(coin for coin in self.utxo if coin.script_pubkey == self.p2wpkh)
+        tx = self.spend([coin], [(coin.nValue, self.p2wpkh)])
         assert_raises_rpc_error(-22, "TX decode failed", self.nodes[0].decoderawtransaction, hexstring=serialize_with_bogus_witness(tx).hex(), iswitness=True)
         with self.nodes[0].assert_debug_log(['Unknown transaction optional data']):
             self.test_node.send_and_ping(msg_bogus_tx(tx))
@@ -2088,23 +1117,13 @@ class SegWitTest(QuicksilverTestFramework):
             return (len(self.wtx_node.last_wtxidrelay) > 0)
         self.wtx_node.wait_until(received_wtxidrelay)
 
-        # Create a Segwit output from the latest UTXO
+        # Create a Segwit output from a P2PKH UTXO
         # and announce it to the network
-        witness_script = CScript([OP_TRUE])
-        script_pubkey = script_to_p2wsh_script(witness_script)
-
-        tx = CTransaction()
-        tx.vin.append(CTxIn(COutPoint(self.utxo[0].sha256, self.utxo[0].n), b""))
-        tx.vout.append(CTxOut(self.utxo[0].nValue, script_pubkey))
-        balance_and_prove_tx(self.nodes[0], tx, available_outputs={(self.utxo[0].sha256, self.utxo[0].n): self.utxo[0].nValue})
+        coin = self.take(self.p2pkh)
+        tx = self.spend([coin], [(coin.nValue, self.p2wpkh)])
 
         # Create a Segwit transaction
-        tx2 = CTransaction()
-        tx2.vin.append(CTxIn(COutPoint(tx.sha256, 0), b""))
-        tx2.vout.append(CTxOut(tx.vout[0].nValue, script_pubkey))
-        tx2.wit.vtxinwit.append(CTxInWitness())
-        tx2.wit.vtxinwit[0].scriptWitness.stack = [witness_script]
-        balance_and_prove_tx(self.nodes[0], tx2, available_outputs={(tx.sha256, 0): tx.vout[0].nValue})
+        tx2 = self.spend([UTXO(tx.sha256, 0, tx.vout[0].nValue, self.p2wpkh)], [(tx.vout[0].nValue, self.p2wpkh)])
 
         # Announce Segwit transaction with wtxid
         # and wait for getdata

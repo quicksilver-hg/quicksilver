@@ -42,7 +42,7 @@ class QuicksilverCurveITest(QuicksilverTestFramework):
 
     def block_claiming(self, value):
         """A solved block on the current tip whose coinbase claims `value` cinnabar."""
-        tmpl = self.nodes[0].getblocktemplate({"rules": ["segwit"]})
+        tmpl = self.nodes[0].getblocktemplate({})
         assert_equal(tmpl["transactions"], [])
         block = CBlock()
         block.nVersion = tmpl["version"]
@@ -72,7 +72,8 @@ class QuicksilverCurveITest(QuicksilverTestFramework):
     def run_test(self):
         node = self.nodes[0]
         node.createvault(vault_name="m")
-        addr = node.getnewaddress(address_type="bech32")
+        # The vault makes only slhdsa addresses (F-726); a v2 payout below the fork is valid.
+        addr = node.getnewaddress()
 
         self.log.info("Mine to two blocks before the fork; the ramp applies")
         self.generatetoaddress(node, FORK_HEIGHT - 2, addr)
@@ -85,12 +86,12 @@ class QuicksilverCurveITest(QuicksilverTestFramework):
         assert too_much <= subsidy(FORK_HEIGHT - 1)
 
         self.log.info("Before the fork the amount is accepted")
-        assert_equal(node.getblocktemplate({"rules": ["segwit"]})["subsidy"], subsidy(FORK_HEIGHT - 1))
+        assert_equal(node.getblocktemplate({})["subsidy"], subsidy(FORK_HEIGHT - 1))
         assert_equal(node.submitblock(self.block_claiming(too_much).serialize().hex()), None)
         assert_equal(node.getblockcount(), FORK_HEIGHT - 1)
 
         self.log.info("At the fork the subsidy is exactly 5 Hg")
-        assert_equal(node.getblocktemplate({"rules": ["segwit"]})["subsidy"], 5 * COIN)
+        assert_equal(node.getblocktemplate({})["subsidy"], 5 * COIN)
         # From the fork blocks pay witness v2 (D8); the vault's default is slhdsa now.
         addr = node.getnewaddress()
         assert_equal(node.getaddressinfo(addr)["witness_version"], 2)
@@ -99,7 +100,7 @@ class QuicksilverCurveITest(QuicksilverTestFramework):
 
         self.log.info("After the fork the same amount, or one cinnabar over the new subsidy, is rejected")
         new = subsidy(FORK_HEIGHT + 1)
-        assert_equal(node.getblocktemplate({"rules": ["segwit"]})["subsidy"], new)
+        assert_equal(node.getblocktemplate({})["subsidy"], new)
         assert_equal(node.submitblock(self.block_claiming(too_much).serialize().hex()), "bad-cb-amount")
         assert_equal(node.submitblock(self.block_claiming(new + 1).serialize().hex()), "bad-cb-amount")
         assert_equal(node.submitblock(self.block_claiming(new).serialize().hex()), None)
@@ -107,7 +108,7 @@ class QuicksilverCurveITest(QuicksilverTestFramework):
 
         self.log.info("The per-transaction mint is added on top of the new subsidy, unchanged")
         txid = node.sendtoaddress(node.getnewaddress(), 1)
-        tmpl = node.getblocktemplate({"rules": ["segwit"]})
+        tmpl = node.getblocktemplate({})
         mint_height = tmpl["height"]
         assert_equal(tmpl["subsidy"], subsidy(mint_height))
         assert_equal(tmpl["mintvalue"], 1 * COIN)  # sandbox nTxPowMint

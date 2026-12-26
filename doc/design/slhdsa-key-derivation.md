@@ -53,13 +53,14 @@ output (a script that starts with `OP_RETURN`). A block with any other output, t
 invalid (`bad-txns-output-not-pq`). Once the next block is at the fork height, a node refuses such a
 transaction from its relay pool (`output-not-pq`) and does not penalise the peer that relayed it.
 
-From that height the vault makes only slhdsa addresses and change, and refuses to pay any other address.
-`-addresstype` and `-changetype` set to another type are ignored, with one warning in the log. The desktop
-application shows no address type choice and refuses other addresses on the send page. The agent refuses
-another spend destination once its headers reach the fork height.
+At every height the vault makes only slhdsa addresses and change, refuses to pay any other address, and
+spends only slhdsa coins. There is no `-addresstype` or `-changetype` option: in `quicksilver.conf` either is
+logged as unknown and ignored, and on the command line it is refused. The desktop application shows no address
+type choice and refuses other addresses on the send page. The agent pays only slhdsa addresses.
 
-Coins already held at secp256k1 addresses can still be spent, into slhdsa addresses, until the secp256k1
-sunset height.
+Coins at secp256k1 addresses could be spent by consensus, into slhdsa addresses, only until the secp256k1
+sunset height. The vault leaves them out of every balance and never selects them; `listunspent` lists them
+with `spendable` false.
 
 ## Test vector
 

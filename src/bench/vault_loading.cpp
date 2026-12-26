@@ -27,7 +27,7 @@ namespace vault{
 static void AddTx(CVault& vault)
 {
     CMutableTransaction mtx;
-    mtx.vout.emplace_back(COIN, GetScriptForDestination(*Assert(vault.GetNewDestination(OutputType::BECH32, ""))));
+    mtx.vout.emplace_back(COIN, GetScriptForDestination(*Assert(vault.GetNewDestination(OutputType::SLHDSA, ""))));
     mtx.vin.emplace_back();
 
     vault.AddToVault(MakeTransactionRef(mtx), TxStateInactive{});
@@ -47,8 +47,9 @@ static void VaultLoading(benchmark::Bench& bench)
     auto database = CreateMockableVaultDatabase();
     auto vault = TestLoadVault(std::move(database), context, create_flags);
 
-    // Generate a bunch of transactions and addresses to put into the vault
-    for (int i = 0; i < 1000; ++i) {
+    // Generate a bunch of transactions and addresses to put into the vault.
+    // 100, not 1000: SLH-DSA slh() derivation cost (F-726); 1000 took 94 s.
+    for (int i = 0; i < 100; ++i) {
         AddTx(*vault);
     }
 

@@ -145,9 +145,7 @@ bool IsSandboxOnlyArgument(QString arg)
         lower == QLatin1String("-txpownocycle") ||
         lower.startsWith(QLatin1String("-txpownocycle=")) ||
         lower == QLatin1String("-notxpownocycle") ||
-        lower.startsWith(QLatin1String("-notxpownocycle=")) ||
-        lower == QLatin1String("-vbparams") ||
-        lower.startsWith(QLatin1String("-vbparams="));
+        lower.startsWith(QLatin1String("-notxpownocycle="));
 }
 
 //! F-599: a desktop session restore starts the application with `-session <id>`

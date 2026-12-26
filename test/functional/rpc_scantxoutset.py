@@ -6,6 +6,7 @@
 """Test the scantxoutset rpc call."""
 from test_framework.address import address_to_scriptpubkey
 from test_framework.blocktools import COINBASE_MATURITY
+from test_framework.descriptors import descsum_create
 from test_framework.messages import COIN
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
@@ -41,26 +42,27 @@ class ScantxoutsetTest(QuicksilverTestFramework):
         assert all(u["coinbase"] for u in coinbase_unspents)
         assert len(coinbase_unspents) >= COINBASE_MATURITY + 1
 
+        # F-726, owner ruling 2026-12-21 ("slh() only"): every scan is of slh() descriptors, or of addr()
+        # and raw() of witness v2 outputs. From block 1 a block pays only witness v2 and OP_RETURN outputs
+        # (D8), so no pkh(), wpkh() or combo() coin can exist: their scan cases (and the wrapped-witness parse
+        # error) went. slh() derives hardened steps only, so the extended key's unhardened children
+        # (m/0'/0'/0, 1, 1500 and m/1/1/0, 1, 1500, and the qpub scans of them) went with combo().
         self.log.info("Create UTXOs...")
-        pubk1, spk_P2PKH, addr_P2PKH = getnewdestination("base58")
-        pubk2, spk_BECH32, addr_BECH32 = getnewdestination("bech32")
-        pubk3, _, _ = getnewdestination("bech32")
-        self.sendtodestination(spk_P2PKH, 0.002)
-        self.sendtodestination(spk_BECH32, 0.004)
+        pubk1, spk_1, addr_1 = getnewdestination("slhdsa")
+        pubk2, spk_2, addr_2 = getnewdestination("slhdsa")
+        pubk3, _, _ = getnewdestination("slhdsa")
+        self.sendtodestination(spk_1, 0.002)
+        self.sendtodestination(spk_2, 0.004)
 
-        #send to child keys of sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7
-        self.sendtodestination("SS4XjynUG3QHYfkHPQkpg2BWsgRg3J9876", 0.000008)  # (m/0'/0'/0')
-        self.sendtodestination("SQbXBDTU64nGbvkmhFRbWN5DaGSVvzRMBz", 0.000016)  # (m/0'/0'/1')
-        self.sendtodestination("Sitfu4LGHAmE1YTitT7YyDB714Tq8kZ1m9", 0.000032)  # (m/0'/0'/1500')
-        self.sendtodestination("SXDCAcNJhi67k9Z5njgx4BjE4yWXKe71aB", 0.000064)  # (m/0'/0'/0)
-        self.sendtodestination("SUEipUBgmPcYSUtAZAvoxDAqttCZ4qVs2d", 0.000128)  # (m/0'/0'/1)
-        self.sendtodestination("SSRvwQnM4ouRPqKZ2jqWwHER5TZS1eDLyA", 0.000256)  # (m/0'/0'/1500)
-        self.sendtodestination("SQv2znYm6xPXFj7n2G2W7Y15WapDtuJQ4Z", 0.000512)  # (m/1/1/0')
-        self.sendtodestination("SMZNZ76QbEYfKzXrYPv45dKeFq2CkyfA64", 0.001024)  # (m/1/1/1')
-        self.sendtodestination("SVg9LxhvVimj7VerhizCpXNBaQhbbBdi1C", 0.002048)  # (m/1/1/1500')
-        self.sendtodestination("SaSXYGH84fpqjiUGeo2WBFtkmbSQgzgsxB", 0.004096)  # (m/1/1/0)
-        self.sendtodestination("SebAfuRJMLvmqXSHiJ36ZUs8fquzojhZK8", 0.008192)  # (m/1/1/1)
-        self.sendtodestination("SWBBbbSLd9mPv5cFExFoBZR1Wx9U5oKP7D", 0.016384)  # (m/1/1/1500)
+        # send to hardened child keys of sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7
+        xprv = "sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7"
+        self.child_addr = {}
+        # (an slh() key ends in a hardened range, so a single child is the range [i, i])
+        for parent, index, amount in [("0h/0h", 0, 0.000008), ("0h/0h", 1, 0.000016), ("0h/0h", 1500, 0.000032),
+                                      ("1h/1h", 0, 0.000512), ("1h/1h", 1, 0.001024), ("1h/1h", 1500, 0.002048)]:
+            address = self.nodes[0].deriveaddresses(descsum_create(f"slh({xprv}/{parent}/*h)"), [index, index])[0]
+            self.child_addr[f"{parent}/{index}h"] = address
+            self.sendtodestination(address, amount)
 
         self.generate(self.nodes[0], 1)
 
@@ -72,12 +74,10 @@ class ScantxoutsetTest(QuicksilverTestFramework):
         assert_equal(scan['bestblock'], info['bestblock'])
 
         self.log.info("Test if we have found the non HD unspent outputs.")
-        assert_equal(self.nodes[0].scantxoutset("start", ["pkh(" + pubk1.hex() + ")", "pkh(" + pubk2.hex() + ")", "pkh(" + pubk3.hex() + ")"])['total_amount'], Decimal("0.002"))
-        assert_equal(self.nodes[0].scantxoutset("start", ["wpkh(" + pubk1.hex() + ")", "wpkh(" + pubk2.hex() + ")", "wpkh(" + pubk3.hex() + ")"])['total_amount'], Decimal("0.004"))
-        assert_raises_rpc_error(-5, "Can only have wpkh() at top level", self.nodes[0].scantxoutset, "start", ["sh(wpkh(" + pubk1.hex() + "))"])
-        assert_equal(self.nodes[0].scantxoutset("start", ["combo(" + pubk1.hex() + ")", "combo(" + pubk2.hex() + ")", "combo(" + pubk3.hex() + ")"])['total_amount'], Decimal("0.006"))
-        assert_equal(self.nodes[0].scantxoutset("start", ["addr(" + addr_P2PKH + ")", "addr(" + addr_BECH32 + ")"])['total_amount'], Decimal("0.006"))
-        assert_equal(self.nodes[0].scantxoutset("start", ["addr(" + addr_P2PKH + ")", "combo(" + pubk2.hex() + ")"])['total_amount'], Decimal("0.006"))
+        assert_equal(self.nodes[0].scantxoutset("start", ["slh(" + pubk1.hex() + ")", "slh(" + pubk2.hex() + ")", "slh(" + pubk3.hex() + ")"])['total_amount'], Decimal("0.006"))
+        assert_equal(self.nodes[0].scantxoutset("start", ["addr(" + addr_1 + ")", "addr(" + addr_2 + ")"])['total_amount'], Decimal("0.006"))
+        assert_equal(self.nodes[0].scantxoutset("start", ["addr(" + addr_1 + ")", "slh(" + pubk2.hex() + ")"])['total_amount'], Decimal("0.006"))
+        assert_equal(self.nodes[0].scantxoutset("start", ["raw(" + spk_1.hex() + ")"])['total_amount'], Decimal("0.002"))
 
         self.log.info("Test range validation.")
         assert_raises_rpc_error(-8, "End of range is too high", self.nodes[0].scantxoutset, "start", [{"desc": "desc", "range": -1}])
@@ -89,38 +89,31 @@ class ScantxoutsetTest(QuicksilverTestFramework):
         self.log.info("Test extended key derivation.")
         # Run various scans, and verify that the sum of the amounts of the matches corresponds to the expected subset.
         # Note that all amounts in the UTXO set are powers of 2 multiplied by 0.000001 Hg, so each amounts uniquely identifies a subset.
-        assert_equal(self.nodes[0].scantxoutset("start", ["combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/0'/0h/0h)"])['total_amount'], Decimal("0.000008"))
-        assert_equal(self.nodes[0].scantxoutset("start", ["combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/0'/0'/1h)"])['total_amount'], Decimal("0.000016"))
-        assert_equal(self.nodes[0].scantxoutset("start", ["combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/0h/0'/1500')"])['total_amount'], Decimal("0.000032"))
-        assert_equal(self.nodes[0].scantxoutset("start", ["combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/0h/0h/0)"])['total_amount'], Decimal("0.000064"))
-        assert_equal(self.nodes[0].scantxoutset("start", ["combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/0'/0h/1)"])['total_amount'], Decimal("0.000128"))
-        assert_equal(self.nodes[0].scantxoutset("start", ["combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/0h/0'/1500)"])['total_amount'], Decimal("0.000256"))
-        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": "combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/0'/0h/*h)", "range": 1499}])['total_amount'], Decimal("0.000024"))
-        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": "combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/0'/0'/*h)", "range": 1500}])['total_amount'], Decimal("0.000056"))
-        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": "combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/0h/0'/*)", "range": 1499}])['total_amount'], Decimal("0.000192"))
-        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": "combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/0'/0h/*)", "range": 1500}])['total_amount'], Decimal("0.000448"))
-        assert_equal(self.nodes[0].scantxoutset("start", ["combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/1/1/0')"])['total_amount'], Decimal("0.000512"))
-        assert_equal(self.nodes[0].scantxoutset("start", ["combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/1/1/1')"])['total_amount'], Decimal("0.001024"))
-        assert_equal(self.nodes[0].scantxoutset("start", ["combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/1/1/1500h)"])['total_amount'], Decimal("0.002048"))
-        assert_equal(self.nodes[0].scantxoutset("start", ["combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/1/1/0)"])['total_amount'], Decimal("0.004096"))
-        assert_equal(self.nodes[0].scantxoutset("start", ["combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/1/1/1)"])['total_amount'], Decimal("0.008192"))
-        assert_equal(self.nodes[0].scantxoutset("start", ["combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/1/1/1500)"])['total_amount'], Decimal("0.016384"))
-        assert_equal(self.nodes[0].scantxoutset("start", ["combo(squb6UShJgvLuWbXhZQZ1fML1Lg1yCsWwqoXY4vG1H3hFXrcUJ3kMeYf22JbXHi8iWoZQ8d1QbA5SBPxQw68h2mUNLdXNVQ4F5kgSzf8F3ox7o6/1/1/0)"])['total_amount'], Decimal("0.004096"))
-        assert_equal(self.nodes[0].scantxoutset("start", ["combo([abcdef88/1/2'/3/4h]squb6UShJgvLuWbXhZQZ1fML1Lg1yCsWwqoXY4vG1H3hFXrcUJ3kMeYf22JbXHi8iWoZQ8d1QbA5SBPxQw68h2mUNLdXNVQ4F5kgSzf8F3ox7o6/1/1/1)"])['total_amount'], Decimal("0.008192"))
-        assert_equal(self.nodes[0].scantxoutset("start", ["combo(squb6UShJgvLuWbXhZQZ1fML1Lg1yCsWwqoXY4vG1H3hFXrcUJ3kMeYf22JbXHi8iWoZQ8d1QbA5SBPxQw68h2mUNLdXNVQ4F5kgSzf8F3ox7o6/1/1/1500)"])['total_amount'], Decimal("0.016384"))
-        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": "combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/1/1/*')", "range": 1499}])['total_amount'], Decimal("0.001536"))
-        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": "combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/1/1/*')", "range": 1500}])['total_amount'], Decimal("0.003584"))
-        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": "combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/1/1/*)", "range": 1499}])['total_amount'], Decimal("0.012288"))
-        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": "combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/1/1/*)", "range": 1500}])['total_amount'], Decimal("0.028672"))
-        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": "combo(squb6UShJgvLuWbXhZQZ1fML1Lg1yCsWwqoXY4vG1H3hFXrcUJ3kMeYf22JbXHi8iWoZQ8d1QbA5SBPxQw68h2mUNLdXNVQ4F5kgSzf8F3ox7o6/1/1/*)", "range": 1499}])['total_amount'], Decimal("0.012288"))
-        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": "combo(squb6UShJgvLuWbXhZQZ1fML1Lg1yCsWwqoXY4vG1H3hFXrcUJ3kMeYf22JbXHi8iWoZQ8d1QbA5SBPxQw68h2mUNLdXNVQ4F5kgSzf8F3ox7o6/1/1/*)", "range": 1500}])['total_amount'], Decimal("0.028672"))
-        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": "combo(squb6UShJgvLuWbXhZQZ1fML1Lg1yCsWwqoXY4vG1H3hFXrcUJ3kMeYf22JbXHi8iWoZQ8d1QbA5SBPxQw68h2mUNLdXNVQ4F5kgSzf8F3ox7o6/1/1/*)", "range": [1500, 1500]}])['total_amount'], Decimal("0.016384"))
-        assert_equal(self.nodes[0].scantxoutset("start", [ {"desc": "pkh(squb6UShJgvLuWbXhZQZ1fML1Lg1yCsWwqoXY4vG1H3hFXrcUJ3kMeYf22JbXHi8iWoZQ8d1QbA5SBPxQw68h2mUNLdXNVQ4F5kgSzf8F3ox7o6/1/1/<0;1>)"}])["total_amount"], Decimal("0.012288"))
+        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": f"slh({xprv}/0'/0h/*h)", "range": [0, 0]}])['total_amount'], Decimal("0.000008"))
+        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": f"slh({xprv}/0'/0'/*h)", "range": [1, 1]}])['total_amount'], Decimal("0.000016"))
+        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": f"slh({xprv}/0h/0'/*')", "range": [1500, 1500]}])['total_amount'], Decimal("0.000032"))
+        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": f"slh({xprv}/0'/0h/*h)", "range": 1499}])['total_amount'], Decimal("0.000024"))
+        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": f"slh({xprv}/0'/0'/*h)", "range": 1500}])['total_amount'], Decimal("0.000056"))
+        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": f"slh({xprv}/1h/1h/*')", "range": [0, 0]}])['total_amount'], Decimal("0.000512"))
+        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": f"slh({xprv}/1h/1h/*')", "range": [1, 1]}])['total_amount'], Decimal("0.001024"))
+        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": f"slh({xprv}/1h/1h/*h)", "range": [1500, 1500]}])['total_amount'], Decimal("0.002048"))
+        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": f"slh([abcdef88/1/2'/3/4h]{xprv}/1h/1h/*h)", "range": [1, 1]}])['total_amount'], Decimal("0.001024"))
+        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": f"slh({xprv}/1h/1h/*')", "range": 1499}])['total_amount'], Decimal("0.001536"))
+        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": f"slh({xprv}/1h/1h/*')", "range": 1500}])['total_amount'], Decimal("0.003584"))
+        assert_equal(self.nodes[0].scantxoutset("start", [{"desc": f"slh({xprv}/1h/1h/*h)", "range": [1500, 1500]}])['total_amount'], Decimal("0.002048"))
 
-        # Test the reported descriptors for a few matches
-        assert_equal(descriptors(self.nodes[0].scantxoutset("start", [{"desc": "combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/0h/0h/*)", "range": 1499}])), ["pkh([0c5f9a1e/0h/0h/0]026dbd8b2315f296d36e6b6920b1579ca75569464875c7ebe869b536a7d9503c8c)#rthll0rg", "pkh([0c5f9a1e/0h/0h/1]033e6f25d76c00bedb3a8993c7d5739ee806397f0529b1b31dda31ef890f19a60c)#mcjajulr"])
-        assert_equal(descriptors(self.nodes[0].scantxoutset("start", ["combo(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/1/1/0)"])), ["pkh([0c5f9a1e/1/1/0]03e1c5b6e650966971d7e71ef2674f80222752740fc1dfd63bbbd220d2da9bd0fb)#cxmct4w8"])
-        assert_equal(descriptors(self.nodes[0].scantxoutset("start", [{"desc": "combo(squb6UShJgvLuWbXhZQZ1fML1Lg1yCsWwqoXY4vG1H3hFXrcUJ3kMeYf22JbXHi8iWoZQ8d1QbA5SBPxQw68h2mUNLdXNVQ4F5kgSzf8F3ox7o6/1/1/*)", "range": 1500}])), ['pkh([0c5f9a1e/1/1/0]03e1c5b6e650966971d7e71ef2674f80222752740fc1dfd63bbbd220d2da9bd0fb)#cxmct4w8', 'pkh([0c5f9a1e/1/1/1500]03832901c250025da2aebae2bfb38d5c703a57ab66ad477f9c578bfbcd78abca6f)#vchwd07g', 'pkh([0c5f9a1e/1/1/1]030d820fc9e8211c4169be8530efbc632775d8286167afd178caaf1089b77daba7)#z2t3ypsa'])
+        # Test the reported descriptors for a few matches. F-726: a witness v2 output's inferred
+        # descriptor is slh() of its public key, with no key origin (the combo() scans reported
+        # pkh()/wpkh() with the origin); values from a run, as the combo() ones were.
+        assert_equal(descriptors(self.nodes[0].scantxoutset("start", [{"desc": f"slh({xprv}/0h/0h/*h)", "range": 1499}])),
+                     ["slh(11b54131c18d2035c8de38eaccd34c8f1f70176c6a1f7d8cdd1cb0df4b49a63f)#rh727445",
+                      "slh(ce6c73788d661e77ec73c467da5048da950d703e73e4acaa2016531165a5a6f9)#a2yl33pd"])
+        assert_equal(descriptors(self.nodes[0].scantxoutset("start", [{"desc": f"slh({xprv}/1h/1h/*h)", "range": [0, 0]}])),
+                     ["slh(e3fca0e3659d5156145e29f634339e5d789eeb640e3e505f81f2c87e7cbec8dd)#3y8c5jy5"])
+        assert_equal(descriptors(self.nodes[0].scantxoutset("start", [{"desc": f"slh({xprv}/1h/1h/*h)", "range": 1500}])),
+                     ["slh(c26c1ef6256ea42b6efb084ca880bc01bd3d2739f5576ff76912fec181465275)#mnlfmgyj",
+                      "slh(cd18775115ce78f09f0502d0f95f53dde35a0c436b8eaae73e835fb5028368ec)#y4tv8l5n",
+                      "slh(e3fca0e3659d5156145e29f634339e5d789eeb640e3e505f81f2c87e7cbec8dd)#3y8c5jy5"])
 
         # Check that status and abort don't need second arg
         assert_equal(self.nodes[0].scantxoutset("status"), None)
@@ -128,7 +121,7 @@ class ScantxoutsetTest(QuicksilverTestFramework):
 
         # Check that the blockhash and confirmations fields are correct
         self.generate(self.nodes[0], 2)
-        unspent = self.nodes[0].scantxoutset("start", ["addr(SWBBbbSLd9mPv5cFExFoBZR1Wx9U5oKP7D)"])["unspents"][0]
+        unspent = self.nodes[0].scantxoutset("start", ["addr(" + self.child_addr["1h/1h/1500h"] + ")"])["unspents"][0]
         blockhash = self.nodes[0].getblockhash(info["height"])
         assert_equal(unspent["height"], info["height"])
         assert_equal(unspent["blockhash"], blockhash)

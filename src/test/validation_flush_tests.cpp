@@ -131,7 +131,7 @@ BOOST_FIXTURE_TEST_CASE(block_file_rollover_flush_failure_stops_index_write, Tes
     BOOST_REQUIRE(WITH_LOCK(::cs_main, return blockman.m_block_tree_db->ReadLastBlockFile(persisted_last_file)));
     BOOST_REQUIRE_EQUAL(persisted_last_file, 0);
 
-    const CScript coinbase_script{GetScriptForRawPubKey(coinbaseKey.GetPubKey())};
+    const CScript coinbase_script{pq_test::V2Script(coinbasePQKey)};
     const CBlock block{CreateBlock({}, coinbase_script, chainstate)};
     const unsigned int serialized_size{static_cast<unsigned int>(GetSerializeSize(TX_WITH_WITNESS(block)))};
     const unsigned int record_size{static_cast<unsigned int>(serialized_size + node::BLOCK_SERIALIZATION_HEADER_SIZE)};
@@ -166,7 +166,7 @@ BOOST_FIXTURE_TEST_CASE(older_undo_file_flush_failure_stops_index_write, TestCha
     BOOST_REQUIRE(chainstate.FlushStateToDisk(initial_state, FlushStateMode::ALWAYS));
 
     CBlockIndex* old_tip{WITH_LOCK(::cs_main, return chainman.ActiveChain().Tip())};
-    const CScript coinbase_script{GetScriptForRawPubKey(coinbaseKey.GetPubKey())};
+    const CScript coinbase_script{pq_test::V2Script(coinbasePQKey)};
     const CBlock rollover_block{CreateBlock({}, coinbase_script, chainstate)};
     const unsigned int record_size{static_cast<unsigned int>(GetSerializeSize(TX_WITH_WITNESS(rollover_block)) + node::BLOCK_SERIALIZATION_HEADER_SIZE)};
     WITH_LOCK(::cs_main, blockman.GetBlockFileInfo(0)->nSize = node::MAX_BLOCKFILE_SIZE - record_size);

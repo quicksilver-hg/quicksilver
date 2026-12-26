@@ -114,13 +114,6 @@ static ChainstateLoadResult CompleteChainstateInitialization(
         }
     }
 
-    auto chainstates{chainman.GetAll()};
-    if (std::any_of(chainstates.begin(), chainstates.end(),
-                    [](const Chainstate* cs) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { return cs->NeedsRedownload(); })) {
-        return {ChainstateLoadStatus::FAILURE, strprintf(_("Some stored blocks after height %d are missing data required for validation. Please restart with -reindex."),
-                                                         chainman.GetConsensus().SegwitHeight)};
-    };
-
     // Now that chainstates are loaded and we're able to flush to
     // disk, rebalance the coins caches to desired levels based
     // on the condition of each chainstate.

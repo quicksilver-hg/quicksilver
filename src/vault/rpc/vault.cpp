@@ -668,7 +668,7 @@ static RPCHelpMan createvaultdescriptor()
         "The address type must be one that the vault does not already have a descriptor for."
         + HELP_REQUIRING_PASSPHRASE,
         {
-            {"type", RPCArg::Type::STR, RPCArg::Optional::NO, "The address type the descriptor will produce. Options are \"base58\", \"bech32\" and \"slhdsa\"."},
+            {"type", RPCArg::Type::STR, RPCArg::Optional::NO, "The address type the descriptor will produce. The only option is \"slhdsa\"."},
             {"options", RPCArg::Type::OBJ_NAMED_PARAMS, RPCArg::Optional::OMITTED, "", {
                 {"internal", RPCArg::Type::BOOL, RPCArg::DefaultHint{"Both external and internal will be generated unless this parameter is specified"}, "Whether to only make one descriptor that is internal (if parameter is true) or external (if parameter is false)"},
                 {"hdkey", RPCArg::Type::STR, RPCArg::DefaultHint{"The HD key used by all other active descriptors"}, "The HD key that the vault knows the private key of, listed using 'gethdkeys', to use for this descriptor's key"},
@@ -695,14 +695,10 @@ static RPCHelpMan createvaultdescriptor()
 
             std::optional<OutputType> output_type = ParseOutputType(request.params[0].get_str());
             if (!output_type) {
-                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Unknown address type '%s'", request.params[0].get_str()));
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, OnlySLHDSAError().original);
             }
-            // D8: from the post-quantum fork height the vault makes only slhdsa addresses.
-            if (auto refusal{pvault->RefuseTypeFromFork(*output_type)}) {
-                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, refusal->original);
-            }
-            // F-677: the vault makes no Taproot descriptor.
-            if (auto refusal{pvault->RefuseBech32m(*output_type)}) {
+            // D8: the vault makes only slhdsa addresses.
+            if (auto refusal{pvault->RefuseType(*output_type)}) {
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, refusal->original);
             }
 
@@ -814,12 +810,6 @@ RPCHelpMan vaultprocesspsqt();
 RPCHelpMan vaultcreatefundedpsqt();
 RPCHelpMan signrawtransactionwithvault();
 
-// migration (F-724, D4)
-RPCHelpMan migrationplan();
-RPCHelpMan migrateaddress();
-
-// signmessage
-RPCHelpMan signmessage();
 
 // transactions
 RPCHelpMan listreceivedbyaddress();
@@ -869,8 +859,6 @@ Span<const CRPCCommand> GetVaultRPCCommands()
         {"vault", &listvaults},
         {"vault", &loadvault},
         {"vault", &lockunspent},
-        {"vault", &migrateaddress},
-        {"vault", &migrationplan},
         {"vault", &removeprunedfunds},
         {"vault", &rescanblockchain},
         {"vault", &send},
@@ -878,7 +866,6 @@ Span<const CRPCCommand> GetVaultRPCCommands()
         {"vault", &sendtoaddress},
         {"vault", &setlabel},
         {"vault", &setvaultflag},
-        {"vault", &signmessage},
         {"vault", &signrawtransactionwithvault},
         {"vault", &simulaterawtransaction},
         {"vault", &sendall},

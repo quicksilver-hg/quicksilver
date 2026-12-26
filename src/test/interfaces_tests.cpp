@@ -109,9 +109,10 @@ BOOST_AUTO_TEST_CASE(findCommonAncestor)
         m_node.chainman->ActiveChainstate().InvalidateBlock(state, active.Tip());
     }
     BOOST_CHECK_EQUAL(active.Height(), orig_tip->nHeight - 10);
-    coinbaseKey.MakeNewKey(true);
+    // A second SLH-DSA key makes these coinbases (hence blocks) differ from the invalidated ones.
+    const CScript fork_script{pq_test::V2Script(pq_test::MakePQKey(/*tweak=*/2))};
     for (int i = 0; i < 20; ++i) {
-        CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+        CreateAndProcessBlock({}, fork_script);
     }
     BOOST_CHECK_EQUAL(active.Height(), orig_tip->nHeight + 10);
     uint256 fork_hash;

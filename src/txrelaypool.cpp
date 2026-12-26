@@ -199,7 +199,7 @@ util::Result<CTxRelayPool::setEntries> CTxRelayPool::CalculateAncestorsAndCheckL
     return ancestors;
 }
 
-util::Result<void> CTxRelayPool::CheckPackageLimits(const Package& package,
+util::Result<void> CTxRelayPool::CheckPackageLimits(const std::vector<CTransactionRef>& package,
                                                   const int64_t total_vsize) const
 {
     size_t pack_count = package.size();
@@ -911,38 +911,17 @@ CCoinsViewRelayPool::CCoinsViewRelayPool(CCoinsView* baseIn, const CTxRelayPool&
 
 std::optional<Coin> CCoinsViewRelayPool::GetCoin(const COutPoint& outpoint) const
 {
-    // Check to see if the inputs are made available by another tx in the package.
-    // These Coins would not be available in the underlying CoinsView.
-    if (auto it = m_temp_added.find(outpoint); it != m_temp_added.end()) {
-        return it->second;
-    }
-
     // If an entry in the relaypool exists, always return that one, as it's guaranteed to never
     // conflict with the underlying cache, and it cannot have pruned entries (as it contains full)
     // transactions. First checking the underlying cache risks returning a pruned entry instead.
     CTransactionRef ptx = relaypool.get(outpoint.hash);
     if (ptx) {
         if (outpoint.n < ptx->vout.size()) {
-            Coin coin(ptx->vout[outpoint.n], RELAYPOOL_HEIGHT, false);
-            m_non_base_coins.emplace(outpoint);
-            return coin;
+            return Coin(ptx->vout[outpoint.n], RELAYPOOL_HEIGHT, false);
         }
         return std::nullopt;
     }
     return base->GetCoin(outpoint);
-}
-
-void CCoinsViewRelayPool::PackageAddTransaction(const CTransactionRef& tx)
-{
-    for (unsigned int n = 0; n < tx->vout.size(); ++n) {
-        m_temp_added.emplace(COutPoint(tx->GetHash(), n), Coin(tx->vout[n], RELAYPOOL_HEIGHT, false));
-        m_non_base_coins.emplace(tx->GetHash(), n);
-    }
-}
-void CCoinsViewRelayPool::Reset()
-{
-    m_temp_added.clear();
-    m_non_base_coins.clear();
 }
 
 size_t CTxRelayPool::DynamicMemoryUsage() const {

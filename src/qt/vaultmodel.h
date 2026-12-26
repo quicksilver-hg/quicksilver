@@ -93,8 +93,7 @@ public:
 
     // Check address for validity
     bool validateAddress(const QString& address) const;
-    //! D8: whether the vault refuses to pay this (valid) address because, from the post-quantum fork
-    //! height, payments can go only to slhdsa addresses.
+    //! D8: whether the vault refuses to pay this (valid) address: payments go only to slhdsa addresses.
     bool addressRefusedFromFork(const QString& address) const;
 
     // Return status record for SendCoins, contains error id + information

@@ -2,11 +2,12 @@
 # Copyright (c) 2026 The Quicksilver developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or https://opensource.org/license/mit/.
-"""The REST interface is removed; -rest is accepted, logged and ignored (F-643).
+"""The REST interface is removed (F-643), and so is its -rest tombstone (F-726).
 
-A configuration that still says rest=1 must start, say once that the option is
-ignored, and serve no /rest/ path. Every path below answered 200 while REST
-existed.
+A configuration that still says rest=1 must start (the option is an unknown
+configuration value, as feature_config_args checks with the other removed options)
+and serve no /rest/ path. Every path below answered 200 while REST existed. On
+the command line -rest is refused like any other unknown option.
 """
 import http.client
 import urllib.parse
@@ -37,26 +38,27 @@ class RestRemovedTest(QuicksilverTestFramework):
 
     def run_test(self):
         node = self.nodes[0]
-        self.log.info("-rest on the command line: the node starts, logs once, and serves nothing")
-        with node.assert_debug_log(["The REST interface was removed; -rest is ignored"]):
-            self.restart_node(0, extra_args=["-rest"])
+        self.log.info("No /rest/ path is served")
         for path in REST_PATHS:
             assert_equal(self.get_status(path), 404)
         # The RPC equivalent of /rest/chaininfo.json still answers.
         assert_equal(node.getblockchaininfo()["chain"], self.chain)
 
-        self.log.info("rest=1 in the configuration file starts too")
+        self.log.info("rest=1 in the configuration file: the node starts and serves nothing")
         self.stop_node(0)
-        with open(node.datadir_path / "quicksilver.conf", "a", encoding="utf8") as f:
-            f.write("rest=1\n")
-        with node.assert_debug_log(["The REST interface was removed; -rest is ignored"]):
+        conf_file = node.datadir_path / "quicksilver.conf"
+        conf = conf_file.read_text(encoding="utf8")
+        # Before the chain section, so the line is read as a plain rest=1.
+        conf_file.write_text("rest=1\n" + conf, encoding="utf8")
+        with node.assert_debug_log(["Ignoring unknown configuration value rest"]):
             self.start_node(0)
-        assert_equal(self.get_status("/rest/chaininfo.json"), 404)
+        for path in REST_PATHS:
+            assert_equal(self.get_status(path), 404)
+        self.stop_node(0)
+        conf_file.write_text(conf, encoding="utf8")
 
-        self.log.info("Without -rest nothing is logged about it")
-        node.replace_in_config([("rest=1\n", "")])
-        with node.assert_debug_log(expected_msgs=[], unexpected_msgs=["The REST interface was removed"]):
-            self.restart_node(0)
+        self.log.info("-rest on the command line is refused")
+        node.assert_start_raises_init_error(["-rest"], "Error: Error parsing command line arguments: Invalid parameter -rest")
 
 
 if __name__ == '__main__':

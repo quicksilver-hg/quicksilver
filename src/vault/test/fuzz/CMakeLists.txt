@@ -8,8 +8,8 @@ target_sources(fuzz
     coincontrol.cpp
     coinselection.cpp
     crypter.cpp
-    notifications.cpp
+    notifications_pq.cpp
     scriptpubkeyman.cpp
-    spend.cpp
+    spend_pq.cpp
 )
 target_link_libraries(fuzz quicksilver_vault)

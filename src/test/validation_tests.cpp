@@ -16,6 +16,7 @@
 #include <pow.h>
 #include <primitives/transaction.h>
 #include <test/util/mining.h>
+#include <test/util/pq.h>
 #include <uint256.h>
 #include <util/chaintype.h>
 #include <util/time.h>
@@ -24,6 +25,7 @@
 #include <algorithm>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 
@@ -81,6 +83,9 @@ BOOST_AUTO_TEST_CASE(block_subsidy_overflow_test)
     // is bit-for-bit identical to the 128-bit reference. (S0 here is a stress value, not a placeholder.)
     const auto chainParams = CreateChainParams(*m_node.args, ChainType::SANDBOX);
     Consensus::Params c = chainParams->GetConsensus();   // copy we can mutate
+    // The ramp alone, as on mainnet before the fork: sandbox forks at block 1 (F-726), and below
+    // the Curve I minimum a wrapped ramp value would not show.
+    c.nPQForkHeight = std::numeric_limits<int>::max();
     c.nInitialSubsidy = MAX_MONEY;
     c.nTailSubsidy = 1 * COIN;
     c.nBootstrapBlocks = 1'051'920;
@@ -107,6 +112,8 @@ BOOST_AUTO_TEST_CASE(block_subsidy_int128_equivalence_test)
 {
     const auto chainParams = CreateChainParams(*m_node.args, ChainType::SANDBOX);
     Consensus::Params c = chainParams->GetConsensus();   // copy we can mutate
+    // The oracle is the ramp alone, as on mainnet before the fork; sandbox forks at block 1 (F-726).
+    c.nPQForkHeight = std::numeric_limits<int>::max();
 
     // (S0, tail, N) grid: sandbox-scale, shipping mainnet magnitudes, and MAX_MONEY stress.
     const struct { CAmount S0; CAmount tail; int N; } cases[] = {
@@ -150,7 +157,9 @@ BOOST_AUTO_TEST_CASE(block_subsidy_total_supply_test)
     // each, < N total). NOTE: the continuous trapezoid ((S0+tail)/2)*N is the WRONG reference
     // for a per-block sum — it sits ~drop/2 lower.
     const auto chainParams = CreateChainParams(*m_node.args, ChainType::SANDBOX);
-    const Consensus::Params& c = chainParams->GetConsensus();
+    Consensus::Params c = chainParams->GetConsensus();
+    // The ramp alone, as on mainnet before the fork; sandbox forks at block 1 (F-726).
+    c.nPQForkHeight = std::numeric_limits<int>::max();
     const CAmount S0 = c.nInitialSubsidy;
     const CAmount tail = c.nTailSubsidy;
     const int N = c.nBootstrapBlocks;
@@ -422,25 +431,44 @@ BOOST_AUTO_TEST_CASE(publictest_has_fresh_minimum_chain_work)
 // ceiling, and the inherited replay protection (transplant / double-include).
 // ---------------------------------------------------------------------------
 
-// Sign a value-preserving (in==out, feeless) spend of a mature coinbase, then grind
-// its per-tx PoW. The per-tx pre-image excludes scriptSig, so grinding AFTER signing is sound.
-static CMutableTransaction MakeProvenSpend(TestChain100Setup& setup, const CTransactionRef& coinbase,
-                                           const Consensus::Params& cp, bool alternate_output = false)
+// Grind the per-tx PoW of `spend` (input 0 spends output 0 of `coinbase`), then sign it again.
+// The per-tx pre-image excludes the witness, but the work owed grows with the transaction's size,
+// so the proof is taken with the witness at its final size and may need more than the first cycle.
+// The witness v2 signature commits the PoW tail (SIGHASH_DEFAULT, F-623): sign after grinding.
+static void ProveAndSignSpend(TestChain100Setup& setup, CMutableTransaction& spend, const CTransactionRef& coinbase,
+                              const Consensus::Params& cp)
 {
-    CScript output_script{coinbase->vout[0].scriptPubKey};
-    if (alternate_output) output_script << OP_NOP;
-    CMutableTransaction spend = setup.CreateValidRelayPoolTransaction(
-        coinbase, /*input_vout=*/0, /*input_height=*/0, setup.coinbaseKey,
-        output_script, /*output_amount=*/coinbase->vout[0].nValue, /*submit=*/false);
     // per-transaction PoW anchor: anchor the proof to the current active tip (in-window) and grind over its hash.
     const CBlockIndex* tip = WITH_LOCK(::cs_main, return setup.m_node.chainman->ActiveChain().Tip());
     spend.nAnchorHeight = static_cast<uint32_t>(tip->nHeight);
     const auto pre = CTransaction(spend).PowPreimage(tip->GetBlockHash());
+    const uint256 target{GetTxPowTarget(cp, tip, CTransaction(spend))};
     cuckatoo::Cycle cyc{};
     uint32_t won = 0;
-    BOOST_REQUIRE(cuckatoo::CuckatooSolveBytes(pre.data(), pre.size(), cp.nTxEdgeBits, 0, 1u << 20, cyc, won));
+    uint32_t start = 0;
+    do {
+        BOOST_REQUIRE(cuckatoo::CuckatooSolveBytes(pre.data(), pre.size(), cp.nTxEdgeBits, start, 1u << 20, cyc, won));
+        start = won + 1;
+    } while (UintToArith256(cuckatoo::CuckatooProofHash(cyc)) > UintToArith256(target));
     spend.nCycle = cyc;
     spend.nPowNonce = won;
+    const COutPoint prevout{coinbase->GetHash(), 0};
+    BOOST_REQUIRE_EQUAL(setup.SignPQInputs(spend, {{prevout, Coin{coinbase->vout[0], /*nHeightIn=*/0, /*fCoinBaseIn=*/true}}}).size(), 1U);
+}
+
+// Sign a value-preserving (in==out, feeless) spend of a mature coinbase, then grind
+// its per-tx PoW and sign again (see ProveAndSignSpend).
+static CMutableTransaction MakeProvenSpend(TestChain100Setup& setup, const CTransactionRef& coinbase,
+                                           const Consensus::Params& cp, bool alternate_output = false)
+{
+    // The alternate output is a second witness v2 script; from the post-quantum fork every output is
+    // witness v2 or OP_RETURN (D8, F-726), so the former trailing OP_NOP would make it invalid.
+    const CScript output_script{alternate_output ? pq_test::V2Script(pq_test::MakePQKey(/*tweak=*/2))
+                                                 : coinbase->vout[0].scriptPubKey};
+    CMutableTransaction spend = setup.CreateValidRelayPoolTransaction(
+        coinbase, /*input_vout=*/0, /*input_height=*/0, setup.coinbaseKey,
+        output_script, /*output_amount=*/coinbase->vout[0].nValue, /*submit=*/false);
+    ProveAndSignSpend(setup, spend, coinbase, cp);
     return spend;
 }
 
@@ -453,15 +481,7 @@ static CMutableTransaction MakeFeeSpend(TestChain100Setup& setup, const CTransac
         coinbase, /*input_vout=*/0, /*input_height=*/0, setup.coinbaseKey,
         coinbase->vout[0].scriptPubKey,
         /*output_amount=*/coinbase->vout[0].nValue - 1 * COIN, /*submit=*/false);
-    // per-transaction PoW anchor: anchor the proof to the current active tip (in-window) and grind over its hash.
-    const CBlockIndex* tip = WITH_LOCK(::cs_main, return setup.m_node.chainman->ActiveChain().Tip());
-    spend.nAnchorHeight = static_cast<uint32_t>(tip->nHeight);
-    const auto pre = CTransaction(spend).PowPreimage(tip->GetBlockHash());
-    cuckatoo::Cycle cyc{};
-    uint32_t won = 0;
-    BOOST_REQUIRE(cuckatoo::CuckatooSolveBytes(pre.data(), pre.size(), cp.nTxEdgeBits, 0, 1u << 20, cyc, won));
-    spend.nCycle = cyc;
-    spend.nPowNonce = won;
+    ProveAndSignSpend(setup, spend, coinbase, cp);
     return spend;
 }
 
@@ -690,11 +710,11 @@ BOOST_AUTO_TEST_CASE(mainnet_chaintxdata_bounds_guess_verification_progress)
     BOOST_CHECK_MESSAGE(data.nTime != 0, "F-425: mainnet ChainTxData.nTime is 0; sync progress reads 100%");
     BOOST_CHECK_MESSAGE(data.tx_count != 0, "F-425: mainnet ChainTxData.tx_count is 0; sync progress reads 100%");
     BOOST_CHECK_MESSAGE(data.dTxRate != 0.0, "F-425: mainnet ChainTxData.dTxRate is 0; sync progress reads 100%");
-    BOOST_CHECK_EQUAL(data.nTime, 1796916638);
-    BOOST_CHECK_EQUAL(data.tx_count, uint64_t{24675});
-    BOOST_CHECK_EQUAL(data.dTxRate, 0.003262056314718033);
+    BOOST_CHECK_EQUAL(data.nTime, 1797911377);
+    BOOST_CHECK_EQUAL(data.tx_count, uint64_t{27977});
+    BOOST_CHECK_EQUAL(data.dTxRate, 0.003382126492672059);
 
-    SetMockTime(std::chrono::seconds{1796916638});
+    SetMockTime(std::chrono::seconds{1797911377});
 
     CBlockIndex genesis;
     genesis.m_chain_tx_count = 1;
@@ -702,8 +722,8 @@ BOOST_AUTO_TEST_CASE(mainnet_chaintxdata_bounds_guess_verification_progress)
     const double genesis_progress = m_node.chainman->GuessVerificationProgress(&genesis);
 
     CBlockIndex at_reading;
-    at_reading.m_chain_tx_count = 24675;
-    at_reading.nTime = uint32_t{1796916638};
+    at_reading.m_chain_tx_count = 27977;
+    at_reading.nTime = uint32_t{1797911377};
     const double reading_progress = m_node.chainman->GuessVerificationProgress(&at_reading);
 
     SetMockTime(0s);

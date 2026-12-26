@@ -9,6 +9,7 @@ with identical non-witness data but different witness.
 """
 
 from copy import deepcopy
+from test_framework.address import ADDRESS_SHG1_V2_UNSPENDABLE, address_to_scriptpubkey, program_to_witness
 from test_framework.messages import (
     COIN,
     COutPoint,
@@ -16,28 +17,20 @@ from test_framework.messages import (
     CTxIn,
     CTxInWitness,
     CTxOut,
-    sha256,
-    tx_from_hex,
 )
 from test_framework.p2p import P2PTxInvStore
 from test_framework.script import (
-    CScript,
-    OP_0,
-    OP_ELSE,
-    OP_ENDIF,
-    OP_EQUAL,
-    OP_HASH160,
-    OP_IF,
-    OP_TRUE,
-    hash160,
+    PQSignatureHash,
+    SIGHASH_ALL,
+    SIGHASH_ANYONECANPAY,
 )
-from test_framework.script_util import key_to_p2wpkh_script
+from test_framework import slhdsa
 from test_framework.test_framework import QuicksilverTestFramework
-from test_framework.txpow import prove_raw_tx_pow, prove_tx_pow
-from test_framework.vault_util import generate_keypair
+from test_framework.txpow import prove_tx_pow
 from test_framework.util import (
     assert_equal,
 )
+from test_framework.vault import MiniVault
 
 class RelayPoolWtxidTest(QuicksilverTestFramework):
     def set_test_params(self):
@@ -47,50 +40,50 @@ class RelayPoolWtxidTest(QuicksilverTestFramework):
 
     def run_test(self):
         node = self.nodes[0]
+        minivault = MiniVault(node)
 
         self.log.info('Start with empty relaypool and 101 blocks')
         # The last 100 coinbase transactions are premature
-        blockhash = self.generate(node, 101)[0]
-        coinbase_tx = node.getblock(blockhash=blockhash, verbosity=2)["tx"][0]
-        txid = coinbase_tx["txid"]
-        input_value = int(coinbase_tx["vout"][0]["value"] * COIN)
+        self.generate(minivault, 101)
         assert_equal(node.getrelaypoolinfo()['size'], 0)
 
-        self.log.info("Submit parent with multiple script branches to relaypool")
-        hashlock = hash160(b'Preimage')
-        witness_script = CScript([OP_IF, OP_HASH160, hashlock, OP_EQUAL, OP_ELSE, OP_TRUE, OP_ENDIF])
-        witness_program = sha256(witness_script)
-        script_pubkey = CScript([OP_0, witness_program])
-
-        parent = CTransaction()
-        parent.vin.append(CTxIn(COutPoint(int(txid, 16), 0), b""))
-        parent.vout.append(CTxOut(input_value, script_pubkey))
-        parent.rehash()
-
-        privkeys = [node.get_deterministic_priv_key().key]
-        raw_parent = prove_raw_tx_pow(node.signrawtransactionwithkey(hexstring=parent.serialize().hex(), privkeys=privkeys)['hex'], node)
-        # The relay pool takes no P2WSH output (F-677): the parent is mined directly.
-        parent_txid = tx_from_hex(raw_parent).rehash()
-        self.generateblock(node, output="raw(51)", transactions=[raw_parent])
+        # F-726: from block 1 every output is witness v2 or OP_RETURN (D8) and no secp256k1 key
+        # spends after the sunset, so the parent pays a witness v2 key (it paid a P2WSH script with
+        # two branches) and the two children differ in their witness by the signature's hash type
+        # (they solved the two branches): SIGHASH_ALL and SIGHASH_ALL|ANYONECANPAY. Both
+        # signatures are the same size, so one proof serves both children.
+        self.log.info("Submit parent paying a witness v2 key")
+        pq_pk, pq_sk = slhdsa.keygen(bytes(range(slhdsa.SEED_SIZE)))
+        script_pubkey = address_to_scriptpubkey(program_to_witness(2, pq_pk))
+        input_value = 1 * COIN
+        parent = minivault.create_to(scriptPubKey=script_pubkey, amount=input_value)
+        parent_txid = parent["txid"]
+        # Mined directly, as it was.
+        self.generateblock(node, output=ADDRESS_SHG1_V2_UNSPENDABLE, transactions=[parent["hex"]])
 
         peer_wtxid_relay = node.add_p2p_connection(P2PTxInvStore())
 
-        # Create a new transaction with witness solving first branch. It pays a P2WPKH output:
-        # the relay pool takes no P2WSH output (F-677).
-        child_script_pubkey = key_to_p2wpkh_script(generate_keypair()[1])
+        # Create a new transaction whose witness signs SIGHASH_ALL. It pays a witness v2 output (it
+        # was P2WPKH): from block 1 no other is allowed (D8).
+        child_script_pubkey = address_to_scriptpubkey(ADDRESS_SHG1_V2_UNSPENDABLE)
 
         child_one = CTransaction()
-        child_one.vin.append(CTxIn(COutPoint(int(parent_txid, 16), 0), b""))
+        child_one.vin.append(CTxIn(COutPoint(int(parent_txid, 16), parent["sent_vout"]), b""))
         child_one.vout.append(CTxOut(input_value, child_script_pubkey))
         child_one.wit.vtxinwit.append(CTxInWitness())
-        child_one.wit.vtxinwit[0].scriptWitness.stack = [b'Preimage', b'\x01', witness_script]
+        # Proved first, then signed (F-623): a SIGHASH_ALL signature covers the PoW tail. The proof is
+        # ground with a placeholder of the signature's exact size.
+        child_one.wit.vtxinwit[0].scriptWitness.stack = [bytes(slhdsa.SIGNATURE_SIZE + 1)]
         prove_tx_pow(child_one, anchor_height=node.getblockcount())
+        spent = [parent["tx"].vout[parent["sent_vout"]]]
+
+        # Create another identical transaction whose witness signs SIGHASH_ALL|ANYONECANPAY
+        child_two = deepcopy(child_one)
+        for tx, hash_type in ((child_one, SIGHASH_ALL), (child_two, SIGHASH_ALL | SIGHASH_ANYONECANPAY)):
+            msg = PQSignatureHash(tx, spent, hash_type, 0)
+            tx.wit.vtxinwit[0].scriptWitness.stack = [slhdsa.sign(pq_sk, msg) + bytes([hash_type])]
         child_one_wtxid = child_one.getwtxid()
         child_one_txid = child_one.rehash()
-
-        # Create another identical transaction with witness solving second branch
-        child_two = deepcopy(child_one)
-        child_two.wit.vtxinwit[0].scriptWitness.stack = [b'', witness_script]
         child_two_wtxid = child_two.getwtxid()
         child_two_txid = child_two.rehash()
 

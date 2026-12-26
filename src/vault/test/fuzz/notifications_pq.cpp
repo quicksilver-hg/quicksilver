@@ -3,6 +3,12 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+// Block notifications for two vaults on the post-quantum chain (F-726): the sandbox chain's default
+// fork heights, so the vaults hold slh() descriptors and the blocks pay their witness v2 scripts
+// (D8). Replaces vault_notifications, whose vaults held pkh/wpkh/tr descriptors on a chain without
+// the fork. The vault checks no signature when it reads a block, so the blocks' transactions are
+// unsigned; the vaults' keys are derived once, in init (PQVaultImage).
+
 #include <addresstype.h>
 #include <consensus/amount.h>
 #include <interfaces/chain.h>
@@ -18,7 +24,7 @@
 #include <test/fuzz/FuzzedDataProvider.h>
 #include <test/fuzz/fuzz.h>
 #include <test/fuzz/util.h>
-#include <test/fuzz/util/vault.h>
+#include <test/fuzz/util/vault_pq.h>
 #include <test/util/setup_common.h>
 #include <tinyformat.h>
 #include <uint256.h>
@@ -47,14 +53,28 @@
 namespace vault {
 namespace {
 const TestingSetup* g_setup;
+const PQVaultImage* g_image_a;
+const PQVaultImage* g_image_b;
 
 void initialize_setup()
 {
-    static const auto testing_setup = MakeNoLogFileContext<const TestingSetup>();
+    static const auto testing_setup = MakeNoLogFileContext<const TestingSetup>(ChainType::SANDBOX, {.extra_args = {"-txpownocycle"}});
     g_setup = testing_setup.get();
+    static const PQVaultImage image_a{
+        *g_setup->m_node.chain,
+        "fuzzed_vault_a",
+        "sqrv1wkfAGt6m8urozK3u8rQGJ72EqcN9rDXqwoNKuMbZBLKbk2gy9dhmzErD84KDNHrwCCAuaGSbvN6zrNDaMdDHrgCWAvwiiq6MLYENBN553A",
+    };
+    static const PQVaultImage image_b{
+        *g_setup->m_node.chain,
+        "fuzzed_vault_b",
+        "sqrv1wkfAGt6m8urrBotaKQQjGJxsRom6W1fRRbcfrCLyFJ9ZpPFMKd7qyrZoPC8C9MNhipy6BckCkCikcBJpCsqtzu7bPipinLhsgiHppNejUM",
+    };
+    g_image_a = &image_a;
+    g_image_b = &image_b;
 }
 
-FUZZ_TARGET(vault_notifications, .init = initialize_setup)
+FUZZ_TARGET(vault_notifications_pq, .init = initialize_setup)
 {
     SeedRandomStateForTest(SeedRand::ZEROS);
     FuzzedDataProvider fuzzed_data_provider{buffer.data(), buffer.size()};
@@ -63,16 +83,8 @@ FUZZ_TARGET(vault_notifications, .init = initialize_setup)
     // without fee. Thus, the balance of the vaults should always equal the
     // total amount.
     const auto total_amount{ConsumeMoney(fuzzed_data_provider, /*max=*/MAX_MONEY / 100000)};
-    FuzzedVault a{
-        *g_setup->m_node.chain,
-        "fuzzed_vault_a",
-        "sqrv1wkfAGt6m8urozK3u8rQGJ72EqcN9rDXqwoNKuMbZBLKbk2gy9dhmzErD84KDNHrwCCAuaGSbvN6zrNDaMdDHrgCWAvwiiq6MLYENBN553A",
-    };
-    FuzzedVault b{
-        *g_setup->m_node.chain,
-        "fuzzed_vault_b",
-        "sqrv1wkfAGt6m8urrBotaKQQjGJxsRom6W1fRRbcfrCLyFJ9ZpPFMKd7qyrZoPC8C9MNhipy6BckCkCikcBJpCsqtzu7bPipinLhsgiHppNejUM",
-    };
+    PQFuzzedVault a{*g_setup->m_node.chain, "fuzzed_vault_a", *g_image_a};
+    PQFuzzedVault b{*g_setup->m_node.chain, "fuzzed_vault_b", *g_image_b};
 
     // Keep track of all coins in this test.
     // Each tuple in the chain represents the coins and the block created with

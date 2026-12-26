@@ -7,7 +7,7 @@
 import os
 import platform
 
-from test_framework.address import ADDRESS_SHG1_UNSPENDABLE
+from test_framework.address import ADDRESS_SHG1_V2_UNSPENDABLE
 from test_framework.descriptors import descsum_create
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.util import (
@@ -58,15 +58,16 @@ class NotificationsTest(QuicksilverTestFramework):
 
     def run_test(self):
         if self.is_vault_compiled():
-            # Setup the descriptors to be imported to the vault
+            # Setup the descriptors to be imported to the vault: the hardened slhdsa pair, as a
+            # vault takes only slhdsa addresses from the post-quantum fork (F-726; was wpkh())
             xpriv = "sqrv1wkfAGt6m8urrG6yVov7wQPehYVJZJcRzZecBjZBF7HkEzqkRXX5TNBkkJZGvKGG3dwBV1VQN2Y4CPNdx2ewwy3bs5MPtEUejkvaWzSh1wr"
             desc_imports = [{
-                "desc": descsum_create(f"wpkh({xpriv}/0/*)"),
+                "desc": descsum_create(f"slh({xpriv}/0h/*h)"),
                 "timestamp": 0,
                 "active": True,
                 "keypool": True,
             },{
-                "desc": descsum_create(f"wpkh({xpriv}/1/*)"),
+                "desc": descsum_create(f"slh({xpriv}/1h/*h)"),
                 "timestamp": 0,
                 "active": True,
                 "keypool": True,
@@ -80,7 +81,7 @@ class NotificationsTest(QuicksilverTestFramework):
 
         self.log.info("test -blocknotify")
         block_count = 10
-        blocks = self.generatetoaddress(self.nodes[1], block_count, self.nodes[1].getnewaddress() if self.is_vault_compiled() else ADDRESS_SHG1_UNSPENDABLE)
+        blocks = self.generatetoaddress(self.nodes[1], block_count, self.nodes[1].getnewaddress() if self.is_vault_compiled() else ADDRESS_SHG1_V2_UNSPENDABLE)
 
         # wait at most 10 seconds for expected number of files before reading the content
         self.wait_until(lambda: len(os.listdir(self.blocknotify_dir)) == block_count, timeout=10)
@@ -113,18 +114,18 @@ class NotificationsTest(QuicksilverTestFramework):
             # triggered by node 1
             self.log.info("test -vaultnotify with conflicting transactions")
             self.nodes[0].rescanblockchain()
-            self.generatetoaddress(self.nodes[0], 100, ADDRESS_SHG1_UNSPENDABLE)
+            self.generatetoaddress(self.nodes[0], 100, ADDRESS_SHG1_V2_UNSPENDABLE)
 
             # Generate transaction on node 0, sync relaypools, and check for
             # notification on node 1.
-            tx1 = self.nodes[0].sendtoaddress(address=ADDRESS_SHG1_UNSPENDABLE, amount=1)
+            tx1 = self.nodes[0].sendtoaddress(address=ADDRESS_SHG1_V2_UNSPENDABLE, amount=1)
             assert_equal(tx1 in self.nodes[0].getrawrelaypool(), True)
             self.sync_relaypools()
             self.expect_vault_notify([(tx1, -1, UNCONFIRMED_HASH_STRING)])
 
             # Add tx1 transaction to new block, checking for a notification
             # and the correct number of confirmations.
-            blockhash1 = self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_UNSPENDABLE)[0]
+            blockhash1 = self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_V2_UNSPENDABLE)[0]
             blockheight1 = self.nodes[0].getblockcount()
             self.sync_blocks()
             self.expect_vault_notify([(tx1, blockheight1, blockhash1)])

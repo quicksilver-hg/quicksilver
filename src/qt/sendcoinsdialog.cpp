@@ -599,7 +599,7 @@ void SendCoinsDialog::handleSendConfirmationFinished(int retval)
         CMutableTransaction mtx = CMutableTransaction{*(m_current_transaction->getWtx())};
         PartiallySignedQuicksilverTransaction psqtx(mtx);
         bool complete = false;
-        const auto err{model->vault().fillPSQT(SIGHASH_ALL, /*sign=*/false, /*bip32derivs=*/true, /*n_signed=*/nullptr, psqtx, complete)};
+        const auto err{model->vault().fillPSQT(SIGHASH_ALL, /*sign=*/false, /*n_signed=*/nullptr, psqtx, complete)};
         // An unsigned fill neither completes nor fails today; if it ever does, say
         // so rather than abort the application (S0243-A-05).
         if (complete || err) {

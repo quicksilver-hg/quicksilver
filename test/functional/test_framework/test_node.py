@@ -18,6 +18,7 @@ import re
 import subprocess
 import tempfile
 import time
+import unittest
 import urllib.parse
 import collections
 import shlex
@@ -63,6 +64,56 @@ class ErrorMatch(Enum):
     PARTIAL_REGEX = 3
 
 
+# F-726: the post-quantum fork heights the harness passes, and how to read them back from arguments.
+# Chain defaults: sandbox and publictest fork at 1 (sunset at 2); main forks at 27,000.
+CHAIN_DEFAULT_PQ_FORK_HEIGHT = {"sandbox": 1, "publictest": 1, "main": 27000}
+PQ_ACTIVATION_PREFIXES = ("-testactivationheight=pqfork@", "-testactivationheight=secpsunset@")
+
+
+def sets_pq_activation(args):
+    """True if args set the post-quantum fork or the secp256k1 sunset (only those two names count)."""
+    return any(str(a).startswith(PQ_ACTIVATION_PREFIXES) for a in args)
+
+
+def pq_fork_height_from_args(args, chain):
+    """The post-quantum fork height a node started with args has: None when the fork is off."""
+    fork = CHAIN_DEFAULT_PQ_FORK_HEIGHT.get(chain)
+    if chain != "sandbox":
+        return fork  # publictest and main ignore -testactivationheight
+    for a in args:
+        a = str(a)
+        if a.startswith(PQ_ACTIVATION_PREFIXES[0]):
+            value = a[len(PQ_ACTIVATION_PREFIXES[0]):]
+            fork = None if value == "never" else int(value)
+    return fork
+
+
+PQKey = collections.namedtuple('PQKey', ['seed48', 'address', 'descriptor'])
+
+
+def _make_pq_key(seed48, address):
+    return PQKey(seed48, address, descsum_create(f"slh({seed48})"))
+
+
+# F-726: deterministic SLH-DSA payout keys, one per node, for chains past the post-quantum fork.
+# seed48 is the 48-byte key-generation seed in hex: seed i is SHA384(b"quicksilver test payout key %d" % i).
+# address is the witness v2 address of its public key; descriptor is the private slh(seed48) descriptor.
+PQ_PAYOUT_KEYS = [
+    _make_pq_key('5244232e091846f90d7e9d00859a3400ae3bb5b150197ed1cc56dcb8c8ff7f457043f579164bdd206f935ea656f48be3', 'shg1zwppl27gkf0wjqmunt6n9daytuvcj94rnndfqgc86y905urfyx52sh6epp0'),
+    _make_pq_key('2fd11481f13b6389a7ce4d5990868b1f636fe82bfb204ee5f409c9c031219e98aa194aa5795fdaa1aa9a7c8de549c1df', 'shg1z4gv54ftetld2r2560jx72jwpm7zhw4nv4x3a0t9535uygn9cum6salyq77'),
+    _make_pq_key('350feef3b741f3c197310ef3195c5e6117e436799d913c3ba79ab04c21f26c3084018ad0342d0d1cd23515630ebc4ae4', 'shg1zssqc45p595x3e534z43sa0z2ujjdxfyevmzqntygsfmw53aq7unq7ag4j5'),
+    _make_pq_key('b03eb1e296ce72518e4ad80884a4f05397b1fd8c6d9c31b8c74c90eb63b6c67cc69401aee0e27f9a0122f2e746a785ee', 'shg1zc62qrthqufle5qfz7tn5dfu9amt56n8gcga0pr3ffqhn7dq38gpq989fwk'),
+    _make_pq_key('b918bd2ae28b76f745c3d3ef3302be35b5547ccd9805fc9b809a291378d7b1a4d8e96527ccff0d3b468b9be94bd77b84', 'shg1zmr5k2f7vluxnk35tn055h4mms3k63xghgtfe5d7geernzl0qc7lqc8x2jt'),
+    _make_pq_key('ad7a2e72c0410fc0c27570617c373832d950c404c45da0efd364571a6c214b36fb992d8b5ba2c5c62776c120fbae56e8', 'shg1zlwvjmz6m5tzuvfmkcys0htjkaqpgtkkt4t6ksnvdug69aue0ljnsqau6fv'),
+    _make_pq_key('d6d1b868989bc2459da07dea4f8bafcb661e0f6e688dee5f4beb188ea1cf33d0e90af12a4e6240ab06e2bc8760a14bfc', 'shg1zay90z2jwvfq2kphzhjrkpg2tlnc63vst77p8c9agyjvyhcr453hs5mcr5l'),
+    _make_pq_key('425669019ea4237989cb7fea715481691018cd1bb88afa1aeb0e44472edc90f00833eb9bb11e73093825f20cc2a68648', 'shg1zpqe7hxa3reesjwp97gxv9f5xfqvef3jma6d0kmp5pg9g0vld3fdql7q065'),
+    _make_pq_key('fc0085a5cfdd13595569198fd03cc6a9eaf592635c8907751919d1e6754a1e177fb5cdbc8499ffc80eebb71c22a505d2', 'shg1z076um0yyn8lusrhtkuwz9fg96gge0nyelrsl3ymhuan3fm6rnw4qfxycd0'),
+    _make_pq_key('dd96afbbfb2686016b1bba4c111acc35cca5e6a056899f3b4eed3cad21527df55790ed269b193e62859a58abb8f73690', 'shg1z27gw6f5mrylx9pv6tz4m3aekjzntynm06vv2yehtk8t4ps3lcr7swtffnh'),
+    _make_pq_key('eed7827e66fef0671d6deb502e1f6bc189c577297a3a65cab6d9a44d9b386e32d237ad826525065ab8ef79d3404bf3c7', 'shg1z6gm6mqn9y5r94w8008f5qjlncu5zlqsl23xd6z4kdyywm657vh6qrm8u7m'),
+    _make_pq_key('98fddef38d18a33e93279bcfcf0062df0d8b1b86e3d791e454edff729027ae0b1421a96f11c45cb5dd64a4593e4ce507', 'shg1zzss6jmc3c3wtthty53vnun89quep894ld448dm82tdcf5k966rls3zhkqa'),
+]
+
+
 class TestNode():
     """A class for representing a quicksilver-daemon node under test.
 
@@ -77,7 +128,7 @@ class TestNode():
     To make things easier for the test writer, any unrecognised messages will
     be dispatched to the RPC connection."""
 
-    def __init__(self, i, datadir_path, *, chain, rpchost, timewait, timeout_factor, quicksilverdaemon, quicksilver_cli, coverage_dir, cwd, extra_conf=None, extra_args=None, use_cli=False, start_perf=False, use_valgrind=False, enable_vault=False, v2transport=False):
+    def __init__(self, i, datadir_path, *, chain, rpchost, timewait, timeout_factor, quicksilverdaemon, quicksilver_cli, coverage_dir, cwd, extra_conf=None, extra_args=None, use_cli=False, start_perf=False, use_valgrind=False, enable_vault=False, v2transport=False, pq_activation_args=None):
         """
         Kwargs:
             start_perf (bool): If True, begin profiling the node with `perf` as soon as
@@ -106,6 +157,11 @@ class TestNode():
         # For those callers that need more flexibility, they can just set the args property directly.
         # Note that common args are set in the config file (see initialize_datadir)
         self.extra_args = extra_args
+        # F-726: the -testactivationheight=pqfork@/secpsunset@ arguments the framework adds at every start.
+        # A node whose own extra_args set either one is left alone.
+        self.pq_activation_args = [] if pq_activation_args is None or sets_pq_activation(extra_args or []) else list(pq_activation_args)
+        # The post-quantum fork height of the running node (None: off), known from its arguments at start.
+        self.pq_fork_height = pq_fork_height_from_args(self.pq_activation_args + list(extra_args or []), chain)
         # Configuration for logging is set as command-line args rather than in the quicksilver.conf file.
         # This means that starting a quicksilver-daemon using the temp dir to debug a failed test won't
         # spam debug.log.
@@ -178,10 +234,34 @@ class TestNode():
             AddressKeyPair('SgCgsCFXacU1sXHM2jejNwtU3ebkjpkX5p', 'SBhv46GFH8Ewia6MMXA2vh9C7Gv57QgMFq6anVpyFMxfD6tMbBpe'),
     ]
 
+    PQ_PAYOUT_KEYS = PQ_PAYOUT_KEYS
+
     def get_deterministic_priv_key(self):
         """Return a deterministic priv key in base58, that only depends on the node's index"""
         assert len(self.PRIV_KEYS) == MAX_NODES
         return self.PRIV_KEYS[self.index]
+
+    def get_deterministic_pq_key(self):
+        """Return the deterministic SLH-DSA payout key of this node's index (F-726)"""
+        assert len(self.PQ_PAYOUT_KEYS) == MAX_NODES
+        return self.PQ_PAYOUT_KEYS[self.index]
+
+    def pq_payout_due(self, nblocks=1):
+        """True when the last of the next nblocks blocks is at or past this node's post-quantum fork,
+        so a coinbase must pay a witness v2 address (D8). Earlier blocks of the same call pay it too,
+        which a coinbase may do before the fork."""
+        fork = self.pq_fork_height
+        if fork is None:
+            return False
+        if fork <= 1:
+            return True
+        return self.getblockcount() + nblocks >= fork
+
+    def get_deterministic_payout_address(self, nblocks=1):
+        """The address generate() pays: the node's slhdsa payout key from the fork, its legacy key before it."""
+        if self.pq_payout_due(nblocks):
+            return self.get_deterministic_pq_key().address
+        return self.get_deterministic_priv_key().address
 
     def _node_msg(self, msg: str) -> str:
         """Return a modified msg that identifies this node by its index as a debugging aid."""
@@ -247,7 +327,10 @@ class TestNode():
         if env is not None:
             subp_env.update(env)
 
-        self.process = subprocess.Popen(self.args + extra_args, env=subp_env, stdout=stdout, stderr=stderr, cwd=cwd, **kwargs)
+        # The harness's post-quantum heights, unless these arguments set their own (F-726).
+        pq_args = [] if sets_pq_activation(self.args + extra_args) else self.pq_activation_args
+        self.pq_fork_height = pq_fork_height_from_args(self.args + pq_args + extra_args, self.chain)
+        self.process = subprocess.Popen(self.args + pq_args + extra_args, env=subp_env, stdout=stdout, stderr=stderr, cwd=cwd, **kwargs)
 
         self.running = True
         self.log.debug("quicksilver-daemon started, waiting for RPC to come up")
@@ -342,7 +425,7 @@ class TestNode():
 
     def generate(self, nblocks, maxtries=1000000, **kwargs):
         self.log.debug("TestNode.generate() dispatches `generate` call to `generatetoaddress`")
-        return self.generatetoaddress(nblocks=nblocks, address=self.get_deterministic_priv_key().address, maxtries=maxtries, **kwargs)
+        return self.generatetoaddress(nblocks=nblocks, address=self.get_deterministic_payout_address(nblocks), maxtries=maxtries, **kwargs)
 
     def generateblock(self, *args, called_by_framework, **kwargs):
         assert called_by_framework, "Direct call of this mining RPC is discouraged. Please use one of the self.generate* methods on the test framework, which sync the nodes to avoid intermittent test issues. You may use sync_fun=self.no_op to disable the sync explicitly."
@@ -920,34 +1003,26 @@ class RPCOverloadWrapper():
     def createvault(self, vault_name, disable_private_keys=None, blank=None, passphrase='', avoid_reuse=None, load_on_startup=None):
         return self.__getattr__('createvault')(vault_name, disable_private_keys, blank, passphrase, avoid_reuse, load_on_startup)
 
-    def importprivkey(self, privkey, label=None, rescan=None):
-        desc = descsum_create('combo(' + privkey + ')')
+    def _import_key(self, key, label, rescan):
+        # F-726: combo() is gone; a key's P2PKH and P2WPKH outputs are two descriptors.
         req = [{
-            'desc': desc,
+            'desc': descsum_create(f'{func}({key})'),
             'timestamp': 0 if rescan else 'now',
             'label': label if label else ''
-        }]
-        import_res = self.importdescriptors(req)
-        if not import_res[0]['success']:
-            raise JSONRPCException(import_res[0]['error'])
+        } for func in ('pkh', 'wpkh')]
+        for res in self.importdescriptors(req):
+            if not res['success']:
+                raise JSONRPCException(res['error'])
 
+    def importprivkey(self, privkey, label=None, rescan=None):
+        self._import_key(privkey, label, rescan)
 
     def importpubkey(self, pubkey, label=None, rescan=None):
-        desc = descsum_create('combo(' + pubkey + ')')
-        req = [{
-            'desc': desc,
-            'timestamp': 0 if rescan else 'now',
-            'label': label if label else ''
-        }]
-        import_res = self.importdescriptors(req)
-        if not import_res[0]['success']:
-            raise JSONRPCException(import_res[0]['error'])
+        self._import_key(pubkey, label, rescan)
 
-    def importaddress(self, address, label=None, rescan=None, p2sh=None):
-        is_hex = False
+    def importaddress(self, address, label=None, rescan=None):
         try:
             int(address ,16)
-            is_hex = True
             desc = descsum_create('raw(' + address + ')')
         except Exception:
             desc = descsum_create('addr(' + address + ')')
@@ -956,13 +1031,34 @@ class RPCOverloadWrapper():
             'timestamp': 0 if rescan else 'now',
             'label': label if label else ''
         }]
-        if is_hex and p2sh:
-            reqs.append({
-                'desc': descsum_create('p2sh(raw(' + address + '))'),
-                'timestamp': 0 if rescan else 'now',
-                'label': label if label else ''
-            })
         import_res = self.importdescriptors(reqs)
         for res in import_res:
             if not res['success']:
                 raise JSONRPCException(res['error'])
+
+
+class TestFrameworkTestNode(unittest.TestCase):
+    def test_pq_payout_keys(self):
+        """F-726: each payout key's seed is the documented hash, and the first key's address is its
+        SLH-DSA public key as a witness v2 program (key generation takes about a second each)."""
+        import hashlib
+        from .address import program_to_witness
+        from . import slhdsa
+        self.assertEqual(len(PQ_PAYOUT_KEYS), MAX_NODES)
+        for i, key in enumerate(PQ_PAYOUT_KEYS):
+            self.assertEqual(key.seed48, hashlib.sha384(b"quicksilver test payout key %d" % i).hexdigest())
+            self.assertEqual(key.descriptor, descsum_create(f"slh({key.seed48})"))
+        pk, _ = slhdsa.keygen(bytes.fromhex(PQ_PAYOUT_KEYS[0].seed48))
+        self.assertEqual(program_to_witness(2, pk), PQ_PAYOUT_KEYS[0].address)
+
+    def test_pq_activation_args(self):
+        """F-726: only pqfork@ and secpsunset@ count as a node's own heights; never is the fork off."""
+        self.assertTrue(sets_pq_activation(["-testactivationheight=pqfork@5"]))
+        self.assertTrue(sets_pq_activation(["-testactivationheight=secpsunset@5"]))
+        self.assertFalse(sets_pq_activation(["-txindex"]))
+        self.assertEqual(pq_fork_height_from_args(["-testactivationheight=pqfork@7"], "sandbox"), 7)
+        self.assertIsNone(pq_fork_height_from_args(["-testactivationheight=pqfork@never"], "sandbox"))
+        self.assertEqual(pq_fork_height_from_args([], "sandbox"), 1)
+        self.assertEqual(pq_fork_height_from_args(["-txindex"], "sandbox"), 1)
+        self.assertEqual(pq_fork_height_from_args([], "publictest"), 1)
+        self.assertEqual(pq_fork_height_from_args(["-testactivationheight=pqfork@7"], "main"), 27000)

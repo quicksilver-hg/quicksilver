@@ -295,9 +295,9 @@ class TestQuicksilverCli(QuicksilverTestFramework):
 
         if self.is_specified_vault_compiled():
             self.log.info("Test -getinfo and quicksilver-cli getvaultinfo return expected vault info")
-            # Explicitly set the output type in order to have consistent tx vsize
-            # for vaults (disables the change address type detection algorithm)
-            self.restart_node(0, extra_args=["-addresstype=bech32", "-changetype=bech32"])
+            # Restart without the proxies. (It also set -addresstype/-changetype=bech32 to fix the
+            # tx vsize; a vault past the post-quantum fork has only the slhdsa type, F-726.)
+            self.restart_node(0)
             assert_equal(Decimal(cli_get_info['Balance']), BALANCE)
             assert 'Balances' not in cli_get_info_string
             vault_info = self.nodes[0].getvaultinfo()
@@ -309,7 +309,8 @@ class TestQuicksilverCli(QuicksilverTestFramework):
 
             # Setup to test -getinfo, -generate, and -rpcvault= with multiple vaults.
             vaults = [self.default_vault_name, 'Encrypted', 'secret']
-            amounts = [BALANCE - Decimal(40) + quicksilver_sandbox_subsidy(2), Decimal(9), Decimal(31)]
+            # 0.9 and 3.1 Hg (were 9 and 31): the one mature coinbase pays 5 Hg (Curve I).
+            amounts = [BALANCE - Decimal(4) + quicksilver_sandbox_subsidy(2), Decimal("0.9"), Decimal("3.1")]
             self.nodes[0].createvault(vault_name=vaults[1])
             self.nodes[0].createvault(vault_name=vaults[2])
             w1 = self.nodes[0].get_vault_rpc(vaults[0])

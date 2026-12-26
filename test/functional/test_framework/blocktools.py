@@ -33,13 +33,9 @@ from .script import (
     CScriptOp,
     OP_0,
     OP_RETURN,
-    OP_TRUE,
 )
 from .script_util import (
     key_to_p2pk_script,
-    key_to_p2wpkh_script,
-    keys_to_multisig_script,
-    script_to_p2wsh_script,
 )
 from .util import assert_equal
 
@@ -116,14 +112,27 @@ def quicksilver_sandbox_subsidy_sats(height, pq_fork_height=None):
     return min(ramp, curve_i)
 
 
-def quicksilver_sandbox_subsidy(height):
-    return Decimal(quicksilver_sandbox_subsidy_sats(height)) / COIN
+# F-726: the post-quantum fork height of the running test's chain (None: off). The test framework sets
+# it from pq_activation (or node 0's own pqfork@) at setup; 1 is the framework's default.
+HARNESS_PQ_FORK_HEIGHT = 1
+# The default of the fork arguments below: the harness's fork height. Pass fork=None for the ramp alone.
+HARNESS_FORK = object()
+
+
+def _resolve_fork(fork):
+    return HARNESS_PQ_FORK_HEIGHT if fork is HARNESS_FORK else fork
+
+
+def quicksilver_sandbox_subsidy(height, fork=HARNESS_FORK):
+    """Sandbox block subsidy in Hg at height, on a chain whose post-quantum fork is at fork
+    (default: the running test's chain; None: no fork, the ramp alone)."""
+    return Decimal(quicksilver_sandbox_subsidy_sats(height, pq_fork_height=_resolve_fork(fork))) / COIN
 
 # From BIP141
 WITNESS_COMMITMENT_HEADER = b"\xaa\x21\xa9\xed"
 
-NORMAL_GBT_REQUEST_PARAMS = {"rules": ["segwit"]}
-VERSIONBITS_LAST_OLD_BLOCK_VERSION = 4
+NORMAL_GBT_REQUEST_PARAMS: dict[str, str] = {}
+MIN_BLOCK_VERSION = 4  # lowest version accepted above genesis
 # validation.h: the blocks a pruned node always keeps, one week at 300 s spacing (F-703).
 MIN_BLOCKS_TO_KEEP = 2016
 # Upstream's value, two days at 600 s. Tests whose chain lengths were sized for it grow their
@@ -178,7 +187,7 @@ def create_block(hashprev=None, coinbase=None, ntime=None, *, version=None, tmpl
     block = CBlock()
     if tmpl is None:
         tmpl = {}
-    block.nVersion = version or tmpl.get('version') or VERSIONBITS_LAST_OLD_BLOCK_VERSION
+    block.nVersion = version or tmpl.get('version') or MIN_BLOCK_VERSION
     block.nTime = ntime or tmpl.get('curtime') or int(time.time() + 600)
     block.hashPrevBlock = hashprev or int(tmpl['previousblockhash'], 0x10)
     if tmpl and tmpl.get('bits') is not None:
@@ -234,11 +243,13 @@ def script_BIP34_coinbase_height(height):
     return CScript([CScriptNum(height)])
 
 
-def create_coinbase(height, pubkey=None, *, script_pubkey=None, extra_output_script=None, nValue=None):
+def create_coinbase(height, pubkey=None, *, script_pubkey=None, extra_output_script=None, nValue=None, fork=HARNESS_FORK):
     """Create a coinbase transaction.
 
     If pubkey is passed in, the coinbase output will be a P2PK output;
-    otherwise an anyone-can-spend output.
+    otherwise an OP_RETURN output, which a block may pay on both sides of the
+    post-quantum fork (D8, F-726). Its value is the subsidy at height on a chain
+    whose fork is at fork (default: the running test's chain), unless nValue is given.
 
     If extra_output_script is given, make a 0-value output to that
     script. This is useful to pad block weight/sigops as needed. """
@@ -246,7 +257,7 @@ def create_coinbase(height, pubkey=None, *, script_pubkey=None, extra_output_scr
     coinbase.vin.append(CTxIn(COutPoint(0, 0xffffffff), script_BIP34_coinbase_height(height), SEQUENCE_FINAL))
     coinbaseoutput = CTxOut()
     if nValue is None:
-        coinbaseoutput.nValue = quicksilver_sandbox_subsidy_sats(height)
+        coinbaseoutput.nValue = quicksilver_sandbox_subsidy_sats(height, pq_fork_height=_resolve_fork(fork))
     else:
         coinbaseoutput.nValue = nValue * COIN
     if pubkey is not None:
@@ -254,7 +265,7 @@ def create_coinbase(height, pubkey=None, *, script_pubkey=None, extra_output_scr
     elif script_pubkey is not None:
         coinbaseoutput.scriptPubKey = script_pubkey
     else:
-        coinbaseoutput.scriptPubKey = CScript([OP_TRUE])
+        coinbaseoutput.scriptPubKey = CScript([OP_RETURN])
     coinbase.vout = [coinbaseoutput]
     if extra_output_script is not None:
         coinbaseoutput2 = CTxOut()
@@ -294,24 +305,12 @@ def get_legacy_sigopcount_tx(tx, accurate=True):
         count += CScript(j.scriptSig).GetSigOpCount(accurate)
     return count
 
-def witness_script(use_p2wsh, pubkey):
-    """Create a scriptPubKey for a pay-to-witness TxOut.
-
-    This is either a P2WPKH output for the given pubkey, or a P2WSH output of a
-    1-of-1 multisig for the given pubkey. Returns the hex encoding of the
-    scriptPubKey."""
-    if not use_p2wsh:
-        # P2WPKH instead
-        pkscript = key_to_p2wpkh_script(pubkey)
-    else:
-        # 1-of-1 multisig
-        witness_script = keys_to_multisig_script([pubkey])
-        pkscript = script_to_p2wsh_script(witness_script)
-    return pkscript.hex()
-
 class TestFrameworkBlockTools(unittest.TestCase):
     def test_create_coinbase(self):
         height = 20
         coinbase_tx = create_coinbase(height=height)
         assert_equal(CScriptNum.decode(coinbase_tx.vin[0].scriptSig), height)
-        assert_equal(coinbase_tx.vout[0].nValue, quicksilver_sandbox_subsidy_sats(height))
+        # F-726: by default the harness's chain forks at block 1, so Curve I and an OP_RETURN output.
+        assert_equal(coinbase_tx.vout[0].nValue, quicksilver_sandbox_subsidy_sats(height, pq_fork_height=1))
+        assert_equal(coinbase_tx.vout[0].scriptPubKey, CScript([OP_RETURN]))
+        assert_equal(create_coinbase(height=height, fork=None).vout[0].nValue, quicksilver_sandbox_subsidy_sats(height))

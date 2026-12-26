@@ -21,9 +21,10 @@ For that oracle to see anything, the chain has to exercise the branches of
 BasicFilterElements (src/blockfilter.cpp) that decide set membership:
 
   * a spend whose only trace in the block is the prevout script in undo data,
-  * an output script the filter deliberately skips because it is empty,
-  * an output script the filter deliberately skips because it starts with OP_RETURN,
-  * a bare multisig output, so the vault-owned element is not always P2WPKH.
+  * an output script the filter deliberately skips because it starts with OP_RETURN.
+
+(From block 1 a block takes only witness v2 and OP_RETURN outputs, so the chain can no
+longer carry the empty output script the filter also skips, nor a bare multisig output.)
 
 MUTATION TEST -- this test is worthless unless it fails when the code is broken. Drop the
 block_undo loop from BasicFilterElements and check_undo_data_differential() must fail. If
@@ -31,17 +32,16 @@ it still passes, the seeded chain no longer contains a spend and the oracle has 
 blind.
 """
 from test_framework.address import address_to_scriptpubkey
-from test_framework.descriptors import descsum_create
 from test_framework.script import CScript, OP_RETURN
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.test_node import TestNode
 from test_framework.util import assert_equal
-from test_framework.vault import MiniVault, getnewdestination
-from test_framework.vault_util import get_generate_key, get_multisig
+from test_framework.vault import MiniVault, create_deterministic_address_shg1_slhdsa
 
 
-KEYPOOL_SIZE = 100   # smaller than default size to speed-up test
-NUM_DESCRIPTORS = 7  # number of descriptors (4 default pkh()/wpkh(), not the slh() pair, + 2 added tr() ranged ones + 1 fixed non-ranged one)
+KEYPOOL_SIZE = 100   # smaller than default size to speed-up test; the slh() look-ahead is min(KEYPOOL_SIZE, 20)
+NUM_DESCRIPTORS = 3  # number of descriptors paid (the default slh() pair + 1 fixed non-ranged slh() one); from
+                     # block 1 a block takes only witness v2 and OP_RETURN outputs, so the pkh()/wpkh() pair is not paid
 NUM_BLOCKS = 6       # number of blocks to mine
 
 
@@ -51,8 +51,8 @@ class VaultFastRescanTest(QuicksilverTestFramework):
 
     def set_test_params(self):
         self.num_nodes = 1
-        # -acceptnonstdtxn lets the chain carry the empty and OP_RETURN output scripts
-        # that BasicFilterElements skips; without it they cannot be broadcast at all.
+        # -acceptnonstdtxn let the chain carry the empty and OP_RETURN output scripts
+        # that BasicFilterElements skips (the empty one is refused from block 1 now).
         self.extra_args = [[f'-keypool={KEYPOOL_SIZE}', '-blockfilterindex=1', '-txpownocycle=1',
                             '-acceptnonstdtxn=1']]
 
@@ -68,37 +68,30 @@ class VaultFastRescanTest(QuicksilverTestFramework):
     def seed_undo_data_chain(self, node: TestNode, vault: MiniVault) -> dict:
         """Mine the two blocks the differential guard needs, and return what must be found.
 
-        Block A carries a P2WPKH output and a bare multisig output the watch-only vault
-        owns, next to the two output scripts BasicFilterElements refuses to add to the
-        filter (empty, and OP_RETURN-prefixed).
+        Block A carries a witness v2 output the watch-only vault owns, next to an output
+        script BasicFilterElements refuses to add to the filter (OP_RETURN-prefixed).
 
-        Block B carries a spend of the P2WPKH coin with no change and no output paying
+        Block B carries a spend of the witness v2 coin with no change and no output paying
         anything the vault owns. The only record of the vault in that block is the prevout
         script recovered from undo data, so the block matches the filter through the
         block_undo loop or not at all.
         """
-        key = get_generate_key()
-        multisig = get_multisig(node)
-        wpkh_spk = bytes.fromhex(key.p2wpkh_script)
-        # get_multisig's redeem_script is the bare multisig script itself; paying to it
-        # directly (rather than to its P2SH or P2WSH wrapper) is the bare multisig case.
-        bare_multisig_spk = bytes.fromhex(multisig.redeem_script)
+        key_addr, key_private_desc = create_deterministic_address_shg1_slhdsa("fast_rescan undo key")
+        key_spk = address_to_scriptpubkey(key_addr)
 
-        self.log.info("Block A: vault-owned outputs beside the scripts the filter skips")
-        fund_txid = vault.send_to(from_node=node, scriptPubKey=wpkh_spk, amount=100000)['txid']
-        multisig_txid = vault.send_to(from_node=node, scriptPubKey=bare_multisig_spk, amount=100000)['txid']
-        # Zero-valued: both scripts are unspendable, and sendrawtransaction refuses to
-        # burn value into them (maxburnamount). Value is irrelevant here anyway -- the
-        # filter's skip branches key on the script, not the amount.
-        vault.send_to(from_node=node, scriptPubKey=CScript(), amount=0)
+        self.log.info("Block A: a vault-owned output beside the script the filter skips")
+        fund_txid = vault.send_to(from_node=node, scriptPubKey=key_spk, amount=100000)['txid']
+        # Zero-valued: the script is unspendable, and sendrawtransaction refuses to
+        # burn value into it (maxburnamount). Value is irrelevant here anyway -- the
+        # filter's skip branch keys on the script, not the amount.
         vault.send_to(from_node=node, scriptPubKey=CScript([OP_RETURN, b'quicksilver']), amount=0)
         self.generate(node, 1)
 
-        self.log.info("Block B: spend the P2WPKH coin, leaving nothing but undo data behind")
+        self.log.info("Block B: spend the witness v2 coin, leaving nothing but undo data behind")
         node.createvault(vault_name='undo_spender', blank=True)
         spender = node.get_vault_rpc('undo_spender')
-        spender.importdescriptors([{"desc": descsum_create(f"wpkh({key.privkey})"), "timestamp": 0}])
-        _, _, external_addr = getnewdestination(address_type='bech32')
+        assert spender.importdescriptors([{"desc": key_private_desc, "timestamp": 0}])[0]["success"]
+        external_addr, _ = create_deterministic_address_shg1_slhdsa("fast_rescan external")
         spend_txid = spender.sendall([external_addr])['txid']
         # sendall spends every confirmed UTXO into the one recipient, so on a feeless chain
         # there is no change output. Assert that rather than trust it: the moment this block
@@ -111,15 +104,14 @@ class VaultFastRescanTest(QuicksilverTestFramework):
         self.generate(node, 1)
         node.unloadvault('undo_spender')
 
-        self.log.info(f"  fund={fund_txid} multisig={multisig_txid} spend={spend_txid}")
+        self.log.info(f"  fund={fund_txid} spend={spend_txid}")
         return {
             'descriptors': [
-                {"desc": descsum_create(f"wpkh({key.pubkey})"), "timestamp": 0},
-                {"desc": descsum_create("multi(2,{},{},{})".format(*multisig.pubkeys)), "timestamp": 0},
+                {"desc": node.getdescriptorinfo(key_private_desc)["descriptor"], "timestamp": 0},
             ],
             # The recorded expected value. Comparing the two variants to each other is not
             # enough on its own: a blind spot shared by both paths would compare equal.
-            'expected_txids': {fund_txid, multisig_txid, spend_txid},
+            'expected_txids': {fund_txid, spend_txid},
         }
 
     def import_undo_data_vault(self, node: TestNode, vault_name: str, seeded: dict, variant: str) -> set:
@@ -137,29 +129,21 @@ class VaultFastRescanTest(QuicksilverTestFramework):
         VAULT_BACKUP_FILENAME = node.datadir_path / 'vault.bak'
         node.createvault(vault_name='topup_test')
         w = node.get_vault_rpc('topup_test')
-        # A new vault has no tr() descriptor (D5) and the vault makes none (F-677); import the pair, as a
-        # vault from an earlier release may hold, so the rescan still covers Taproot outputs.
-        qprv = w.gethdkeys(private=True)[0]["qprv"]
-        res = w.importdescriptors([{"desc": descsum_create(f"tr({qprv}/86h/1h/0h/{int(internal)}/*)"), "timestamp": "now",
-                                    "active": True, "internal": internal} for internal in (False, True)])
-        assert all(r["success"] for r in res)
-        fixed_key = get_generate_key()
-        print(w.importdescriptors([{"desc": descsum_create(f"wpkh({fixed_key.privkey})"), "timestamp": "now"}]))
-        descriptors = w.listdescriptors()['descriptors']
-        # The new vault's slh() pair (F-724) has derived no key before the post-quantum fork, which this
-        # chain never reaches, and the vault pays no v2 output before it: leave the pair out.
-        slh_descriptors = [d for d in descriptors if d['desc'].startswith('slh(')]
-        assert_equal(len(slh_descriptors), 2)
-        assert all(d['range'] == [0, -1] for d in slh_descriptors)
-        descriptors = [d for d in descriptors if not d['desc'].startswith('slh(')]
+        fixed_addr, fixed_private_desc = create_deterministic_address_shg1_slhdsa("fast_rescan fixed key")
+        assert w.importdescriptors([{"desc": fixed_private_desc, "timestamp": "now"}])[0]["success"]
+        # Only the slh() descriptors can be paid from block 1 (witness v2 and OP_RETURN outputs only). Their
+        # private form: SLH-DSA keys derive only through hardened steps, so a public slh() range does not expand.
+        descriptors = [d for d in w.listdescriptors(True)['descriptors'] if d['desc'].startswith('slh(')]
         assert_equal(len(descriptors), NUM_DESCRIPTORS)
+        # The new vault's slh() pair (F-724) is live from block 1: its look-ahead is min(KEYPOOL_SIZE, 20)
+        assert_equal(sorted(d['range'] for d in descriptors if 'range' in d), [[0, 19], [0, 19]])
         w.backupvault(VAULT_BACKUP_FILENAME)
 
         self.log.info("Create txs sending to end range address of each descriptor, triggering top-ups")
         for i in range(NUM_BLOCKS):
             self.log.info(f"Block {i+1}/{NUM_BLOCKS}")
-            for desc_info in w.listdescriptors()['descriptors']:
-                if desc_info['desc'].startswith('slh('):
+            for desc_info in w.listdescriptors(True)['descriptors']:
+                if not desc_info['desc'].startswith('slh('):
                     continue
                 if 'range' in desc_info:
                     start_range, end_range = desc_info['range']
@@ -167,8 +151,8 @@ class VaultFastRescanTest(QuicksilverTestFramework):
                     spk = address_to_scriptpubkey(addr)
                     self.log.info(f"-> range [{start_range},{end_range}], last address {addr}")
                 else:
-                    spk = bytes.fromhex(fixed_key.p2wpkh_script)
-                    self.log.info(f"-> fixed non-range descriptor address {fixed_key.p2wpkh_addr}")
+                    spk = address_to_scriptpubkey(fixed_addr)
+                    self.log.info(f"-> fixed non-range descriptor address {fixed_addr}")
                 vault.send_to(from_node=node, scriptPubKey=spk, amount=10000)
             self.generate(node, 1)
 
@@ -181,7 +165,7 @@ class VaultFastRescanTest(QuicksilverTestFramework):
         txids_fast = self.get_vault_txids(node, 'rescan_fast')
 
         self.log.info("Import non-active descriptors with block filter index")
-        node.createvault(vault_name='rescan_fast_nonactive', disable_private_keys=True, blank=True)
+        node.createvault(vault_name='rescan_fast_nonactive', blank=True)
         with node.assert_debug_log(['variant=fast']):
             w = node.get_vault_rpc('rescan_fast_nonactive')
             w.importdescriptors([{"desc": descriptor['desc'], "timestamp": 0} for descriptor in descriptors])
@@ -198,7 +182,7 @@ class VaultFastRescanTest(QuicksilverTestFramework):
         txids_slow = self.get_vault_txids(node, 'rescan_slow')
 
         self.log.info("Import non-active descriptors w/o block filter index")
-        node.createvault(vault_name='rescan_slow_nonactive', disable_private_keys=True, blank=True)
+        node.createvault(vault_name='rescan_slow_nonactive', blank=True)
         with node.assert_debug_log(['variant=slow']):
             w = node.get_vault_rpc('rescan_slow_nonactive')
             w.importdescriptors([{"desc": descriptor['desc'], "timestamp": 0} for descriptor in descriptors])

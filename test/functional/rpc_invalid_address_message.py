@@ -13,9 +13,11 @@ from test_framework.util import (
 )
 
 BECH32_VALID = 'shg1qtmp74ayg7p24uslctssvjm06q5phz4yrq6vjet'
-BECH32_VALID_UNKNOWN_WITNESS = 'shg1p424qdfhtc9'
+# F-726: no longer valid; only v0 key hashes and v2 SLH-DSA keys are witness addresses.
+BECH32_FORMER_UNKNOWN_WITNESS = 'shg1p424qdfhtc9'
+BECH32_VALID_V2 = 'shg1zqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqk73dm0'
 BECH32_VALID_CAPITALS = 'SHG1QPLMTZKC2XHARPPZDLNPAQL78RSHJ68U3H9FD5Y'
-BECH32_VALID_MULTISIG = 'shg1qdg3myrgvzw7ml9q0ejxhlkyxm7vl9r56yzkfgvzclrf4hkpx9yfqjnywl6'
+BECH32_FORMER_MULTISIG = 'shg1qdg3myrgvzw7ml9q0ejxhlkyxm7vl9r56yzkfgvzclrf4hkpx9yfqjnywl6'
 
 # Wrong-HRP fixtures: sandbox decode rejects bcrt/bc prefixes as unsupported encoding.
 BECH32_INVALID_BECH32 = 'bcrt1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqdmchcc'
@@ -35,6 +37,8 @@ BECH32_WRONG_VERSION = 'bcrt1ptmp74ayg7p24uslctssvjm06q5phz4yrxucgnv'
 
 BASE58_VALID = 'Sh7NPWrkYhreRDZh1PpAjJoBJrY2qNNEV2'
 BASE58_INVALID_PREFIX = '2N3oefVeg6stiTb5Kh3ozCSkaqmx91FDbsm'
+# F-726: the sandbox P2SH prefix (125), which is no address any more.
+BASE58_FORMER_SCRIPT_HASH = 'se8ZGSGQFPfxYxmaeDtUMGMPwLhXq7i1ct'
 BASE58_INVALID_CHECKSUM = 'Sh7NPWrkYhreRDZh1PpAjJoBJrY2qNNEV3'
 BASE58_INVALID_LENGTH = '2VKf7XKMrp4bVNVmuRbyCewkP8FhGLP2E54LHDPakr9Sq5mtU2'
 
@@ -75,22 +79,26 @@ class InvalidAddressErrorMessageTest(QuicksilverTestFramework):
         self.check_invalid(BECH32_TOO_LONG, 'Invalid or unsupported Segwit (Bech32) or Base58 encoding.')
         self.check_invalid(BECH32_ONE_ERROR, 'Invalid or unsupported Segwit (Bech32) or Base58 encoding.')
         self.check_invalid(BECH32_TWO_ERRORS, 'Invalid or unsupported Segwit (Bech32) or Base58 encoding.')
-        self.check_invalid(BECH32_ONE_ERROR_CAPITALS, 'Invalid checksum or length of Base58 address (P2PKH or P2SH)')
+        self.check_invalid(BECH32_ONE_ERROR_CAPITALS, 'Invalid checksum or length of Base58 address (P2PKH)')
         self.check_invalid(BECH32_NO_SEPARATOR, 'Invalid or unsupported Segwit (Bech32) or Base58 encoding.')
         self.check_invalid(BECH32_INVALID_CHAR, 'Invalid or unsupported Segwit (Bech32) or Base58 encoding.')
         self.check_invalid(BECH32_MULTISIG_TWO_ERRORS, 'Invalid or unsupported Segwit (Bech32) or Base58 encoding.')
         self.check_invalid(BECH32_WRONG_VERSION, 'Invalid or unsupported Segwit (Bech32) or Base58 encoding.')
 
+        # F-726: these were valid (an unknown witness version, and P2WSH)
+        self.check_invalid(BECH32_FORMER_UNKNOWN_WITNESS, 'Invalid Bech32 address witness version')
+        self.check_invalid(BECH32_FORMER_MULTISIG, 'Invalid Bech32 address program size (32 bytes)')
+
         # Valid Bech32
         self.check_valid(BECH32_VALID)
-        self.check_valid(BECH32_VALID_UNKNOWN_WITNESS)
+        self.check_valid(BECH32_VALID_V2)
         self.check_valid(BECH32_VALID_CAPITALS)
-        self.check_valid(BECH32_VALID_MULTISIG)
 
         # Invalid Base58
         self.check_invalid(BASE58_INVALID_PREFIX, 'Invalid or unsupported Base58-encoded address.')
-        self.check_invalid(BASE58_INVALID_CHECKSUM, 'Invalid checksum or length of Base58 address (P2PKH or P2SH)')
-        self.check_invalid(BASE58_INVALID_LENGTH, 'Invalid checksum or length of Base58 address (P2PKH or P2SH)')
+        self.check_invalid(BASE58_FORMER_SCRIPT_HASH, 'Invalid or unsupported Base58-encoded address.')
+        self.check_invalid(BASE58_INVALID_CHECKSUM, 'Invalid checksum or length of Base58 address (P2PKH)')
+        self.check_invalid(BASE58_INVALID_LENGTH, 'Invalid checksum or length of Base58 address (P2PKH)')
 
         # Valid Base58
         self.check_valid(BASE58_VALID)
@@ -113,7 +121,7 @@ class InvalidAddressErrorMessageTest(QuicksilverTestFramework):
         assert_raises_rpc_error(-5, "Invalid or unsupported Segwit (Bech32) or Base58 encoding.", node.getaddressinfo, BECH32_INVALID_PREFIX)
         assert_raises_rpc_error(-5, "Invalid or unsupported Base58-encoded address.", node.getaddressinfo, BASE58_INVALID_PREFIX)
         assert_raises_rpc_error(-5, "Invalid or unsupported Segwit (Bech32) or Base58 encoding.", node.getaddressinfo, INVALID_ADDRESS)
-        assert "isscript" not in node.getaddressinfo(BECH32_VALID_UNKNOWN_WITNESS)
+        assert "isscript" not in node.getaddressinfo(BECH32_VALID_V2)
 
     def run_test(self):
         self.test_validateaddress()

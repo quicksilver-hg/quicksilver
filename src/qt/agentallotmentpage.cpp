@@ -610,11 +610,6 @@ void AgentAllotmentPage::updateRecordedSetups()
             funding_state->setProperty("class", QStringLiteral("launchCapabilityState"));
             row_layout->addWidget(funding_state);
 
-            // F-724 (D7): an allotment made for the removed co-sign flow (tr(V,multi_a(2,A,C))) still
-            // loads. It is neither funded nor handed over again; its coins come back by a coin-control send.
-            const bool retired{!record.funding_descriptor.starts_with("slh(")};
-            const QString retired_text{tr("This allotment was made for the co-sign flow, which is gone. Take its coins back with a coin-control send.")};
-
             const QString funding_text = funding_available <= 0 ? tr("%1 awaits funding up to %2.")
                                                                       .arg(QString::fromStdString(record.label), formatted_limit) :
                                          funding_confirmed ? tr("%1 has confirmed funding at its reserved address.")
@@ -629,9 +624,8 @@ void AgentAllotmentPage::updateRecordedSetups()
             auto* fund_button = new QPushButton(funding_confirmed ? tr("Funding complete") : (funding_available > 0 ? tr("Fund remaining") : tr("Fund setup")), row);
             fund_button->setObjectName(QStringLiteral("agentAllotmentFundSetupButton"));
             fund_button->setProperty("class", QStringLiteral("benchQuiet"));
-            fund_button->setEnabled(!funding_confirmed && !retired);
-            fund_button->setToolTip(retired ? retired_text :
-                                    funding_confirmed ? tr("This setup's reserved address has at least the requested funding amount.") :
+            fund_button->setEnabled(!funding_confirmed);
+            fund_button->setToolTip(funding_confirmed ? tr("This setup's reserved address has at least the requested funding amount.") :
                                                         tr("Prefills the transfer screen with this setup's reserved vault funding address and remaining requested funding amount."));
             row_layout->addWidget(fund_button);
 
@@ -650,8 +644,7 @@ void AgentAllotmentPage::updateRecordedSetups()
             handoff_layout->setContentsMargins(0, 0, 0, 0);
             handoff_layout->setSpacing(10);
 
-            const QString handoff_text = retired ? retired_text :
-                                         funding_confirmed ? tr("Copy the agent's bundle for this funded setup. The bundle includes the policy request, the agent's key, and current spendable outputs.") : tr("Policy request export becomes available after the reserved address has the requested funding.");
+            const QString handoff_text = funding_confirmed ? tr("Copy the agent's bundle for this funded setup. The bundle includes the policy request, the agent's key, and current spendable outputs.") : tr("Policy request export becomes available after the reserved address has the requested funding.");
             auto* handoff_label = MakeMutedLabel(handoff_text, handoff_row);
             handoff_label->setObjectName(QStringLiteral("agentAllotmentPolicyHandoffLabel"));
             handoff_layout->addWidget(handoff_label, 1);
@@ -659,18 +652,15 @@ void AgentAllotmentPage::updateRecordedSetups()
             auto* copy_policy_button = new QPushButton(tr("Copy agent bundle"), handoff_row);
             copy_policy_button->setObjectName(QStringLiteral("agentAllotmentCopyPolicyButton"));
             copy_policy_button->setProperty("class", QStringLiteral("benchQuiet"));
-            copy_policy_button->setEnabled(funding_confirmed && !retired);
-            copy_policy_button->setToolTip(retired ? retired_text :
-                                           funding_confirmed ? tr("Copies a JSON policy, agent key, and funding-output bundle.") : tr("Fund this setup before copying a policy request."));
+            copy_policy_button->setEnabled(funding_confirmed);
+            copy_policy_button->setToolTip(funding_confirmed ? tr("Copies a JSON policy, agent key, and funding-output bundle.") : tr("Fund this setup before copying a policy request."));
             handoff_layout->addWidget(copy_policy_button);
 
             auto* save_receipts_button = new QPushButton(tr("Save receipts"), handoff_row);
             save_receipts_button->setObjectName(QStringLiteral("agentAllotmentSaveFundingReceiptsButton"));
             save_receipts_button->setProperty("class", QStringLiteral("benchQuiet"));
-            // Saving receipts exports the bundle, which the vault refuses for a retired allotment.
-            save_receipts_button->setEnabled(funding_confirmed && !retired);
-            save_receipts_button->setToolTip(retired ? retired_text :
-                                             funding_confirmed ? tr("Writes this setup's current spendable funding outputs into the local quicksilver-agent receipt inbox.") : tr("Fund this setup before saving funding receipts."));
+            save_receipts_button->setEnabled(funding_confirmed);
+            save_receipts_button->setToolTip(funding_confirmed ? tr("Writes this setup's current spendable funding outputs into the local quicksilver-agent receipt inbox.") : tr("Fund this setup before saving funding receipts."));
             handoff_layout->addWidget(save_receipts_button);
 
             auto* copy_recovery_button = new QPushButton(tr("Copy recovery import"), handoff_row);

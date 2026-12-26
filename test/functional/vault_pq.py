@@ -7,29 +7,30 @@
 -testactivationheight=pqfork@N starts the witness v2 rules with block N, and
 -testactivationheight=secpsunset@M stops secp256k1 signatures from block M.
 
-- Before N the default address is bech32 and the vault makes no v2 output.
-- From N the default address and change type are slhdsa; the vault receives to,
-  spends from and sends change to v2 addresses, and its coinbase payouts are v2.
-- From N slhdsa is the only type (D8): other address types, payments to them and
-  -addresstype/-changetype of another type are refused or ignored. A P2WPKH coin
-  still moves into a v2 address until M: that is the migration path. A data
-  (OP_RETURN) output stays allowed.
-- From M only v2 coins can move: a spend of a P2WPKH or P2PKH coin is refused
-  with a clear error.
-- A vault restored from its seed (its pkh()/wpkh() descriptors) derives the same
-  v2 keys and finds the v2 coins again.
+- The vault makes only slhdsa addresses and change, at every height (D8, F-726). Its
+  secp256k1 coin here is a P2WPKH key imported with importdescriptors, paid by
+  coinbase before N.
+- From N the vault receives to, spends from and sends change to v2 addresses, and
+  its coinbase payouts are v2. Other address types and payments to them are refused.
+  A data (OP_RETURN) output stays allowed.
+- Only v2 coins can move, at every height (D8, F-726): a secp256k1 coin is listed
+  with spendable=false, is in no balance, is never selected, and a hand-picked one is
+  refused. The case is checked between N and M and again after M.
+- A vault restored from its seed as an earlier release backed it up (pkh()/wpkh()
+  descriptors) derives the same v2 keys and finds the v2 coins again.
 """
 
 from decimal import Decimal
 
-from test_framework.address import program_to_witness
-from test_framework import slhdsa
+from test_framework.descriptors import descsum_create
+from test_framework.authproxy import JSONRPCException
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.util import (
     assert_equal,
     assert_greater_than,
     assert_raises_rpc_error,
 )
+from test_framework.vault_util import generate_keypair
 
 PQ_FORK = 150
 SECP_SUNSET = 240
@@ -99,29 +100,71 @@ class VaultPQTest(QuicksilverTestFramework):
 
     # --- test ---
 
+    def check_dead_secp_coin(self, w, secp_addr, dest):
+        """Review Focus 5: a secp256k1 coin is listed with spendable=false, is in no balance,
+        and neither a hand-picked spend, sendall nor sendtoaddress spends it."""
+        node = self.nodes[0]
+        listed = w.listunspent(0, 9999999, [], True, {"include_immature_coinbase": True})
+        secp = [u for u in listed if u["address"] == secp_addr]
+        assert_greater_than(len(secp), 0)
+        assert all(u["spendable"] is False for u in secp)
+        assert all(u["spendable"] is True for u in listed if self.is_v2(w, u["address"]))
+        secp_outpoints = sorted((u["txid"], u["vout"]) for u in secp)
+        # Balances: the v2 coins only, mature and immature (the Qt balances read the same figures).
+        mature_v2 = sum(u["amount"] for u in w.listunspent(0) if u["spendable"])
+        immature_v2 = sum(u["amount"] for u in listed if u["spendable"]) - mature_v2
+        assert_greater_than(immature_v2, 0)
+        mine = w.getbalances()["mine"]
+        assert_equal(mine["trusted"], mature_v2)
+        assert_equal(mine["immature"], immature_v2)
+        assert_equal(mine["untrusted_pending"], 0)
+        assert_equal(w.getbalance(), mature_v2)
+        # A hand-picked secp coin is refused with D8.
+        one = secp[0]
+        only_slhdsa_coins = "This input is a secp256k1 coin, which cannot be spent: only slhdsa coins can be spent."
+        assert_raises_rpc_error(-4, only_slhdsa_coins, w.send, outputs=[{dest: 1}],
+                                options={"inputs": [{"txid": one["txid"], "vout": one["vout"]}], "add_inputs": False})
+        assert_raises_rpc_error(-6, only_slhdsa_coins, w.sendall, recipients=[dest], inputs=[{"txid": one["txid"], "vout": one["vout"]}])
+        # More than the v2 coins hold is a plain shortfall: the secp coins are not counted at all.
+        try:
+            w.sendtoaddress(dest, mature_v2 + 1)
+            raise AssertionError("sendtoaddress above the v2 balance succeeded")
+        except JSONRPCException as e:
+            assert_equal(e.error["code"], -6)
+            assert_equal(e.error["message"], "Insufficient funds")
+        # sendall (to the vault itself, so later steps keep their coins) and sendtoaddress select v2 coins only.
+        res = w.sendall(recipients=[w.getnewaddress()])
+        assert res["complete"]
+        assert all(len(vin["txinwitness"]) == 1 and len(bytes.fromhex(vin["txinwitness"][0])) == SLHDSA_SIG_SIZE for vin in self.decoded(res["txid"])["vin"])
+        self.generatetoaddress(node, 1, w.getnewaddress())
+        txid = w.sendtoaddress(dest, 1)
+        assert all(len(vin["txinwitness"]) == 1 and len(bytes.fromhex(vin["txinwitness"][0])) == SLHDSA_SIG_SIZE for vin in self.decoded(txid)["vin"])
+        self.generatetoaddress(node, 1, w.getnewaddress())
+        still = sorted((u["txid"], u["vout"]) for u in w.listunspent(0, 9999999, [], True, {"include_immature_coinbase": True}) if u["address"] == secp_addr)
+        assert_equal(still, secp_outpoints)
+
     def run_test(self):
         node = self.nodes[0]
         w = node.get_vault_rpc(self.default_vault_name)
 
-        self.log.info("Before the fork: bech32 by default, no v2 outputs")
-        miner_addr = w.getnewaddress()
-        assert miner_addr.startswith("shg1q"), miner_addr
+        self.log.info("Before the fork: an imported P2WPKH key is paid by coinbase")
+        wif, _ = generate_keypair(wif=True)
+        secp_desc = descsum_create(f"wpkh({wif})")
+        assert all(r["success"] for r in w.importdescriptors([{"desc": secp_desc, "timestamp": "now"}]))
+        miner_addr = node.deriveaddresses(secp_desc)[0]
         assert_equal(w.getaddressinfo(miner_addr)["witness_version"], 0)
-        assert w.getrawchangeaddress().startswith("shg1q")
-        self.mine_to_tip(120, miner_addr)
-        assert_equal(self.coinbase_type(120), "witness_v0_keyhash")
-        assert_raises_rpc_error(-12, f"slhdsa addresses cannot be used before the post-quantum fork height ({PQ_FORK})",
-                                w.getnewaddress, "", "slhdsa")
-        assert_raises_rpc_error(-12, "post-quantum fork height", w.getrawchangeaddress, "slhdsa")
-        # A v2 address from elsewhere is refused as a recipient: anyone could take the coins before the fork.
-        pk, _ = slhdsa.keygen(bytes(range(48)))
-        foreign_v2 = program_to_witness(2, pk)
-        assert_raises_rpc_error(None, "post-quantum fork height", w.sendtoaddress, foreign_v2, 1)
-        assert_raises_rpc_error(None, "post-quantum fork height", w.sendall, [foreign_v2])
-        assert_raises_rpc_error(None, "post-quantum fork height", w.send, outputs=[{miner_addr: 1}], options={"change_type": "slhdsa"})
+        assert w.getaddressinfo(miner_addr)["ismine"]
+        self.mine_to_tip(20, miner_addr)
+        assert_equal(self.coinbase_type(20), "witness_v0_keyhash")
+        # The vault's spendable coins are witness v2 from the start: no secp256k1 coin can be spent,
+        # at any height (D8, F-726), so none moves into a v2 address.
+        # Forty coinbases are enough, and few enough that sendall below fits one transaction.
+        first_v2 = w.getnewaddress()
+        self.mine_to_tip(60, first_v2)
+        assert_equal(self.coinbase_type(60), "witness_v2_slhdsa")
+        self.mine_to_tip(PQ_FORK - 1, miner_addr)
 
         self.log.info("From the fork: slhdsa by default for addresses, change and the coinbase")
-        self.mine_to_tip(PQ_FORK - 1, miner_addr)
         v2_addrs = [w.getnewaddress() for _ in range(3)]
         for address in v2_addrs:
             assert address.startswith("shg1z"), address
@@ -129,14 +172,17 @@ class VaultPQTest(QuicksilverTestFramework):
             info = w.getaddressinfo(address)
             assert info["ismine"] and info["solvable"] and not info["ischange"]
             assert_equal(info["pubkey"], info["witness_program"])
-        assert_equal(w.getaddressinfo(v2_addrs[0])["hdkeypath"], "m/360h/1h/0h/0h/0h")
+        assert_equal(w.getaddressinfo(first_v2)["hdkeypath"], "m/360h/1h/0h/0h/0h")
         assert self.is_v2(w, w.getrawchangeaddress())
-        # D8: no other type from the fork, whether asked for by name or set at startup.
+        # D8: no other type, asked for by name.
         only_slhdsa = "Error: Only slhdsa addresses are accepted."
         assert_raises_rpc_error(-12, only_slhdsa, w.getnewaddress, "", "bech32")
         assert_raises_rpc_error(-12, only_slhdsa, w.getnewaddress, "", "base58")
         assert_raises_rpc_error(-12, only_slhdsa, w.getrawchangeaddress, "bech32")
         assert_raises_rpc_error(-5, only_slhdsa, w.createvaultdescriptor, "bech32m")
+        # The secp256k1 migration RPCs are removed (F-726): no secp coin can be spent.
+        assert_raises_rpc_error(-32601, "Method not found", w.migrationplan)
+        assert_raises_rpc_error(-32601, "Method not found", w.migrateaddress, miner_addr)
 
         self.log.info("Receive to v2 (with v2 change)")
         receive_txids = [w.sendtoaddress(a, amount) for a, amount in zip(v2_addrs, [10, 5, 5])]
@@ -207,62 +253,35 @@ class VaultPQTest(QuicksilverTestFramework):
         self.generatetoaddress(node, 1, w.getnewaddress())
         assert_equal(w2.getreceivedbyaddress(dest2), c0["amount"] + c1["amount"])
 
-        self.log.info("Between the fork and the sunset a P2WPKH coin moves into a v2 address (the migration)")
-        secp_coin = next(u for u in w.listunspent() if u["address"] == miner_addr)
-        res = w.send(outputs=[{dest: 2}], options={"inputs": [{"txid": secp_coin["txid"], "vout": secp_coin["vout"]}], "add_inputs": False})
-        assert res["complete"]
-        tx = self.decoded(res["txid"])
-        assert_equal(len(tx["vin"]), 1)
-        assert all(self.is_v2(w, v["output_script"]["address"]) or self.is_v2(w2, v["output_script"]["address"]) for v in tx["vout"])
-        assert_equal(len(self.change_addresses(w, res["txid"])), 1)
-        self.generatetoaddress(node, 1, w.getnewaddress())
-        assert_equal(w.gettransaction(res["txid"])["confirmations"], 1)
-        assert_equal(w2.getreceivedbyaddress(dest), Decimal(14))
-
-        self.log.info("-addresstype and -changetype of another type are ignored from the fork, with one warning")
-        self.restart_node(0, extra_args=self.extra_args[0] + ["-addresstype=bech32", "-changetype=bech32"])
-        w = node.get_vault_rpc(self.default_vault_name)
-        with node.assert_debug_log(["Warning: -addresstype=bech32 is ignored: only slhdsa addresses are used."]):
-            assert self.is_v2(w, w.getnewaddress())
-        with node.assert_debug_log(["Warning: -changetype=bech32 is ignored: change is always slhdsa."]):
-            assert self.is_v2(w, w.getrawchangeaddress())
-        with node.assert_debug_log(expected_msgs=[], unexpected_msgs=["type=bech32 is ignored"]):
-            assert self.is_v2(w, w.getnewaddress())
-            # An amount no single coin matches, so the spend has change.
-            txid = w.sendtoaddress(dest, Decimal("3.21"))
-        change = self.change_addresses(w, txid)
-        assert_equal(len(change), 1)
-        assert self.is_v2(w, change[0])
-        self.restart_node(0)
-        w = node.get_vault_rpc(self.default_vault_name)
-        w2 = node.get_vault_rpc("recv")
+        self.log.info("dead_secp_coin: between the fork and the sunset a secp256k1 coin is already dead (D8, no height test)")
+        self.check_dead_secp_coin(w, miner_addr, dest)
 
         self.log.info("After the sunset only v2 coins move")
         self.mine_to_tip(SECP_SUNSET - 1, w.getnewaddress())
         assert_equal(self.coinbase_type(SECP_SUNSET - 1), "witness_v2_slhdsa")
-        secp_coin = next(u for u in w.listunspent() if u["address"] == miner_addr)
-        assert_raises_rpc_error(-4, "Insufficient funds: only slhdsa coins can be spent.",
-                                w.send, outputs=[{dest: 1}],
-                                options={"inputs": [{"txid": secp_coin["txid"], "vout": secp_coin["vout"]}], "add_inputs": False})
-        assert_raises_rpc_error(-6, "Insufficient funds: only slhdsa coins can be spent.", w.sendall, recipients=[dest], inputs=[{"txid": secp_coin["txid"], "vout": secp_coin["vout"]}])
+        self.check_dead_secp_coin(w, miner_addr, dest)
         # Automatic selection uses the v2 coins only.
         v2_balance = sum(u["amount"] for u in w.listunspent() if self.is_v2(w, u["address"]))
         assert_greater_than(v2_balance, 5)
         txid = w.sendtoaddress(dest, 5)
         tx = self.decoded(txid)
         assert all(len(vin["txinwitness"]) == 1 and len(bytes.fromhex(vin["txinwitness"][0])) == SLHDSA_SIG_SIZE for vin in tx["vin"])
-        # Asking for more than the v2 coins hold names the sunset.
-        assert_raises_rpc_error(-6, "Insufficient funds: only slhdsa coins can be spent.", w.sendtoaddress, dest, v2_balance + 1)
         self.generatetoaddress(node, 1, w.getnewaddress())
         assert_equal(w.gettransaction(txid)["confirmations"], 1)
         assert_equal(self.coinbase_type(SECP_SUNSET), "witness_v2_slhdsa")
 
         self.log.info("A vault restored from its seed finds its v2 coins")
+        # sendall above gathered the v2 coins into one: pay the vault a few more, so the restore has several to find.
+        assert w.send(outputs=[{w.getnewaddress(): amount} for amount in (1, 2, 3)])["complete"]
+        self.generatetoaddress(node, 1, w.getnewaddress())
         v2_utxos = sorted((u["txid"], u["vout"], u["amount"]) for u in w.listunspent() if self.is_v2(w, u["address"]))
         assert_greater_than(len(v2_utxos), 2)
-        seed_descs = [d for d in w.listdescriptors(True)["descriptors"]
-                      if d["active"] and (d["desc"].startswith("pkh(") or d["desc"].startswith("wpkh("))]
-        assert_equal(len(seed_descs), 4)
+        # A new vault holds slh() descriptors only. An earlier release backed up the same seed as
+        # pkh() and wpkh() descriptors: build those from the master key in the slh() descriptor.
+        slh_receive = next(d["desc"] for d in w.listdescriptors(True)["descriptors"] if d["desc"].startswith("slh(") and not d["internal"])
+        master = slh_receive[len("slh("):slh_receive.index("/")]
+        seed_descs = [{"desc": descsum_create(f"{f}({master}/{purpose}h/1h/0h/{int(internal)}/*)"), "internal": internal}
+                      for f, purpose in (("pkh", 44), ("wpkh", 84)) for internal in (False, True)]
         node.createvault(vault_name="restored", blank=True)
         restored = node.get_vault_rpc("restored")
         result = restored.importdescriptors([{"desc": d["desc"], "active": True, "internal": d["internal"], "timestamp": "now"} for d in seed_descs])

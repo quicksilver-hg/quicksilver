@@ -19,7 +19,7 @@ See doc/design/vault-backup.md.
 import os
 
 from test_framework.test_framework import QuicksilverTestFramework
-from test_framework.txpow import prove_raw_tx_pow
+from test_framework.txpow import prove_then_sign
 from test_framework.util import (
     assert_equal,
     assert_greater_than,
@@ -86,8 +86,8 @@ class VaultArchiveTest(QuicksilverTestFramework):
         inputs = [{"txid": vin["txid"], "vout": vin["vout"]} for vin in original["vin"]]
         amount = sum(node.gettxout(vin["txid"], vin["vout"])["value"] for vin in inputs)
         raw = source.createrawtransaction(inputs, [{source.getnewaddress(): amount}])
-        signed = source.signrawtransactionwithvault(raw)["hex"]
-        competing_txid = node.sendrawtransaction(prove_raw_tx_pow(signed, node))
+        signed = prove_then_sign(source, raw, node=node)["hex"]
+        competing_txid = node.sendrawtransaction(signed)
         self.generate(node, 1)
         assert any(row["abandoned"] for row in source.gettransaction(abandoned_txid)["details"])
         assert_equal(source.gettransaction(pending_txid)["confirmations"], 0)

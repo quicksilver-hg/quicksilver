@@ -527,9 +527,9 @@ interfaces::MiningStatus BuildMiningStatus(const MiningService& svc, ChainstateM
 
 bool MiningService::PayoutRefusedForNextBlock(const CScript& payout_script) const
 {
-    if (IsAllowedOutputFromPQFork(payout_script)) return false;
-    const int next_height{WITH_LOCK(::cs_main, return m_chainman.ActiveChain().Height()) + 1};
-    return next_height >= m_chainman.GetConsensus().nPQForkHeight;
+    // D5: the payout is always an slhdsa address (and a block from the post-quantum fork height may
+    // create only witness v2 and OP_RETURN outputs, D8).
+    return !IsAllowedOutputFromPQFork(payout_script);
 }
 
 static util::Error SecpPayoutRefusal()

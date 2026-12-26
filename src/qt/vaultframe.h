@@ -191,9 +191,7 @@ public Q_SLOTS:
     /** Apply the global balance privacy mode to launch-surface summaries */
     void setPrivacy(bool privacy);
 
-    /** Show Sign/Verify Message dialog and switch to sign message tab */
-    void gotoSignMessageTab(QString addr = "");
-    /** Show Sign/Verify Message dialog and switch to verify message tab */
+    /** Show the Verify Message dialog */
     void gotoVerifyMessageTab(QString addr = "");
 
     /** Load Partially Signed Quicksilver Transaction */

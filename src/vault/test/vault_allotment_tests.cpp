@@ -7,6 +7,8 @@
 // allotments still load.
 
 #include <addresstype.h>
+#include <bech32.h>
+#include <hash.h>
 #include <agent/allotmentspend.h>
 #include <chainparams.h>
 #include <coins.h>
@@ -19,7 +21,9 @@
 #include <script/interpreter.h>
 #include <script/sign.h>
 #include <streams.h>
+#include <test/util/logging.h>
 #include <test/util/setup_common.h>
+#include <tinyformat.h>
 #include <util/strencodings.h>
 #include <vault/scriptpubkeyman.h>
 #include <vault/test/util.h>
@@ -97,7 +101,7 @@ void CheckVaultSignsAllotmentSpend(const CVault& vault, const AgentAllotmentReco
     PrecomputedTransactionData txdata;
     txdata.Init(tx, std::vector<CTxOut>{coins.at(prevout).out});
     ScriptError serror;
-    BOOST_CHECK(VerifyScript(tx.vin[0].scriptSig, script, &tx.vin[0].scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_PQ,
+    BOOST_CHECK(VerifyScript(tx.vin[0].scriptSig, script, &tx.vin[0].scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS,
                              MutableTransactionSignatureChecker{&tx, 0, COIN, txdata, MissingDataBehavior::FAIL}, &serror));
     BOOST_CHECK_EQUAL(serror, SCRIPT_ERR_OK);
 }
@@ -105,20 +109,6 @@ void CheckVaultSignsAllotmentSpend(const CVault& vault, const AgentAllotmentReco
 } // namespace
 
 BOOST_FIXTURE_TEST_SUITE(vault_allotment_tests, AllotmentSetup)
-
-BOOST_AUTO_TEST_CASE(allotment_refused_before_fork)
-{
-    CVault vault(m_node.chain.get(), "", CreateMockableVaultDatabase());
-    MakeDescriptorVault(vault);
-    SetNextHeight(vault, FORK_HEIGHT - 1);
-    const auto refused{vault.RecordAgentAllotmentSetup("early", COIN, 0)};
-    BOOST_REQUIRE(!refused);
-    BOOST_CHECK_EQUAL(util::ErrorString(refused).original, "Agent allotments cannot be created before the post-quantum fork height (10).");
-    BOOST_CHECK(vault.ListAgentAllotmentRecords().empty());
-
-    SetNextHeight(vault, FORK_HEIGHT);
-    BOOST_CHECK(vault.RecordAgentAllotmentSetup("at fork", COIN, 0));
-}
 
 BOOST_AUTO_TEST_CASE(allotment_is_slh_with_a_fresh_key_the_vault_keeps)
 {
@@ -209,7 +199,21 @@ BOOST_AUTO_TEST_CASE(agent_signs_a_v2_spend_alone)
     auto context{agent::ImportAllotmentBundle(bundle->bundle_json, Params().GetChainTypeString(), Params().GenesisBlock().GetHash().ToString())};
     BOOST_REQUIRE_MESSAGE(context, util::ErrorString(context).original);
     const COutPoint prevout{Txid::FromUint256(uint256::ONE), 1};
-    const CTxDestination destination{WitnessV0KeyHash{GenerateRandomKey().GetPubKey()}};
+    // D4: the agent pays only slhdsa addresses, whatever the height, anchor or none (F-726).
+    const CTxDestination secp_destination{WitnessV0KeyHash{GenerateRandomKey().GetPubKey()}};
+    const auto refused{agent::CreateSignedAllotmentSpend(*context,
+                                                         agent::AllotmentSpendRequest{
+                                                             .prevout = prevout,
+                                                             .prevout_value = COIN,
+                                                             .destination = secp_destination,
+                                                             .spend_amount = COIN / 4,
+                                                             .spent_today = 0,
+                                                             .prove = false,
+                                                         },
+                                                         Params().GetConsensus())};
+    BOOST_REQUIRE(!refused);
+    BOOST_CHECK_EQUAL(util::ErrorString(refused).original, strprintf("Only slhdsa addresses are accepted. %s is not one.", EncodeDestination(secp_destination)));
+    const CTxDestination destination{WitnessV2SLHDSA{uint256::ONE}};
     auto spend{agent::CreateSignedAllotmentSpend(*context,
                                                  agent::AllotmentSpendRequest{
                                                      .prevout = prevout,
@@ -233,7 +237,7 @@ BOOST_AUTO_TEST_CASE(agent_signs_a_v2_spend_alone)
     PrecomputedTransactionData txdata;
     txdata.Init(tx, std::vector<CTxOut>{CTxOut{COIN, funding_script}});
     ScriptError serror;
-    BOOST_CHECK(VerifyScript(tx.vin[0].scriptSig, funding_script, &tx.vin[0].scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_PQ,
+    BOOST_CHECK(VerifyScript(tx.vin[0].scriptSig, funding_script, &tx.vin[0].scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS,
                              TransactionSignatureChecker{&tx, 0, COIN, txdata, MissingDataBehavior::FAIL}, &serror));
     BOOST_CHECK_EQUAL(serror, SCRIPT_ERR_OK);
 
@@ -273,49 +277,88 @@ BOOST_AUTO_TEST_CASE(output_paid_to_allotment_is_locked_on_arrival)
     BOOST_CHECK(vault.IsLockedCoin(COutPoint{ptx->GetHash(), 1}));
 }
 
-BOOST_AUTO_TEST_CASE(old_cosign_allotment_still_loads)
+BOOST_AUTO_TEST_CASE(non_slh_allotment_dropped_on_load)
 {
     CVault vault(m_node.chain.get(), "", CreateMockableVaultDatabase());
     vault.m_keypool_size = 2;
     MakeDescriptorVault(vault);
     SetNextHeight(vault, FORK_HEIGHT);
+    const auto kept{vault.RecordAgentAllotmentSetup("current", COIN, 0)};
+    BOOST_REQUIRE(kept);
 
-    // What an earlier version wrote: tr(V,multi_a(2,A,C)) with all three keys, and its record.
-    const std::string desc_str{"tr(" + EncodeSecret(GenerateRandomKey()) + ",multi_a(2," + EncodeSecret(GenerateRandomKey()) + "," + EncodeSecret(GenerateRandomKey()) + "))"};
-    FlatSigningProvider keys;
-    std::string error;
-    auto parsed{Parse(desc_str, keys, error, /*require_checksum=*/false)};
-    BOOST_REQUIRE_EQUAL(parsed.size(), 1U);
-    std::vector<CScript> scripts;
-    FlatSigningProvider out;
-    BOOST_REQUIRE(parsed[0]->Expand(0, keys, scripts, out));
-    CTxDestination dest;
-    BOOST_REQUIRE(ExtractDestination(scripts.at(0), dest));
-    AgentAllotmentRecord record;
-    record.id = "agent-1";
-    record.label = "old";
-    record.funding_limit = COIN;
-    record.funding_address = EncodeDestination(dest);
-    record.funding_descriptor = parsed[0]->ToString();
+    // What an earlier version wrote for the removed co-sign flow: tr(V,multi_a(2,A,C)), and its
+    // record. F-726: this build has no tr() (and no P2TR address), so both are written as text.
+    const auto xonly{[] { return HexStr(Span{GenerateRandomKey().GetPubKey()}.subspan(1, 32)); }};
+    const std::string body{"tr(" + xonly() + ",multi_a(2," + xonly() + "," + xonly() + "))"};
+    const std::string desc_text{body + "#" + GetDescriptorChecksum(body)};
+    const uint256 desc_id{Hash(desc_text)};
+    std::vector<unsigned char> program_5bit{1};
+    const std::vector<unsigned char> program(32, 0x11);
+    ConvertBits<8, 5, true>([&](unsigned char c) { program_5bit.push_back(c); }, program.begin(), program.end());
+    AgentAllotmentRecord old;
+    old.id = "agent-7";
+    old.label = "old";
+    old.funding_limit = COIN;
+    old.funding_address = bech32::Encode(bech32::Encoding::BECH32M, Params().Bech32HRP(), program_5bit);
+    old.funding_descriptor = desc_text;
     {
         LOCK(vault.cs_vault);
-        VaultDescriptor w_desc{std::move(parsed[0]), /*creation_time=*/0, /*range_start=*/0, /*range_end=*/0, /*next_index=*/0};
-        BOOST_REQUIRE(vault.AddVaultDescriptor(w_desc, keys, "agent:old", /*internal=*/false));
-        BOOST_REQUIRE(VaultBatch{vault.GetDatabase()}.WriteAgentAllotmentRecords({record}));
+        auto batch{GetMockableDatabase(vault).MakeBatch()};
+        BOOST_REQUIRE(batch->Write(std::make_pair(DBKeys::VAULTDESCRIPTOR, desc_id),
+                                   std::make_pair(desc_text, std::make_pair(uint64_t{0}, std::make_pair(int32_t{0}, std::make_pair(int32_t{0}, int32_t{0}))))));
+        batch.reset();
+        BOOST_REQUIRE(VaultBatch{vault.GetDatabase()}.WriteAgentAllotmentRecords({old, *kept}));
     }
 
+    // F-726 (owner ruling 2026-12-23, 8a): the vault loads; the tr() descriptor and the allotment
+    // whose funding descriptor is not slh() are dropped, the allotment with one log line. The slh()
+    // allotment is untouched.
+    const std::string line{"Removed allotment agent-7: its funding descriptor " + desc_text + " is not slh()"};
+    int logged{0};
     CVault loaded(m_node.chain.get(), "", DuplicateMockDatabase(vault.GetDatabase()));
-    BOOST_REQUIRE_EQUAL(loaded.LoadVault(), DBErrors::LOAD_OK);
-    SetNextHeight(loaded, FORK_HEIGHT);
-    const auto records{loaded.ListAgentAllotmentRecords()};
-    BOOST_REQUIRE_EQUAL(records.size(), 1U);
-    BOOST_CHECK_EQUAL(records[0].funding_descriptor, record.funding_descriptor);
-    // Its keys are in the vault, so its coins can be swept with a normal send.
-    BOOST_CHECK_EQUAL(WITH_LOCK(loaded.cs_vault, return loaded.IsMine(dest)), ISMINE_SPENDABLE);
-    // It is not handed to an agent again.
-    const auto bundle{loaded.ExportAgentAllotmentPolicyBundle(loaded.AgentAllotmentPolicyRequest(records[0], 0))};
-    BOOST_REQUIRE(!bundle);
-    BOOST_CHECK(util::ErrorString(bundle).original.starts_with("This allotment was made for the co-sign flow"));
+    {
+        DebugLogHelper counter(line, [&](const std::string* s) {
+            if (s) ++logged;
+            return false;
+        });
+        BOOST_REQUIRE_EQUAL(loaded.LoadVault(), DBErrors::LOAD_OK);
+    }
+    BOOST_CHECK_EQUAL(logged, 1);
+    const auto check_only_kept{[&](const CVault& v) {
+        const auto records{v.ListAgentAllotmentRecords()};
+        BOOST_REQUIRE_EQUAL(records.size(), 1U);
+        BOOST_CHECK_EQUAL(records[0].id, kept->id);
+        BOOST_CHECK_EQUAL(records[0].funding_descriptor, kept->funding_descriptor);
+        BOOST_CHECK_EQUAL(records[0].funding_address, kept->funding_address);
+        for (const auto* spkm : v.GetAllScriptPubKeyMans()) {
+            const auto* desc_spkm{dynamic_cast<const DescriptorScriptPubKeyMan*>(spkm)};
+            BOOST_REQUIRE(desc_spkm);
+            BOOST_CHECK(!WITH_LOCK(desc_spkm->cs_desc_man, return desc_spkm->GetVaultDescriptor().descriptor->ToString()).starts_with("tr("));
+        }
+    }};
+    check_only_kept(loaded);
+    // Gone from the vault file, not only hidden: the stored records hold the slh() allotment alone.
+    {
+        std::vector<AgentAllotmentRecord> all;
+        BOOST_REQUIRE(GetMockableDatabase(loaded).MakeBatch()->Read(std::make_pair(DBKeys::SETTINGS, std::string{"agent_allotment_records"}), all));
+        BOOST_REQUIRE_EQUAL(all.size(), 1U);
+        BOOST_CHECK_EQUAL(all[0].id, kept->id);
+    }
+
+    // After a reload nothing is left to drop, and the slh() allotment still exports its bundle.
+    CVault reloaded(m_node.chain.get(), "", DuplicateMockDatabase(loaded.GetDatabase()));
+    {
+        DebugLogHelper none("Removed allotment", [&](const std::string* s) {
+            BOOST_CHECK_MESSAGE(!s, "an allotment was dropped again on reload");
+            return false;
+        });
+        BOOST_REQUIRE_EQUAL(reloaded.LoadVault(), DBErrors::LOAD_OK);
+    }
+    SetNextHeight(reloaded, FORK_HEIGHT);
+    check_only_kept(reloaded);
+    const auto records{reloaded.ListAgentAllotmentRecords()};
+    const auto bundle{reloaded.ExportAgentAllotmentPolicyBundle(reloaded.AgentAllotmentPolicyRequest(records[0], 0))};
+    BOOST_CHECK_MESSAGE(bundle, util::ErrorString(bundle).original);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

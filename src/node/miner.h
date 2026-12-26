@@ -30,6 +30,10 @@ class ChainstateManager;
 namespace Consensus { struct Params; };
 
 namespace node {
+/** Version of the blocks this node builds. No consensus rule reads its bits; only the
+ *  MIN_BLOCK_VERSION floor applies. */
+static constexpr int32_t BLOCK_VERSION{0x20000000};
+
 struct CBlockTemplate
 {
     CBlock block;

@@ -46,7 +46,7 @@ static const CRPCCommand vRPCCommands[] = {
 void RPCNestedTests::consoleFiltersSecretBearingCommands()
 {
     const QStringList names{
-        "signmessagewithprivkey", "signrawtransactionwithkey", "vaultpassphrase",
+        "vaultpassphrase",
         "vaultpassphrasechange", "encryptvault", "createvault", "exportvaultarchive",
         "importvaultarchive", "importdescriptors", "descriptorprocesspsqt",
         "getdescriptorinfo", "deriveaddresses", "utxoupdatepsqt",
@@ -151,24 +151,22 @@ void RPCNestedTests::rpcNestedTests()
 
     RPCConsole::RPCParseCommandLine(nullptr, result, "vaultpassphrase", false, &filtered);
     QVERIFY(filtered == "vaultpassphrase(…)");
-    RPCConsole::RPCParseCommandLine(nullptr, result, "signmessagewithprivkey abc", false, &filtered);
-    QVERIFY(filtered == "signmessagewithprivkey(…)");
-    RPCConsole::RPCParseCommandLine(nullptr, result, "signmessagewithprivkey abc,def", false, &filtered);
-    QVERIFY(filtered == "signmessagewithprivkey(…)");
-    RPCConsole::RPCParseCommandLine(nullptr, result, "signrawtransactionwithkey(abc)", false, &filtered);
-    QVERIFY(filtered == "signrawtransactionwithkey(…)");
+    RPCConsole::RPCParseCommandLine(nullptr, result, "encryptvault abc", false, &filtered);
+    QVERIFY(filtered == "encryptvault(…)");
+    RPCConsole::RPCParseCommandLine(nullptr, result, "encryptvault abc,def", false, &filtered);
+    QVERIFY(filtered == "encryptvault(…)");
     RPCConsole::RPCParseCommandLine(nullptr, result, "vaultpassphrase(help())", false, &filtered);
     QVERIFY(filtered == "vaultpassphrase(…)");
     RPCConsole::RPCParseCommandLine(nullptr, result, "vaultpassphrasechange(help(vaultpassphrasechange(abc)))", false, &filtered);
     QVERIFY(filtered == "vaultpassphrasechange(…)");
     RPCConsole::RPCParseCommandLine(nullptr, result, "help(encryptvault(abc, def))", false, &filtered);
     QVERIFY(filtered == "help(encryptvault(…))");
-    RPCConsole::RPCParseCommandLine(nullptr, result, "help(signmessagewithprivkey())", false, &filtered);
-    QVERIFY(filtered == "help(signmessagewithprivkey(…))");
-    RPCConsole::RPCParseCommandLine(nullptr, result, "help(signmessagewithprivkey(help()))", false, &filtered);
-    QVERIFY(filtered == "help(signmessagewithprivkey(…))");
-    RPCConsole::RPCParseCommandLine(nullptr, result, "help(signmessagewithprivkey(abc), vaultpassphrase(def))", false, &filtered);
-    QVERIFY(filtered == "help(signmessagewithprivkey(…), vaultpassphrase(…))");
+    RPCConsole::RPCParseCommandLine(nullptr, result, "help(encryptvault())", false, &filtered);
+    QVERIFY(filtered == "help(encryptvault(…))");
+    RPCConsole::RPCParseCommandLine(nullptr, result, "help(encryptvault(help()))", false, &filtered);
+    QVERIFY(filtered == "help(encryptvault(…))");
+    RPCConsole::RPCParseCommandLine(nullptr, result, "help(encryptvault(abc), vaultpassphrase(def))", false, &filtered);
+    QVERIFY(filtered == "help(encryptvault(…), vaultpassphrase(…))");
 
     RPCConsole::RPCExecuteCommandLine(m_node, result, "rpcNestedTest");
     QVERIFY(result == "[]");

@@ -8,7 +8,6 @@
 
 #include <addresstype.h>
 #include <common/messages.h>
-#include <common/signmessage.h>
 #include <common/types.h>
 #include <logging.h>
 #include <node/types.h>
@@ -53,9 +52,6 @@ public:
     virtual bool IsLocked() const = 0;
     //! Callback function for after TopUp completes containing any scripts that were added by a SPKMan
     virtual void TopUpCallback(const std::set<CScript>&, ScriptPubKeyMan*) = 0;
-    //! Whether witness v2 (SLH-DSA) rules apply to the next block (F-724). Before then a slh()
-    //! descriptor keeps no look-ahead: nothing can be paid to it, and its keys are slow to make.
-    virtual bool IsPQActive() const = 0;
 };
 
 //! Constant representing an unknown spkm creation time
@@ -146,9 +142,8 @@ public:
     /** Creates new signatures and adds them to the transaction. Returns whether all inputs were signed */
     virtual bool SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const { return false; }
     /** Sign a message with the given script */
-    virtual SigningResult SignMessage(const std::string& message, const PKHash& pkhash, std::string& str_sig) const { return SigningResult::SIGNING_FAILED; }
     /** Adds script and derivation path information to a PSQT, and optionally signs it. */
-    virtual std::optional<common::PSQTError> FillPSQT(PartiallySignedQuicksilverTransaction& psqt, const PrecomputedTransactionData& txdata, int sighash_type = SIGHASH_DEFAULT, bool sign = true, bool bip32derivs = false, int* n_signed = nullptr, bool finalize = true) const { return common::PSQTError::UNSUPPORTED; }
+    virtual std::optional<common::PSQTError> FillPSQT(PartiallySignedQuicksilverTransaction& psqt, const PrecomputedTransactionData& txdata, int sighash_type = SIGHASH_DEFAULT, bool sign = true, int* n_signed = nullptr, bool finalize = true) const { return common::PSQTError::UNSUPPORTED; }
 
     virtual uint256 GetID() const { return uint256(); }
 
@@ -282,13 +277,11 @@ public:
     bool CanProvide(const CScript& script, SignatureData& sigdata) override;
 
     // Fetch the SigningProvider for the given pubkey and always include private keys. This should only be called by signing code.
-    std::unique_ptr<FlatSigningProvider> GetSigningProvider(const CPubKey& pubkey) const;
     // Fetch the SigningProvider for a vault-owned script and include private keys for explicit key handoff paths.
     std::unique_ptr<FlatSigningProvider> GetPrivateSigningProvider(const CScript& script) const;
 
     bool SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const override;
-    SigningResult SignMessage(const std::string& message, const PKHash& pkhash, std::string& str_sig) const override;
-    std::optional<common::PSQTError> FillPSQT(PartiallySignedQuicksilverTransaction& psqt, const PrecomputedTransactionData& txdata, int sighash_type = SIGHASH_DEFAULT, bool sign = true, bool bip32derivs = false, int* n_signed = nullptr, bool finalize = true) const override;
+    std::optional<common::PSQTError> FillPSQT(PartiallySignedQuicksilverTransaction& psqt, const PrecomputedTransactionData& txdata, int sighash_type = SIGHASH_DEFAULT, bool sign = true, int* n_signed = nullptr, bool finalize = true) const override;
 
     uint256 GetID() const override;
 

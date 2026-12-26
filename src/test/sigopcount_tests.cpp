@@ -19,14 +19,6 @@
 
 #include <boost/test/unit_test.hpp>
 
-// Helpers:
-static std::vector<unsigned char>
-Serialize(const CScript& s)
-{
-    std::vector<unsigned char> sSerialized(s.begin(), s.end());
-    return sSerialized;
-}
-
 BOOST_FIXTURE_TEST_SUITE(sigopcount_tests, BasicTestingSetup)
 
 BOOST_AUTO_TEST_CASE(GetSigOpCount)
@@ -43,27 +35,17 @@ BOOST_AUTO_TEST_CASE(GetSigOpCount)
     BOOST_CHECK_EQUAL(s1.GetSigOpCount(true), 3U);
     BOOST_CHECK_EQUAL(s1.GetSigOpCount(false), 21U);
 
-    CScript p2sh = GetScriptForDestination(ScriptHash(s1));
-    CScript scriptSig;
-    scriptSig << OP_0 << Serialize(s1);
-    BOOST_CHECK_EQUAL(p2sh.GetSigOpCount(scriptSig), 3U);
-
     std::vector<CPubKey> keys;
     for (int i = 0; i < 3; i++)
     {
         CKey k = GenerateRandomKey();
         keys.push_back(k.GetPubKey());
     }
-    CScript s2 = GetScriptForMultisig(1, keys);
+    // A bare 1-of-3 multisig script: CHECKMULTISIG no longer executes (F-726), but the legacy
+    // sigop count of every scriptPubKey and scriptSig in a block is consensus and unchanged.
+    CScript s2 = CScript() << OP_1 << ToByteVector(keys[0]) << ToByteVector(keys[1]) << ToByteVector(keys[2]) << OP_3 << OP_CHECKMULTISIG;
     BOOST_CHECK_EQUAL(s2.GetSigOpCount(true), 3U);
     BOOST_CHECK_EQUAL(s2.GetSigOpCount(false), 20U);
-
-    p2sh = GetScriptForDestination(ScriptHash(s2));
-    BOOST_CHECK_EQUAL(p2sh.GetSigOpCount(true), 0U);
-    BOOST_CHECK_EQUAL(p2sh.GetSigOpCount(false), 0U);
-    CScript scriptSig2;
-    scriptSig2 << OP_1 << ToByteVector(dummy) << ToByteVector(dummy) << Serialize(s2);
-    BOOST_CHECK_EQUAL(p2sh.GetSigOpCount(scriptSig2), 3U);
 }
 
 /**
@@ -123,7 +105,7 @@ BOOST_AUTO_TEST_CASE(GetTxSigOpCost)
     CKey key = GenerateRandomKey();
     CPubKey pubkey = key.GetPubKey();
     // Default flags
-    const uint32_t flags{SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_P2SH};
+    const uint32_t flags{SCRIPT_VERIFY_WITNESS};
 
     // Multisig script (legacy counting)
     {
@@ -139,19 +121,8 @@ BOOST_AUTO_TEST_CASE(GetTxSigOpCost)
         // creationTx contains two signature operations in its scriptPubKey, but legacy counting
         // is not accurate.
         assert(GetTransactionSigOpCost(CTransaction(creationTx), coins, flags) == MAX_PUBKEYS_PER_MULTISIG * WITNESS_SCALE_FACTOR);
-        // Sanity check: script verification fails because of an invalid signature.
-        assert(VerifyWithFlag(CTransaction(creationTx), spendingTx, flags) == SCRIPT_ERR_CHECKMULTISIGVERIFY);
-    }
-
-    // Multisig nested in P2SH
-    {
-        CScript redeemScript = CScript() << 1 << ToByteVector(pubkey) << ToByteVector(pubkey) << 2 << OP_CHECKMULTISIGVERIFY;
-        CScript scriptPubKey = GetScriptForDestination(ScriptHash(redeemScript));
-        CScript scriptSig = CScript() << OP_0 << OP_0 << ToByteVector(redeemScript);
-
-        BuildTxs(spendingTx, coins, creationTx, scriptPubKey, scriptSig, CScriptWitness());
-        assert(GetTransactionSigOpCost(CTransaction(spendingTx), coins, flags) == 2 * WITNESS_SCALE_FACTOR);
-        assert(VerifyWithFlag(CTransaction(creationTx), spendingTx, flags) == SCRIPT_ERR_CHECKMULTISIGVERIFY);
+        // Sanity check: script verification fails, as OP_CHECKMULTISIGVERIFY is a bad opcode (F-726).
+        assert(VerifyWithFlag(CTransaction(creationTx), spendingTx, flags) == SCRIPT_ERR_BAD_OPCODE);
     }
 
     // P2WPKH witness program
@@ -180,52 +151,6 @@ BOOST_AUTO_TEST_CASE(GetTxSigOpCost)
         // The witness of a coinbase transaction is not taken into account.
         spendingTx.vin[0].prevout.SetNull();
         assert(GetTransactionSigOpCost(CTransaction(spendingTx), coins, flags) == 0);
-    }
-
-    // P2SH-wrapped P2WPKH is rejected and contributes no witness sigops.
-    {
-        CScript scriptSig = GetScriptForDestination(WitnessV0KeyHash(pubkey));
-        CScript scriptPubKey = GetScriptForDestination(ScriptHash(scriptSig));
-        scriptSig = CScript() << ToByteVector(scriptSig);
-        CScriptWitness scriptWitness;
-        scriptWitness.stack.emplace_back(0);
-        scriptWitness.stack.emplace_back(0);
-
-        BuildTxs(spendingTx, coins, creationTx, scriptPubKey, scriptSig, scriptWitness);
-        assert(GetTransactionSigOpCost(CTransaction(spendingTx), coins, flags) == 0);
-        assert(VerifyWithFlag(CTransaction(creationTx), spendingTx, flags) == SCRIPT_ERR_P2SH_WITNESS);
-    }
-
-    // P2WSH witness program
-    {
-        CScript witnessScript = CScript() << 1 << ToByteVector(pubkey) << ToByteVector(pubkey) << 2 << OP_CHECKMULTISIGVERIFY;
-        CScript scriptPubKey = GetScriptForDestination(WitnessV0ScriptHash(witnessScript));
-        CScript scriptSig = CScript();
-        CScriptWitness scriptWitness;
-        scriptWitness.stack.emplace_back(0);
-        scriptWitness.stack.emplace_back(0);
-        scriptWitness.stack.emplace_back(witnessScript.begin(), witnessScript.end());
-
-        BuildTxs(spendingTx, coins, creationTx, scriptPubKey, scriptSig, scriptWitness);
-        assert(GetTransactionSigOpCost(CTransaction(spendingTx), coins, flags) == 2);
-        assert(GetTransactionSigOpCost(CTransaction(spendingTx), coins, flags & ~SCRIPT_VERIFY_WITNESS) == 0);
-        assert(VerifyWithFlag(CTransaction(creationTx), spendingTx, flags) == SCRIPT_ERR_CHECKMULTISIGVERIFY);
-    }
-
-    // P2SH-wrapped P2WSH is rejected and contributes no witness sigops.
-    {
-        CScript witnessScript = CScript() << 1 << ToByteVector(pubkey) << ToByteVector(pubkey) << 2 << OP_CHECKMULTISIGVERIFY;
-        CScript redeemScript = GetScriptForDestination(WitnessV0ScriptHash(witnessScript));
-        CScript scriptPubKey = GetScriptForDestination(ScriptHash(redeemScript));
-        CScript scriptSig = CScript() << ToByteVector(redeemScript);
-        CScriptWitness scriptWitness;
-        scriptWitness.stack.emplace_back(0);
-        scriptWitness.stack.emplace_back(0);
-        scriptWitness.stack.emplace_back(witnessScript.begin(), witnessScript.end());
-
-        BuildTxs(spendingTx, coins, creationTx, scriptPubKey, scriptSig, scriptWitness);
-        assert(GetTransactionSigOpCost(CTransaction(spendingTx), coins, flags) == 0);
-        assert(VerifyWithFlag(CTransaction(creationTx), spendingTx, flags) == SCRIPT_ERR_P2SH_WITNESS);
     }
 }
 

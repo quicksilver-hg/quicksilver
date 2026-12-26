@@ -17,8 +17,10 @@
 #include <key.h>
 #include <key_io.h>
 #include <node/miner.h>
+#include <node/psqt.h>
 #include <policy/policy.h>
 #include <pow.h>
+#include <psqt.h>
 #include <rpc/util.h>
 #include <script/interpreter.h>
 #include <script/script.h>
@@ -46,14 +48,6 @@ namespace {
 
 using namespace pq_test;
 
-Bytes SchnorrSign(const CKey& key, const uint256& hash, uint8_t hash_type = SIGHASH_DEFAULT)
-{
-    Bytes sig(64);
-    BOOST_REQUIRE(key.SignSchnorr(hash, sig, /*merkle_root=*/nullptr, uint256::ZERO));
-    if (hash_type != SIGHASH_DEFAULT) sig.push_back(hash_type);
-    return sig;
-}
-
 //! A one-input spend of a fresh output with this scriptPubKey.
 struct Spend {
     CTxOut spent;
@@ -76,9 +70,6 @@ struct Spend {
                             MutableTransactionSignatureChecker(&tx, 0, spent.nValue, txdata, MissingDataBehavior::ASSERT_FAIL), &err);
     }
 };
-
-constexpr unsigned int PQ_STANDARD{STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_PQ};
-constexpr unsigned int PQ_CONSENSUS{MANDATORY_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_PQ};
 
 void CheckResult(const Spend& s, unsigned int flags, ScriptError expected, const std::string& what)
 {
@@ -109,11 +100,11 @@ BOOST_AUTO_TEST_CASE(pq_constants_and_types)
     BOOST_REQUIRE_EQUAL(solutions.size(), 1U);
     BOOST_CHECK(solutions[0] == Bytes(k.pk.begin(), k.pk.end()));
 
-    // Other v2 program lengths stay unknown witness programs.
+    // Other v2 program lengths, and other witness versions, are no spendable type (F-726).
     const CScript v2_short{CScript() << OP_2 << Bytes(20, 0x11)};
-    BOOST_CHECK(Solver(v2_short, solutions) == TxoutType::WITNESS_UNKNOWN);
+    BOOST_CHECK(Solver(v2_short, solutions) == TxoutType::NONSTANDARD);
     const CScript v3_long{CScript() << OP_3 << Bytes(32, 0x11)};
-    BOOST_CHECK(Solver(v3_long, solutions) == TxoutType::WITNESS_UNKNOWN);
+    BOOST_CHECK(Solver(v3_long, solutions) == TxoutType::NONSTANDARD);
 
     // Destination: extract, script, validity, address round trip.
     CTxDestination dest;
@@ -128,38 +119,32 @@ BOOST_AUTO_TEST_CASE(pq_constants_and_types)
     // Witness version 2 is the bech32 character 'z'; bech32m; 32-byte program.
     BOOST_CHECK_EQUAL(addr.substr(0, Params().Bech32HRP().size() + 2), Params().Bech32HRP() + "1z");
     BOOST_CHECK(DecodeDestination(addr) == dest);
+    // F-726: a witness v2 program of another size is no address.
     CTxDestination short_dest;
-    BOOST_REQUIRE(ExtractDestination(v2_short, short_dest));
-    BOOST_CHECK(std::holds_alternative<WitnessUnknown>(short_dest));
-    BOOST_CHECK(std::holds_alternative<WitnessUnknown>(DecodeDestination(EncodeDestination(short_dest))));
+    BOOST_CHECK(!ExtractDestination(v2_short, short_dest));
+    BOOST_CHECK(std::holds_alternative<CNoDestination>(short_dest));
 
     const UniValue desc{DescribeAddress(dest)};
-    BOOST_CHECK_EQUAL(desc["isscript"].get_bool(), false);
+    BOOST_CHECK(!desc.exists("isscript"));
     BOOST_CHECK_EQUAL(desc["iswitness"].get_bool(), true);
     BOOST_CHECK_EQUAL(desc["witness_version"].getInt<int>(), 2);
     BOOST_CHECK_EQUAL(desc["witness_program"].get_str(), HexStr(k.pk));
 }
 
-BOOST_AUTO_TEST_CASE(pq_sighash_is_not_taproot)
+BOOST_AUTO_TEST_CASE(pq_sighash_tag)
 {
     const PQKey k{MakePQKey(2)};
     const Spend s{V2Script(k)};
-    for (uint8_t ht : HASH_TYPES) {
-        BOOST_CHECK(SchnorrStyleSighash(s.tx, s.spent, ht, SigVersion::WITNESS_V2_PQ) !=
-                    SchnorrStyleSighash(s.tx, s.spent, ht, SigVersion::TAPROOT));
-    }
-    // The tag is "QSPQ/SigHash": the hash is TaggedHash(tag, BIP341 key-path message).
+    // The tag is "QSPQ/SigHash": the hash is TaggedHash(tag, BIP341-layout key-path message).
     HashWriter pq{TaggedHash("QSPQ/SigHash")};
-    HashWriter tap{TaggedHash("TapSighash")};
     BOOST_CHECK(pq.GetSHA256() == HashWriter{HASHER_PQSIGHASH}.GetSHA256());
-    BOOST_CHECK(tap.GetSHA256() == HashWriter{HASHER_TAPSIGHASH}.GetSHA256());
 
-    // PrecomputedTransactionData fills the BIP341 data for a witness-bearing v2 spend without being forced.
+    // PrecomputedTransactionData fills the v2 data for a witness-bearing v2 spend without being forced.
     Spend with_witness{s};
     with_witness.tx.vin[0].scriptWitness.stack = {Bytes(SLHDSA_SIGNATURE_SIZE, 0)};
     PrecomputedTransactionData txdata;
     txdata.Init(with_witness.tx, std::vector<CTxOut>{with_witness.spent});
-    BOOST_CHECK(txdata.m_bip341_taproot_ready);
+    BOOST_CHECK(txdata.m_pq_ready);
     BOOST_CHECK(txdata.m_spent_outputs_ready);
 }
 
@@ -168,11 +153,11 @@ BOOST_AUTO_TEST_CASE(pq_valid_spend_each_hash_type)
     const PQKey k{MakePQKey(3)};
     for (uint8_t ht : HASH_TYPES) {
         Spend s{V2Script(k)};
-        const Bytes sig{PQSign(k, SchnorrStyleSighash(s.tx, s.spent, ht, SigVersion::WITNESS_V2_PQ), ht)};
+        const Bytes sig{PQSign(k, PQSighash(s.tx, s.spent, ht), ht)};
         BOOST_CHECK_EQUAL(sig.size(), ht == SIGHASH_DEFAULT ? SLHDSA_SIGNATURE_SIZE : SLHDSA_SIGNATURE_SIZE + 1);
         s.tx.vin[0].scriptWitness.stack = {sig};
-        CheckResult(s, PQ_STANDARD, SCRIPT_ERR_OK, strprintf("hash type %#x, standard", int{ht}));
-        CheckResult(s, PQ_CONSENSUS, SCRIPT_ERR_OK, strprintf("hash type %#x, consensus", int{ht}));
+        CheckResult(s, STANDARD_SCRIPT_VERIFY_FLAGS, SCRIPT_ERR_OK, strprintf("hash type %#x, standard", int{ht}));
+        CheckResult(s, MANDATORY_SCRIPT_VERIFY_FLAGS, SCRIPT_ERR_OK, strprintf("hash type %#x, consensus", int{ht}));
     }
 }
 
@@ -181,8 +166,8 @@ BOOST_AUTO_TEST_CASE(pq_invalid_spends)
     const PQKey k{MakePQKey(4)};
     const PQKey other{MakePQKey(5)};
     Spend s{V2Script(k)};
-    const uint256 h_default{SchnorrStyleSighash(s.tx, s.spent, SIGHASH_DEFAULT, SigVersion::WITNESS_V2_PQ)};
-    const uint256 h_all{SchnorrStyleSighash(s.tx, s.spent, SIGHASH_ALL, SigVersion::WITNESS_V2_PQ)};
+    const uint256 h_default{PQSighash(s.tx, s.spent, SIGHASH_DEFAULT)};
+    const uint256 h_all{PQSighash(s.tx, s.spent, SIGHASH_ALL)};
     const Bytes good{PQSign(k, h_default, SIGHASH_DEFAULT)};
     const Bytes good_all{PQSign(k, h_all, SIGHASH_ALL)};
 
@@ -191,7 +176,7 @@ BOOST_AUTO_TEST_CASE(pq_invalid_spends)
         t.tx.vin[0].scriptWitness.stack = std::move(stack);
         return t;
     };
-    for (unsigned int flags : {PQ_STANDARD, PQ_CONSENSUS}) {
+    for (unsigned int flags : {STANDARD_SCRIPT_VERIFY_FLAGS, MANDATORY_SCRIPT_VERIFY_FLAGS}) {
         CheckResult(with_stack({good}), flags, SCRIPT_ERR_OK, "control");
         CheckResult(with_stack({good_all}), flags, SCRIPT_ERR_OK, "control, ALL");
 
@@ -225,13 +210,13 @@ BOOST_AUTO_TEST_CASE(pq_invalid_spends)
         CheckResult(with_stack({}), flags, SCRIPT_ERR_WITNESS_PROGRAM_WITNESS_EMPTY, "empty witness");
         CheckResult(with_stack({good, good}), flags, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH, "two elements");
         CheckResult(with_stack({Bytes{}, good}), flags, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH, "extra element below");
-        CheckResult(with_stack({good, Bytes{ANNEX_TAG, 0x01}}), flags, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH, "annex present");
+        CheckResult(with_stack({good, Bytes{0x50, 0x01}}), flags, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH, "annex-shaped element present");
     }
 
     // A scriptSig is malleation, as for every witness program.
     Spend with_sig{with_stack({good})};
     with_sig.tx.vin[0].scriptSig = CScript() << OP_1;
-    CheckResult(with_sig, PQ_CONSENSUS, SCRIPT_ERR_WITNESS_MALLEATED, "scriptSig present");
+    CheckResult(with_sig, MANDATORY_SCRIPT_VERIFY_FLAGS, SCRIPT_ERR_WITNESS_MALLEATED, "scriptSig present");
 
     // SIGHASH_SINGLE with no matching output is refused, as in BIP341.
     Spend no_out{V2Script(k)};
@@ -239,65 +224,37 @@ BOOST_AUTO_TEST_CASE(pq_invalid_spends)
     {
         PrecomputedTransactionData txdata;
         txdata.Init(no_out.tx, std::vector<CTxOut>{no_out.spent}, /*force=*/true);
-        ScriptExecutionData execdata;
-        execdata.m_annex_init = true;
-        execdata.m_annex_present = false;
         uint256 hash;
-        BOOST_CHECK(!SignatureHashSchnorr(hash, execdata, no_out.tx, 0, SIGHASH_SINGLE, SigVersion::WITNESS_V2_PQ, txdata, MissingDataBehavior::FAIL));
+        BOOST_CHECK(!SignatureHashPQ(hash, no_out.tx, 0, SIGHASH_SINGLE, txdata, MissingDataBehavior::FAIL));
     }
     Bytes single{good};
     single.push_back(SIGHASH_SINGLE);
     no_out.tx.vin[0].scriptWitness.stack = {single};
-    CheckResult(no_out, PQ_CONSENSUS, SCRIPT_ERR_SLHDSA_SIG_HASHTYPE, "SINGLE without output");
+    CheckResult(no_out, MANDATORY_SCRIPT_VERIFY_FLAGS, SCRIPT_ERR_SLHDSA_SIG_HASHTYPE, "SINGLE without output");
 }
 
-BOOST_AUTO_TEST_CASE(pq_taproot_signatures_do_not_cross)
-{
-    // An SLH-DSA signature over the Taproot sighash does not spend witness v2.
-    const PQKey k{MakePQKey(6)};
-    Spend v2{V2Script(k)};
-    v2.tx.vin[0].scriptWitness.stack = {PQSign(k, SchnorrStyleSighash(v2.tx, v2.spent, SIGHASH_DEFAULT, SigVersion::TAPROOT), SIGHASH_DEFAULT)};
-    CheckResult(v2, PQ_CONSENSUS, SCRIPT_ERR_SLHDSA_SIG, "SLH-DSA over the Taproot sighash");
-
-    // A Schnorr signature over the witness v2 sighash does not spend Taproot.
-    const CKey key{GenerateRandomKey()};
-    const XOnlyPubKey xonly{key.GetPubKey()};
-    Spend tap{GetScriptForDestination(WitnessV1Taproot{xonly})};
-    tap.tx.vin[0].scriptWitness.stack = {SchnorrSign(key, SchnorrStyleSighash(tap.tx, tap.spent, SIGHASH_DEFAULT, SigVersion::WITNESS_V2_PQ))};
-    CheckResult(tap, PQ_CONSENSUS, SCRIPT_ERR_SCHNORR_SIG, "Schnorr over the witness v2 sighash");
-    // Control: the Taproot sighash does spend it.
-    tap.tx.vin[0].scriptWitness.stack = {SchnorrSign(key, SchnorrStyleSighash(tap.tx, tap.spent, SIGHASH_DEFAULT, SigVersion::TAPROOT))};
-    CheckResult(tap, PQ_CONSENSUS, SCRIPT_ERR_OK, "Schnorr over the Taproot sighash");
-}
-
-BOOST_AUTO_TEST_CASE(pq_before_and_after_activation)
+//! The signature rules of a 32-byte witness v2 program apply under the consensus flags alone: there
+//! is no flag and no height that leaves it unencumbered (F-726 Task 10).
+BOOST_AUTO_TEST_CASE(pq_rules_without_a_flag)
 {
     const PQKey k{MakePQKey(7)};
     Spend s{V2Script(k)};
-    s.tx.vin[0].scriptWitness.stack = {PQSign(k, SchnorrStyleSighash(s.tx, s.spent, SIGHASH_DEFAULT, SigVersion::WITNESS_V2_PQ), SIGHASH_DEFAULT)};
-
-    // Without SCRIPT_VERIFY_PQ: anyone can spend by consensus; discouraged by policy.
-    CheckResult(s, MANDATORY_SCRIPT_VERIFY_FLAGS, SCRIPT_ERR_OK, "valid signature, pre-fork consensus");
-    CheckResult(s, STANDARD_SCRIPT_VERIFY_FLAGS, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM, "valid signature, pre-fork policy");
+    s.tx.vin[0].scriptWitness.stack = {PQSign(k, PQSighash(s.tx, s.spent, SIGHASH_DEFAULT), SIGHASH_DEFAULT)};
     Spend junk{s};
     junk.tx.vin[0].scriptWitness.stack = {Bytes{0x01}};
-    CheckResult(junk, MANDATORY_SCRIPT_VERIFY_FLAGS, SCRIPT_ERR_OK, "junk witness, pre-fork consensus");
-    CheckResult(junk, STANDARD_SCRIPT_VERIFY_FLAGS, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM, "junk witness, pre-fork policy");
     Spend empty{s};
     empty.tx.vin[0].scriptWitness.stack = {};
-    CheckResult(empty, MANDATORY_SCRIPT_VERIFY_FLAGS, SCRIPT_ERR_OK, "empty witness, pre-fork consensus");
 
-    // With it: the signature rules apply.
-    CheckResult(s, PQ_CONSENSUS, SCRIPT_ERR_OK, "valid signature, post-fork consensus");
-    CheckResult(s, PQ_STANDARD, SCRIPT_ERR_OK, "valid signature, post-fork policy");
-    CheckResult(junk, PQ_CONSENSUS, SCRIPT_ERR_SLHDSA_SIG_SIZE, "junk witness, post-fork consensus");
-    CheckResult(empty, PQ_CONSENSUS, SCRIPT_ERR_WITNESS_PROGRAM_WITNESS_EMPTY, "empty witness, post-fork consensus");
+    CheckResult(s, MANDATORY_SCRIPT_VERIFY_FLAGS, SCRIPT_ERR_OK, "valid signature, consensus");
+    CheckResult(s, STANDARD_SCRIPT_VERIFY_FLAGS, SCRIPT_ERR_OK, "valid signature, policy");
+    CheckResult(junk, MANDATORY_SCRIPT_VERIFY_FLAGS, SCRIPT_ERR_SLHDSA_SIG_SIZE, "junk witness, consensus");
+    CheckResult(empty, MANDATORY_SCRIPT_VERIFY_FLAGS, SCRIPT_ERR_WITNESS_PROGRAM_WITNESS_EMPTY, "empty witness, consensus");
 
-    // Other v2 program lengths stay an upgrade path either way.
+    // F-726: other v2 program lengths are no upgrade path: they fail at every height, by consensus.
     Spend v2_short{CScript() << OP_2 << Bytes(20, 0x11)};
     v2_short.tx.vin[0].scriptWitness.stack = {Bytes{0x01}};
-    CheckResult(v2_short, PQ_CONSENSUS, SCRIPT_ERR_OK, "20-byte v2 program, post-fork consensus");
-    CheckResult(v2_short, PQ_STANDARD, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM, "20-byte v2 program, post-fork policy");
+    CheckResult(v2_short, MANDATORY_SCRIPT_VERIFY_FLAGS, SCRIPT_ERR_WITNESS_PROGRAM_UNSUPPORTED, "20-byte v2 program, consensus");
+    CheckResult(v2_short, STANDARD_SCRIPT_VERIFY_FLAGS, SCRIPT_ERR_WITNESS_PROGRAM_UNSUPPORTED, "20-byte v2 program, policy");
 }
 
 namespace {
@@ -320,7 +277,7 @@ const std::array<std::pair<const char*, std::function<void(CMutableTransaction&)
 
 // F-623: a witness v2 signature with hash type DEFAULT or ALL (without ANYONECANPAY) commits to the
 // transaction's whole PoW tail, so nobody without the key can re-grind a signed spend into a new txid.
-// ANYONECANPAY, NONE and SINGLE signatures do not commit to it, and neither does any Taproot signature.
+// ANYONECANPAY, NONE and SINGLE signatures do not commit to it.
 BOOST_AUTO_TEST_CASE(pq_sighash_commits_pow_tail)
 {
     const PQKey k{MakePQKey(9)};
@@ -328,15 +285,12 @@ BOOST_AUTO_TEST_CASE(pq_sighash_commits_pow_tail)
     SetTail(base.tx);
     for (uint8_t ht : HASH_TYPES) {
         const bool commits{ht == SIGHASH_DEFAULT || ht == SIGHASH_ALL};
-        const uint256 pq{SchnorrStyleSighash(base.tx, base.spent, ht, SigVersion::WITNESS_V2_PQ)};
-        const uint256 tap{SchnorrStyleSighash(base.tx, base.spent, ht, SigVersion::TAPROOT)};
+        const uint256 pq{PQSighash(base.tx, base.spent, ht)};
         for (const auto& [field, tweak] : TAIL_TWEAKS) {
             Spend moved{base};
             tweak(moved.tx);
-            BOOST_CHECK_MESSAGE((SchnorrStyleSighash(moved.tx, moved.spent, ht, SigVersion::WITNESS_V2_PQ) != pq) == commits,
+            BOOST_CHECK_MESSAGE((PQSighash(moved.tx, moved.spent, ht) != pq) == commits,
                                 strprintf("v2 hash type %#x, %s: digest %s", int{ht}, field, commits ? "must change" : "must not change"));
-            BOOST_CHECK_MESSAGE(SchnorrStyleSighash(moved.tx, moved.spent, ht, SigVersion::TAPROOT) == tap,
-                                strprintf("Taproot hash type %#x, %s: digest must not change", int{ht}, field));
         }
     }
 
@@ -356,31 +310,28 @@ BOOST_AUTO_TEST_CASE(pq_sighash_commits_pow_tail)
             << txdata.m_sequences_single_hash << txdata.m_outputs_single_hash;
         msg << uint8_t{0} << uint32_t{0}; // spend_type (key path, no annex), input index
         msg << sha_powtail;
-        BOOST_CHECK_MESSAGE(msg.GetSHA256() == SchnorrStyleSighash(base.tx, base.spent, ht, SigVersion::WITNESS_V2_PQ),
+        BOOST_CHECK_MESSAGE(msg.GetSHA256() == PQSighash(base.tx, base.spent, ht),
                             strprintf("hash type %#x: layout", int{ht}));
     }
 }
 
-// F-623: re-grinding a signed v2 spend invalidates its DEFAULT/ALL signatures once the fork is active.
-// Before it, a v2 program is an unknown witness version, so the tail does not matter.
+// F-623: re-grinding a signed v2 spend invalidates its DEFAULT/ALL signatures.
 BOOST_AUTO_TEST_CASE(pq_regrind_invalidates_committing_signatures)
 {
     const PQKey k{MakePQKey(10)};
     for (uint8_t ht : HASH_TYPES) {
         Spend s{V2Script(k)};
         SetTail(s.tx);
-        s.tx.vin[0].scriptWitness.stack = {PQSign(k, SchnorrStyleSighash(s.tx, s.spent, ht, SigVersion::WITNESS_V2_PQ), ht)};
-        CheckResult(s, PQ_CONSENSUS, SCRIPT_ERR_OK, strprintf("hash type %#x, signed tail", int{ht}));
+        s.tx.vin[0].scriptWitness.stack = {PQSign(k, PQSighash(s.tx, s.spent, ht), ht)};
+        CheckResult(s, MANDATORY_SCRIPT_VERIFY_FLAGS, SCRIPT_ERR_OK, strprintf("hash type %#x, signed tail", int{ht}));
         const bool commits{ht == SIGHASH_DEFAULT || ht == SIGHASH_ALL};
         for (const auto& [field, tweak] : TAIL_TWEAKS) {
             Spend reground{s};
             tweak(reground.tx);
-            CheckResult(reground, PQ_CONSENSUS, commits ? SCRIPT_ERR_SLHDSA_SIG : SCRIPT_ERR_OK,
-                        strprintf("hash type %#x, %s re-ground, post-fork", int{ht}, field));
-            CheckResult(reground, PQ_STANDARD, commits ? SCRIPT_ERR_SLHDSA_SIG : SCRIPT_ERR_OK,
-                        strprintf("hash type %#x, %s re-ground, post-fork policy", int{ht}, field));
-            CheckResult(reground, MANDATORY_SCRIPT_VERIFY_FLAGS, SCRIPT_ERR_OK,
-                        strprintf("hash type %#x, %s re-ground, pre-fork", int{ht}, field));
+            CheckResult(reground, MANDATORY_SCRIPT_VERIFY_FLAGS, commits ? SCRIPT_ERR_SLHDSA_SIG : SCRIPT_ERR_OK,
+                        strprintf("hash type %#x, %s re-ground", int{ht}, field));
+            CheckResult(reground, STANDARD_SCRIPT_VERIFY_FLAGS, commits ? SCRIPT_ERR_SLHDSA_SIG : SCRIPT_ERR_OK,
+                        strprintf("hash type %#x, %s re-ground, policy", int{ht}, field));
         }
     }
 }
@@ -389,28 +340,23 @@ BOOST_AUTO_TEST_CASE(pq_sigops)
 {
     const PQKey k{MakePQKey(8)};
     const CScript spk{V2Script(k)};
-    CScriptWitness witness;
-    witness.stack = {Bytes(SLHDSA_SIGNATURE_SIZE, 0)};
-    constexpr unsigned int base{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS};
-    BOOST_CHECK_EQUAL(CountWitnessSigOps(CScript(), spk, &witness, base | SCRIPT_VERIFY_PQ), 1U);
-    BOOST_CHECK_EQUAL(CountWitnessSigOps(CScript(), spk, &witness, base), 0U);
+    constexpr unsigned int base{SCRIPT_VERIFY_WITNESS};
+    BOOST_CHECK_EQUAL(CountWitnessSigOps(spk, base), 1U);
     const CScript v2_short{CScript() << OP_2 << Bytes(20, 0x11)};
-    BOOST_CHECK_EQUAL(CountWitnessSigOps(CScript(), v2_short, &witness, base | SCRIPT_VERIFY_PQ), 0U);
+    BOOST_CHECK_EQUAL(CountWitnessSigOps(v2_short, base), 0U);
 }
 
 BOOST_AUTO_TEST_CASE(pq_policy_standardness)
 {
     const PQKey k{MakePQKey(9)};
     const CScript spk{V2Script(k)};
+    // A witness v2 output is standard to create at every height (F-726: no pre-fork relay rule).
     TxoutType type;
-    BOOST_CHECK(!IsStandard(spk, std::nullopt, type, /*pq_active=*/false));
+    BOOST_CHECK(IsStandard(spk, std::nullopt, type));
     BOOST_CHECK(type == TxoutType::WITNESS_V2_SLHDSA);
-    BOOST_CHECK(IsStandard(spk, std::nullopt, type, /*pq_active=*/true));
-    BOOST_CHECK(type == TxoutType::WITNESS_V2_SLHDSA);
-    // Other v2 lengths are unaffected: standard to create before and after.
+    // F-726: a v2 program of another size is no spendable type, so no standard output.
     const CScript v2_short{CScript() << OP_2 << Bytes(20, 0x11)};
-    BOOST_CHECK(IsStandard(v2_short, std::nullopt, type, /*pq_active=*/false));
-    BOOST_CHECK(IsStandard(v2_short, std::nullopt, type, /*pq_active=*/true));
+    BOOST_CHECK(!IsStandard(v2_short, std::nullopt, type));
 
     CMutableTransaction create;
     create.version = 2;
@@ -418,10 +364,8 @@ BOOST_AUTO_TEST_CASE(pq_policy_standardness)
     create.vin[0].prevout = COutPoint{Txid::FromUint256(uint256::ONE), 0};
     create.vout = {CTxOut{COIN, spk}};
     std::string reason;
-    BOOST_CHECK(!IsStandardTx(CTransaction{create}, std::nullopt, /*pq_active=*/false, reason));
-    BOOST_CHECK_EQUAL(reason, "scriptpubkey");
-    reason.clear();
-    BOOST_CHECK(IsStandardTx(CTransaction{create}, std::nullopt, /*pq_active=*/true, reason));
+    BOOST_CHECK(IsStandardTx(CTransaction{create}, std::nullopt, reason));
+    BOOST_CHECK(reason.empty());
 
     // IsWitnessStandard: one element of 7,856 bytes, or 7,857 with a defined non-zero hash type.
     CCoinsView base;
@@ -453,7 +397,7 @@ BOOST_AUTO_TEST_CASE(pq_policy_standardness)
     BOOST_CHECK(!witness_standard({Bytes(SLHDSA_SIGNATURE_SIZE - 1, 0x5a)}));
     BOOST_CHECK(!witness_standard({Bytes(SLHDSA_SIGNATURE_SIZE + 2, 0x5a)}));
     BOOST_CHECK(!witness_standard({sig, sig}));
-    BOOST_CHECK(!witness_standard({sig, Bytes{ANNEX_TAG}}));
+    BOOST_CHECK(!witness_standard({sig, Bytes{0x50}}));
 }
 
 BOOST_AUTO_TEST_CASE(pq_policy_flags_by_height)
@@ -462,9 +406,9 @@ BOOST_AUTO_TEST_CASE(pq_policy_flags_by_height)
     params.nPQForkHeight = 10;
     params.nSecpSunsetHeight = 20;
     BOOST_CHECK_EQUAL(GetStandardScriptVerifyFlags(9, params), STANDARD_SCRIPT_VERIFY_FLAGS);
-    BOOST_CHECK_EQUAL(GetStandardScriptVerifyFlags(10, params), STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_PQ);
-    BOOST_CHECK_EQUAL(GetStandardScriptVerifyFlags(19, params), STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_PQ);
-    BOOST_CHECK_EQUAL(GetStandardScriptVerifyFlags(20, params), STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_PQ | SCRIPT_VERIFY_NO_SECP);
+    BOOST_CHECK_EQUAL(GetStandardScriptVerifyFlags(10, params), STANDARD_SCRIPT_VERIFY_FLAGS);
+    BOOST_CHECK_EQUAL(GetStandardScriptVerifyFlags(19, params), STANDARD_SCRIPT_VERIFY_FLAGS);
+    BOOST_CHECK_EQUAL(GetStandardScriptVerifyFlags(20, params), STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_NO_SECP);
     BOOST_CHECK(!IsPQActiveAt(9, params));
     BOOST_CHECK(IsPQActiveAt(10, params));
 }
@@ -472,10 +416,9 @@ BOOST_AUTO_TEST_CASE(pq_policy_flags_by_height)
 //! The secp256k1 sunset fails every non-empty secp256k1 signature check, whichever path makes it.
 BOOST_AUTO_TEST_CASE(secp_sunset_every_path)
 {
-    constexpr unsigned int flags{STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_PQ};
+    constexpr unsigned int flags{STANDARD_SCRIPT_VERIFY_FLAGS};
     constexpr unsigned int sunset{flags | SCRIPT_VERIFY_NO_SECP};
     const CKey key1{GenerateRandomKey()};
-    const CKey key2{GenerateRandomKey()};
 
     auto sign_legacy = [&](Spend& s, FillableSigningProvider& provider) {
         SignatureData sigdata;
@@ -494,73 +437,6 @@ BOOST_AUTO_TEST_CASE(secp_sunset_every_path)
         sign_legacy(p2wpkh, provider);
         CheckResult(p2wpkh, flags, SCRIPT_ERR_OK, "P2WPKH");
         CheckResult(p2wpkh, sunset, SCRIPT_ERR_SECP_SUNSET, "P2WPKH after the sunset");
-
-        const CScript redeem{GetScriptForMultisig(1, {key2.GetPubKey(), key1.GetPubKey()})};
-        provider.AddCScript(redeem);
-        Spend p2sh_multi{GetScriptForDestination(ScriptHash(redeem))};
-        sign_legacy(p2sh_multi, provider);
-        CheckResult(p2sh_multi, flags, SCRIPT_ERR_OK, "P2SH multisig");
-        CheckResult(p2sh_multi, sunset, SCRIPT_ERR_SECP_SUNSET, "P2SH multisig after the sunset");
-    }
-
-    const XOnlyPubKey x1{key1.GetPubKey()};
-    const XOnlyPubKey x2{key2.GetPubKey()};
-    {
-        Spend keypath{GetScriptForDestination(WitnessV1Taproot{x1})};
-        keypath.tx.vin[0].scriptWitness.stack = {SchnorrSign(key1, SchnorrStyleSighash(keypath.tx, keypath.spent, SIGHASH_DEFAULT, SigVersion::TAPROOT))};
-        CheckResult(keypath, flags, SCRIPT_ERR_OK, "Taproot key path");
-        CheckResult(keypath, sunset, SCRIPT_ERR_SECP_SUNSET, "Taproot key path after the sunset");
-    }
-
-    // Tapscript spends: witness = stack items, leaf script, control block.
-    auto tapscript_spend = [&](const CScript& leaf, const std::function<std::vector<Bytes>(const Spend&, const uint256&)>& items) {
-        TaprootBuilder builder;
-        builder.Add(/*depth=*/0, leaf, TAPROOT_LEAF_TAPSCRIPT);
-        builder.Finalize(XOnlyPubKey::NUMS_H);
-        const TaprootSpendData spenddata{builder.GetSpendData()};
-        const Bytes control{*spenddata.scripts.at({Bytes(leaf.begin(), leaf.end()), TAPROOT_LEAF_TAPSCRIPT}).begin()};
-        Spend s{GetScriptForDestination(builder.GetOutput())};
-        const uint256 leaf_hash{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, leaf)};
-        std::vector<Bytes> stack{items(s, leaf_hash)};
-        stack.emplace_back(leaf.begin(), leaf.end());
-        stack.push_back(control);
-        s.tx.vin[0].scriptWitness.stack = std::move(stack);
-        return s;
-    };
-    {
-        const CScript leaf{CScript() << ToByteVector(x1) << OP_CHECKSIG};
-        const Spend s{tapscript_spend(leaf, [&](const Spend& sp, const uint256& lh) {
-            return std::vector<Bytes>{SchnorrSign(key1, SchnorrStyleSighash(sp.tx, sp.spent, SIGHASH_DEFAULT, SigVersion::TAPSCRIPT, &lh))};
-        })};
-        CheckResult(s, flags, SCRIPT_ERR_OK, "tapscript CHECKSIG");
-        CheckResult(s, sunset, SCRIPT_ERR_SECP_SUNSET, "tapscript CHECKSIG after the sunset");
-    }
-    {
-        // 1-of-2 with CHECKSIGADD: key1's signature empty, key2's real.
-        const CScript leaf{CScript() << ToByteVector(x1) << OP_CHECKSIG << ToByteVector(x2) << OP_CHECKSIGADD << OP_1 << OP_NUMEQUAL};
-        const Spend s{tapscript_spend(leaf, [&](const Spend& sp, const uint256& lh) {
-            return std::vector<Bytes>{SchnorrSign(key2, SchnorrStyleSighash(sp.tx, sp.spent, SIGHASH_DEFAULT, SigVersion::TAPSCRIPT, &lh)), Bytes{}};
-        })};
-        CheckResult(s, flags, SCRIPT_ERR_OK, "tapscript CHECKSIGADD");
-        CheckResult(s, sunset, SCRIPT_ERR_SECP_SUNSET, "tapscript CHECKSIGADD after the sunset");
-    }
-    {
-        // Empty signatures are never verified: a script that wants none still runs.
-        const CScript leaf{CScript() << ToByteVector(x1) << OP_CHECKSIG << ToByteVector(x2) << OP_CHECKSIGADD << OP_0 << OP_NUMEQUAL};
-        const Spend s{tapscript_spend(leaf, [&](const Spend&, const uint256&) { return std::vector<Bytes>{Bytes{}, Bytes{}}; })};
-        CheckResult(s, flags, SCRIPT_ERR_OK, "tapscript, empty signatures");
-        CheckResult(s, sunset, SCRIPT_ERR_OK, "tapscript, empty signatures, after the sunset");
-    }
-    {
-        // A hash lock needs no signature at all.
-        const Bytes preimage{'q', 's'};
-        uint256 digest;
-        CSHA256().Write(preimage.data(), preimage.size()).Finalize(digest.begin());
-        const CScript lock{CScript() << OP_SHA256 << ToByteVector(digest) << OP_EQUAL};
-        Spend s{GetScriptForDestination(WitnessV0ScriptHash(lock))};
-        s.tx.vin[0].scriptWitness.stack = {preimage, Bytes(lock.begin(), lock.end())};
-        CheckResult(s, flags, SCRIPT_ERR_OK, "P2WSH hash lock");
-        CheckResult(s, sunset, SCRIPT_ERR_OK, "P2WSH hash lock after the sunset");
     }
     {
         // Legacy CHECKSIG with an empty signature evaluates to false without verifying.
@@ -580,7 +456,7 @@ BOOST_AUTO_TEST_CASE(secp_sunset_every_path)
         // Witness v2 spends are unaffected by the sunset.
         const PQKey k{MakePQKey(10)};
         Spend s{V2Script(k)};
-        s.tx.vin[0].scriptWitness.stack = {PQSign(k, SchnorrStyleSighash(s.tx, s.spent, SIGHASH_DEFAULT, SigVersion::WITNESS_V2_PQ), SIGHASH_DEFAULT)};
+        s.tx.vin[0].scriptWitness.stack = {PQSign(k, PQSighash(s.tx, s.spent, SIGHASH_DEFAULT), SIGHASH_DEFAULT)};
         CheckResult(s, sunset, SCRIPT_ERR_OK, "witness v2 after the sunset");
     }
 }
@@ -606,10 +482,12 @@ BOOST_AUTO_TEST_CASE(secp_sunset_params)
     const auto main_params{CreateChainParams(ArgsManager{}, ChainType::MAIN)};
     BOOST_CHECK_EQUAL(main_params->GetConsensus().nPQForkHeight, 27'000);
     BOOST_CHECK_EQUAL(main_params->GetConsensus().nSecpSunsetHeight, 27'288);
+    // Publictest and sandbox (with neither height given): fork at 1, sunset at 2 (F-726).
     const auto pt_params{CreateChainParams(ArgsManager{}, ChainType::PUBLIC_TEST)};
-    BOOST_CHECK_EQUAL(pt_params->GetConsensus().nSecpSunsetHeight, std::numeric_limits<int>::max());
-    BOOST_CHECK_EQUAL(pt_params->GetConsensus().nPQForkHeight, std::numeric_limits<int>::max());
-    BOOST_CHECK_EQUAL(SandboxWith({})->GetConsensus().nSecpSunsetHeight, std::numeric_limits<int>::max());
+    BOOST_CHECK_EQUAL(pt_params->GetConsensus().nPQForkHeight, 1);
+    BOOST_CHECK_EQUAL(pt_params->GetConsensus().nSecpSunsetHeight, 2);
+    BOOST_CHECK_EQUAL(SandboxWith({})->GetConsensus().nPQForkHeight, 1);
+    BOOST_CHECK_EQUAL(SandboxWith({})->GetConsensus().nSecpSunsetHeight, 2);
     const auto both{SandboxWith({"pqfork@10", "secpsunset@11"})};
     BOOST_CHECK_EQUAL(both->GetConsensus().nPQForkHeight, 10);
     BOOST_CHECK_EQUAL(both->GetConsensus().nSecpSunsetHeight, 11);
@@ -621,6 +499,8 @@ BOOST_AUTO_TEST_CASE(secp_sunset_params)
     // The same rule holds for sandbox options built in code, which bypass the argument check.
     CChainParams::SandboxOptions opts;
     BOOST_CHECK_NO_THROW(CChainParams::Sandbox(opts));
+    BOOST_CHECK_EQUAL(CChainParams::Sandbox(opts)->GetConsensus().nPQForkHeight, 1);
+    BOOST_CHECK_EQUAL(CChainParams::Sandbox(opts)->GetConsensus().nSecpSunsetHeight, 2);
     opts.pq_fork_height = 10;
     BOOST_CHECK_NO_THROW(CChainParams::Sandbox(opts));
     opts.secp_sunset_height = 11;
@@ -632,6 +512,144 @@ BOOST_AUTO_TEST_CASE(secp_sunset_params)
     opts.pq_fork_height.reset();
     opts.secp_sunset_height = 11;
     BOOST_CHECK_THROW(CChainParams::Sandbox(opts), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(pq_heights_by_chain)
+{
+    // F-726: the fork and sunset heights each chain starts with, and what the sandbox options make of them.
+    const auto heights{[](const std::unique_ptr<const CChainParams>& params) {
+        return std::pair{params->GetConsensus().nPQForkHeight, params->GetConsensus().nSecpSunsetHeight};
+    }};
+    using Heights = std::pair<int, int>;
+    constexpr int NEVER{std::numeric_limits<int>::max()};
+    BOOST_CHECK(heights(CreateChainParams(ArgsManager{}, ChainType::MAIN)) == (Heights{27'000, 27'288}));
+    BOOST_CHECK(heights(CreateChainParams(ArgsManager{}, ChainType::PUBLIC_TEST)) == (Heights{1, 2}));
+    BOOST_CHECK(heights(SandboxWith({})) == (Heights{1, 2}));
+    BOOST_CHECK(heights(SandboxWith({"pqfork@50", "secpsunset@60"})) == (Heights{50, 60}));
+    BOOST_CHECK(heights(SandboxWith({"pqfork@50"})) == (Heights{50, NEVER}));
+    BOOST_CHECK(heights(SandboxWith({"pqfork@never"})) == (Heights{NEVER, NEVER}));
+}
+
+BOOST_AUTO_TEST_CASE(pq_psqt_analysis_names_missing_slhdsa_signature)
+{
+    // F-736: a witness v2 input that has its UTXO and lacks only its signature is the signer's, and the
+    // analysis names the SLH-DSA public key (the witness program) whose signature is missing, as it
+    // names the key ID for a secp key.
+    const PQKey k{MakePQKey(0x36)};
+    const uint256 pubkey{Span<const unsigned char>{k.pk}};
+    {
+        Spend s{V2Script(k)};
+        SignatureData sigdata;
+        BOOST_CHECK(!ProduceSignature(FlatSigningProvider{}, MutableTransactionSignatureCreator(s.tx, 0, s.spent.nValue, SIGHASH_DEFAULT), s.spent.scriptPubKey, sigdata));
+        BOOST_CHECK(sigdata.missing_sigs.empty());
+        BOOST_CHECK(sigdata.missing_pubkeys.empty());
+        BOOST_REQUIRE_EQUAL(sigdata.missing_slhdsa_sigs.size(), 1U);
+        BOOST_CHECK(sigdata.missing_slhdsa_sigs[0] == pubkey);
+
+        PartiallySignedQuicksilverTransaction psqtx{s.tx};
+        psqtx.inputs[0].witness_utxo = s.spent;
+        const node::PSQTAnalysis analysis{node::AnalyzePSQT(psqtx)};
+        BOOST_REQUIRE_EQUAL(analysis.inputs.size(), 1U);
+        const node::PSQTInputAnalysis& in{analysis.inputs[0]};
+        BOOST_CHECK(in.has_utxo);
+        BOOST_CHECK(!in.is_final);
+        BOOST_CHECK(in.next == PSQTRole::SIGNER);
+        BOOST_CHECK(analysis.next == PSQTRole::SIGNER);
+        BOOST_CHECK(in.missing_sigs.empty());
+        BOOST_CHECK(in.missing_pubkeys.empty());
+        BOOST_REQUIRE_EQUAL(in.missing_slhdsa_sigs.size(), 1U);
+        BOOST_CHECK(in.missing_slhdsa_sigs[0] == pubkey);
+        BOOST_CHECK_EQUAL(HexStr(in.missing_slhdsa_sigs[0]), HexStr(k.pk));
+    }
+    {
+        // The secp case names the key ID, and nothing under SLH-DSA. Pay-to-pubkey, which named its
+        // pubkey itself, is no spendable type (F-726); a P2PKH input names its key ID as a missing
+        // pubkey, as a PSQT carries no CPubKey derivation paths.
+        const CKey key{GenerateRandomKey()};
+        const CScript p2pkh{GetScriptForDestination(PKHash(key.GetPubKey()))};
+        Spend s{p2pkh};
+        PartiallySignedQuicksilverTransaction psqtx{s.tx};
+        psqtx.inputs[0].non_witness_utxo = MakeTransactionRef(BuildCreditingTransaction(p2pkh, s.spent.nValue));
+        const node::PSQTAnalysis analysis{node::AnalyzePSQT(psqtx)};
+        BOOST_REQUIRE_EQUAL(analysis.inputs.size(), 1U);
+        const node::PSQTInputAnalysis& in{analysis.inputs[0]};
+        BOOST_CHECK(in.next == PSQTRole::UPDATER);
+        BOOST_CHECK(in.missing_sigs.empty());
+        BOOST_REQUIRE_EQUAL(in.missing_pubkeys.size(), 1U);
+        BOOST_CHECK(in.missing_pubkeys[0] == key.GetPubKey().GetID());
+        BOOST_CHECK(in.missing_slhdsa_sigs.empty());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(never_token)
+{
+    // pqfork@never keeps the fork (and so the sunset) off, as on a chain with no pqfork option (F-726).
+    const auto never{SandboxWith({"pqfork@never"})};
+    BOOST_CHECK_EQUAL(never->GetConsensus().nPQForkHeight, std::numeric_limits<int>::max());
+    BOOST_CHECK_EQUAL(never->GetConsensus().nSecpSunsetHeight, std::numeric_limits<int>::max());
+    // A sunset needs a fork below it: never leaves none.
+    BOOST_CHECK_THROW(SandboxWith({"pqfork@never", "secpsunset@11"}), std::runtime_error);
+    // The token is for the fork only, and only the exact word.
+    BOOST_CHECK_THROW(SandboxWith({"secpsunset@never"}), std::runtime_error);
+    BOOST_CHECK_THROW(SandboxWith({"pqfork@Never"}), std::runtime_error);
+    BOOST_CHECK_THROW(SandboxWith({"pqfork@2147483647"}), std::runtime_error);
+    // secpsunset@M alone stays refused.
+    BOOST_CHECK_THROW(SandboxWith({"secpsunset@2"}), std::runtime_error);
+}
+
+// F-726: the unit-test fixtures run post-quantum from block 1 unless they set the heights themselves.
+namespace {
+struct SandboxSetup : BasicTestingSetup {
+    SandboxSetup() : BasicTestingSetup{ChainType::SANDBOX} {}
+};
+struct OwnForkSetup : BasicTestingSetup {
+    OwnForkSetup() : BasicTestingSetup{ChainType::SANDBOX, {.extra_args = {"-testactivationheight=pqfork@77"}}} {}
+};
+struct NeverSetup : BasicTestingSetup {
+    NeverSetup() : BasicTestingSetup{ChainType::SANDBOX, {.extra_args = {"-testactivationheight=pqfork@never"}}} {}
+};
+struct ChainDefaultSetup : BasicTestingSetup {
+    ChainDefaultSetup() : BasicTestingSetup{ChainType::SANDBOX, {.pq_activation = std::nullopt}} {}
+};
+struct OtherHeightsSetup : BasicTestingSetup {
+    OtherHeightsSetup() : BasicTestingSetup{ChainType::SANDBOX, {.pq_activation = std::pair{30, 40}}} {}
+};
+void CheckHeights(int fork, int sunset)
+{
+    BOOST_CHECK_EQUAL(Params().GetConsensus().nPQForkHeight, fork);
+    BOOST_CHECK_EQUAL(Params().GetConsensus().nSecpSunsetHeight, sunset);
+}
+constexpr int OFF{std::numeric_limits<int>::max()};
+} // namespace
+
+BOOST_FIXTURE_TEST_CASE(fixture_pq_activation_default, SandboxSetup) { CheckHeights(1, 2); }
+// A fixture's own pqfork@ gets no injected sunset.
+BOOST_FIXTURE_TEST_CASE(fixture_pq_activation_own_fork, OwnForkSetup) { CheckHeights(77, OFF); }
+BOOST_FIXTURE_TEST_CASE(fixture_pq_activation_never, NeverSetup) { CheckHeights(OFF, OFF); }
+BOOST_FIXTURE_TEST_CASE(fixture_pq_activation_chain_default, ChainDefaultSetup)
+{
+    const auto sandbox{CChainParams::Sandbox({})};
+    CheckHeights(sandbox->GetConsensus().nPQForkHeight, sandbox->GetConsensus().nSecpSunsetHeight);
+}
+BOOST_FIXTURE_TEST_CASE(fixture_pq_activation_other_heights, OtherHeightsSetup) { CheckHeights(30, 40); }
+
+// F-726: TestChain100Setup mines its 100 blocks to coinbasePQKey's witness v2 script, and its
+// CreateValidRelayPoolTransaction signs such a coinbase with SLH-DSA after the PoW tail is set.
+BOOST_FIXTURE_TEST_CASE(fixture_mines_and_spends_v2, TestChain100Setup)
+{
+    BOOST_CHECK_EQUAL(m_coinbase_txns.size(), 100U);
+    for (const auto& coinbase : m_coinbase_txns) {
+        BOOST_CHECK(coinbase->vout[0].scriptPubKey == V2Script(coinbasePQKey));
+    }
+    BOOST_CHECK_EQUAL(m_coinbase_txns[0]->GetValueOut(), 5 * COIN);
+
+    const PQKey dest{MakePQKey(42)};
+    const CAmount amount{m_coinbase_txns[0]->vout[0].nValue};
+    const CMutableTransaction spend{CreateValidRelayPoolTransaction(m_coinbase_txns[0], /*input_vout=*/0, /*input_height=*/1,
+                                                                    coinbaseKey, V2Script(dest), amount, /*submit=*/true)};
+    BOOST_CHECK_EQUAL(spend.vin[0].scriptWitness.stack.size(), 1U);
+    BOOST_CHECK_EQUAL(spend.vin[0].scriptWitness.stack[0].size(), SLHDSA_SIGNATURE_SIZE);
+    BOOST_CHECK(m_node.relaypool->exists(GenTxid::Txid(spend.GetHash())));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

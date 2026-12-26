@@ -10,7 +10,6 @@
 #include <consensus/validation.h>
 #include <core_memusage.h>
 #include <policy/policy.h>
-#include <policy/settings.h>
 #include <primitives/transaction.h>
 #include <util/epochguard.h>
 
@@ -151,7 +150,7 @@ public:
     CTransactionRef GetSharedTx() const { return this->tx; }
     int32_t GetTxSize() const
     {
-        return GetVirtualTransactionSize(nTxWeight, sigOpCost, ::nBytesPerSigOp);
+        return GetVirtualTransactionSize(nTxWeight);
     }
     int32_t GetTxWeight() const { return nTxWeight; }
     std::chrono::seconds GetTime() const { return std::chrono::seconds{nTime}; }

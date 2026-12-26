@@ -21,18 +21,11 @@
 class CPubKey;
 
 enum class TxoutType {
-    NONSTANDARD,
-    // 'standard' transaction types:
-    PUBKEY,
+    NONSTANDARD, //!< Every script that is none of the below; an output with it can never be spent (F-726)
     PUBKEYHASH,
-    SCRIPTHASH,
-    MULTISIG,
     NULL_DATA, //!< unspendable OP_RETURN script that carries data
-    WITNESS_V0_SCRIPTHASH,
     WITNESS_V0_KEYHASH,
-    WITNESS_V1_TAPROOT,
     WITNESS_V2_SLHDSA, //!< Witness v2, 32-byte program: an SLH-DSA-SHA2-128s public key (F-724)
-    WITNESS_UNKNOWN, //!< Only for Witness versions not already defined above
 };
 
 /** Get the name of a TxoutType as a string */
@@ -45,9 +38,9 @@ constexpr bool IsPushdataOp(opcodetype opcode)
 
 /**
  * Parse a scriptPubKey and identify script type for standard scripts. If
- * successful, returns script type and parsed pubkeys or hashes, depending on
- * the type. For example, for a P2SH script, vSolutionsRet will contain the
- * script hash, for P2PKH it will contain the key hash, etc.
+ * successful, returns script type and parsed hashes or public key, depending on
+ * the type: for P2PKH and P2WPKH vSolutionsRet holds the key hash, for witness v2
+ * the 32-byte SLH-DSA public key.
  *
  * @param[in]   scriptPubKey   Script to parse
  * @param[out]  vSolutionsRet  Vector of parsed pubkeys and hashes
@@ -62,15 +55,5 @@ TxoutType Solver(const CScript& scriptPubKey, std::vector<std::vector<unsigned c
  * zero-claim payout, data outputs). Consensus refuses every other output from the fork height.
  */
 bool IsAllowedOutputFromPQFork(const CScript& script);
-
-/** Generate a P2PK script for the given pubkey. */
-CScript GetScriptForRawPubKey(const CPubKey& pubkey);
-
-/** Determine if script is a "multi_a" script. Returns (threshold, keyspans) if so, and nullopt otherwise.
- *  The keyspans refer to bytes in the passed script. */
-std::optional<std::pair<int, std::vector<Span<const unsigned char>>>> MatchMultiA(const CScript& script LIFETIMEBOUND);
-
-/** Generate a multisig script. */
-CScript GetScriptForMultisig(int nRequired, const std::vector<CPubKey>& keys);
 
 #endif // QUICKSILVER_SCRIPT_SOLVER_H

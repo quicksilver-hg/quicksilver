@@ -53,9 +53,21 @@ INVALID_DATA = [
     ("hg1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqvlo8p6", "Invalid Base 32 character", [58]),
     # Witness version 17.
     ("HG130XLXVLHEMJA6C4DQV22UAPCTQUPFHLXM9H8Z3K2E72Q4K9HCZ7VQSTY95K", "Invalid Bech32 address witness version", []),
-    # v1+ program sizes outside 2..40 bytes.
-    ("hg1pw56mu4vm", "Invalid Bech32 address program size (1 byte)", []),
-    ("hg1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kqqkpw8ac", "Invalid Bech32 address program size (41 bytes)", []),
+    # F-726: witness v1 (Taproot) and the other versions but 0 and 2 have no address, whatever the
+    # program size (these were v1 programs of 1 and 41 bytes, refused for their size).
+    ("hg1pw56mu4vm", "Invalid Bech32 address witness version", []),
+    ("hg1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kqqkpw8ac", "Invalid Bech32 address witness version", []),
+    # F-726: these were valid: P2WSH (v0, 32 bytes), P2TR (v1, 32 bytes), and unknown witness
+    # programs (v1/40, v16/2, v2/16, and v1/2, the inherited pay-to-anchor form). Only v0 key hashes
+    # and v2 SLH-DSA keys are addresses now.
+    ("hg1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qk3rwly", "Invalid Bech32 address program size (32 bytes)", []),
+    ("hg1qqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvses68tq77", "Invalid Bech32 address program size (32 bytes)", []),
+    ("hg1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsessstfxz", "Invalid Bech32 address witness version", []),
+    ("hg1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqvl78p6", "Invalid Bech32 address witness version", []),
+    ("hg1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kk88end", "Invalid Bech32 address witness version", []),
+    ("HG1SW50QWDNERH", "Invalid Bech32 address witness version", []),
+    ("hg1zw508d6qejxtdg4y5r3zarvaryvs6zyht", "Invalid Bech32 address program size (16 bytes)", []),
+    ("hg1pfeeskrvalv", "Invalid Bech32 address witness version", []),
     # More than 4 bits of zero padding: 51 data values carry 255 bits, i.e. a
     # 31-byte program plus 7 zero bits.
     ("hg1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hczuqyl36cm", "Invalid padding in Bech32 data section", []),
@@ -65,32 +77,10 @@ VALID_DATA = [
         "HG1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KDL70UT",
         "0014751e76e8199196d454941c45d1b3a323f1433bd6",
     ),
+    # A witness v2 (SLH-DSA) address: 32-byte program, Bech32m.
     (
-        "hg1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qk3rwly",
-        "00201863143c14c5166804bd19203356da136c985678cd4d27a1b8c6329604903262",
-    ),
-    (
-        "hg1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kk88end",
-        "5128751e76e8199196d454941c45d1b3a323f1433bd6751e76e8199196d454941c45d1b3a323f1433bd6",
-    ),
-    ("HG1SW50QWDNERH", "6002751e"),
-    ("hg1zw508d6qejxtdg4y5r3zarvaryvs6zyht", "5210751e76e8199196d454941c45d1b3a323"),
-    (
-        "hg1qqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvses68tq77",
-        "0020000000c4a5cad46221b2a187905e5266362b99d5e91c6ce24d165dab93e86433",
-    ),
-    (
-        "hg1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsessstfxz",
-        "5120000000c4a5cad46221b2a187905e5266362b99d5e91c6ce24d165dab93e86433",
-    ),
-    (
-        "hg1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqvl78p6",
-        "512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
-    ),
-    # OP_1 <0x4e73>, the inherited pay-to-anchor form: an unknown witness program (F-677)
-    (
-        "hg1pfeeskrvalv",
-        "51024e73",
+        "hg1zqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsescdjxgf",
+        "5220000000c4a5cad46221b2a187905e5266362b99d5e91c6ce24d165dab93e86433",
     ),
 ]
 
@@ -121,11 +111,10 @@ class ValidateAddressMainTest(QuicksilverTestFramework):
         for (addr, spk) in VALID_DATA:
             self.check_valid(addr, spk)
 
-        # F-677: pay-to-anchor has no type of its own; its address describes an unknown witness program.
-        info = self.nodes[0].validateaddress("hg1pfeeskrvalv")
+        info = self.nodes[0].validateaddress("hg1zqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsescdjxgf")
         assert_equal(info["iswitness"], True)
-        assert_equal(info["witness_version"], 1)
-        assert_equal(info["witness_program"], "4e73")
+        assert_equal(info["witness_version"], 2)
+        assert_equal(info["witness_program"], "000000c4a5cad46221b2a187905e5266362b99d5e91c6ce24d165dab93e86433")
         assert "isscript" not in info
 
     def run_test(self):

@@ -17,6 +17,9 @@
 class ArgsManager;
 class CChain;
 class CKey;
+namespace pq_test {
+struct PQKey;
+} // namespace pq_test
 enum class OutputType;
 namespace interfaces {
 class Chain;
@@ -35,8 +38,15 @@ static const DatabaseFormat DATABASE_FORMATS[] = {
 //! provably unspendable. Was upstream's "bcrt1qqqq...3xueyj", which no Quicksilver
 //! network can decode -- every user of it hit an IsValidDestination assert.
 const std::string ADDRESS_SANDBOX_UNSPENDABLE = "shg1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq55gtdc";
+//! Sandbox witness v2 address of the all-zero 32-byte program: no SLH-DSA key is known for it, so
+//! coins paid to it can't be spent. Outputs are witness v2 or OP_RETURN from the post-quantum fork
+//! (D8), so this is what a test chain's coinbase pays when it pays no one (F-726).
+const std::string ADDRESS_SANDBOX_V2_UNSPENDABLE = "shg1zqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqk73dm0";
 
 std::unique_ptr<CVault> CreateSyncedVault(interfaces::Chain& chain, CChain& cchain, const CKey& key);
+//! As above, and the vault also holds pq_key as a single-key slh() descriptor, so it owns and can spend the
+//! witness v2 outputs that pay it (the test chains' coinbases from the post-quantum fork, F-726).
+std::unique_ptr<CVault> CreateSyncedVault(interfaces::Chain& chain, CChain& cchain, const CKey& key, const pq_test::PQKey& pq_key);
 
 std::shared_ptr<CVault> TestLoadVault(VaultContext& context);
 std::shared_ptr<CVault> TestLoadVault(std::unique_ptr<VaultDatabase> database, VaultContext& context, uint64_t create_flags);

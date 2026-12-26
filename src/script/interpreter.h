@@ -22,7 +22,6 @@
 class CPubKey;
 class CScript;
 class CScriptNum;
-class XOnlyPubKey;
 struct CScriptWitness;
 
 /** Signature hash types/flags */
@@ -33,7 +32,7 @@ enum
     SIGHASH_SINGLE = 3,
     SIGHASH_ANYONECANPAY = 0x80,
 
-    SIGHASH_DEFAULT = 0, //!< Taproot only; implied when sighash byte is missing, and equivalent to SIGHASH_ALL
+    SIGHASH_DEFAULT = 0, //!< Witness v2 only; implied when the sighash byte is missing, and equivalent to SIGHASH_ALL
     SIGHASH_OUTPUT_MASK = 3,
     SIGHASH_INPUT_MASK = 0x80,
 };
@@ -46,8 +45,7 @@ enum
 enum : uint32_t {
     SCRIPT_VERIFY_NONE      = 0,
 
-    // Evaluate P2SH subscripts (BIP16).
-    SCRIPT_VERIFY_P2SH      = (1U << 0),
+    // Bit 0 was SCRIPT_VERIFY_P2SH (BIP16 evaluation, removed: F-726).
 
     // Passing a non-strict-DER signature or one with undefined hashtype to a checksig operation causes script failure.
     // Evaluating a pubkey that is not (0x04 + 64 bytes) or (0x02 or 0x03 + 32 bytes) by checksig causes script failure.
@@ -61,8 +59,7 @@ enum : uint32_t {
     // (BIP62 rule 5).
     SCRIPT_VERIFY_LOW_S     = (1U << 3),
 
-    // verify dummy stack item consumed by CHECKMULTISIG is of zero-length (BIP62 rule 7).
-    SCRIPT_VERIFY_NULLDUMMY = (1U << 4),
+    // Bit 4 was SCRIPT_VERIFY_NULLDUMMY (OP_CHECKMULTISIG, removed: F-726).
 
     // Using a non-push operator in the scriptSig causes script failure (BIP62 rule 2).
     SCRIPT_VERIFY_SIGPUSHONLY = (1U << 5),
@@ -73,7 +70,7 @@ enum : uint32_t {
     // In addition, whenever a stack element is interpreted as a number, it must be of minimal length (BIP62 rule 4).
     SCRIPT_VERIFY_MINIMALDATA = (1U << 6),
 
-    // Discourage use of NOPs reserved for upgrades (NOP1-10)
+    // Discourage use of NOPs reserved for upgrades (NOP1, NOP4-10)
     //
     // Provided so that nodes can avoid accepting or mining transactions
     // containing executed NOP's whose meaning may change after a soft-fork,
@@ -81,44 +78,31 @@ enum : uint32_t {
     // discouraged NOPs fails the script. This verification flag will never be
     // a mandatory flag applied to scripts in a block. NOPs that are not
     // executed, e.g.  within an unexecuted IF ENDIF block, are *not* rejected.
-    // NOPs that have associated forks to give them new meaning (CLTV, CSV)
-    // are not subject to this rule.
+    // OP_NOP2 and OP_NOP3 (the byte values of OP_CHECKLOCKTIMEVERIFY and
+    // OP_CHECKSEQUENCEVERIFY) are not NOPs: executing either fails the script (F-726).
     SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_NOPS  = (1U << 7),
 
     // Require that only a single stack element remains after evaluation. This changes the success criterion from
     // "At least one stack element must remain, and when interpreted as a boolean, it must be true" to
     // "Exactly one stack element must remain, and when interpreted as a boolean, it must be true".
     // (BIP62 rule 6)
-    // Note: CLEANSTACK should never be used without P2SH or WITNESS.
-    // Note: WITNESS_V0 and TAPSCRIPT script execution have behavior similar to CLEANSTACK as part of their
+    // Note: CLEANSTACK should never be used without WITNESS.
+    // Note: witness v0 keyhash script execution has behavior similar to CLEANSTACK as part of its
     //       consensus rules. It is automatic there and does not need this flag.
     SCRIPT_VERIFY_CLEANSTACK = (1U << 8),
 
-    // Verify CHECKLOCKTIMEVERIFY
-    //
-    // See BIP65 for details.
-    SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY = (1U << 9),
-
-    // support CHECKSEQUENCEVERIFY opcode
-    //
-    // See BIP112 for details
-    SCRIPT_VERIFY_CHECKSEQUENCEVERIFY = (1U << 10),
+    // Bits 9 and 10 were SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY and SCRIPT_VERIFY_CHECKSEQUENCEVERIFY
+    // (removed: F-726; the opcodes fail when executed).
 
     // Support segregated witness
     //
     SCRIPT_VERIFY_WITNESS = (1U << 11),
 
-    // Making v1-v16 witness program non-standard
-    //
-    SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM = (1U << 12),
+    // Bit 12 was SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM (removed: F-726; no witness program is upgradable).
 
-    // Segwit script only: Require the argument of OP_IF/NOTIF to be exactly 0x01 or empty vector
-    //
-    // Note: TAPSCRIPT script execution has behavior similar to MINIMALIF as part of its consensus
-    //       rules. It is automatic there and does not depend on this flag.
-    SCRIPT_VERIFY_MINIMALIF = (1U << 13),
+    // Bit 13 was SCRIPT_VERIFY_MINIMALIF (witness v0 script hash, removed: F-726).
 
-    // Signature(s) must be empty vector if a CHECK(MULTI)SIG operation failed
+    // Signature must be empty vector if a CHECKSIG operation failed
     //
     SCRIPT_VERIFY_NULLFAIL = (1U << 14),
 
@@ -130,26 +114,11 @@ enum : uint32_t {
     //
     SCRIPT_VERIFY_CONST_SCRIPTCODE = (1U << 16),
 
-    // Taproot/Tapscript validation (BIPs 341 & 342)
-    //
-    SCRIPT_VERIFY_TAPROOT = (1U << 17),
+    // Bits 17-20 were the Taproot/Tapscript flags (BIPs 341 & 342, removed: F-726).
 
-    // Making unknown Taproot leaf versions non-standard
-    //
-    SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION = (1U << 18),
+    // Bit 21 was SCRIPT_VERIFY_PQ (removed: F-726; witness v2 is SLH-DSA at every height).
 
-    // Making unknown OP_SUCCESS non-standard
-    SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS = (1U << 19),
-
-    // Making unknown public key versions (in BIP 342 scripts) non-standard
-    SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE = (1U << 20),
-
-    // Witness version 2 with a 32-byte program is an SLH-DSA-SHA2-128s public key (F-724).
-    // Without this flag such outputs are unencumbered, like any other unknown witness program.
-    //
-    SCRIPT_VERIFY_PQ = (1U << 21),
-
-    // secp256k1 sunset (F-724): any attempt to verify a non-empty ECDSA or Schnorr
+    // secp256k1 sunset (F-724): any attempt to verify a non-empty ECDSA
     // signature fails the script (SCRIPT_ERR_SECP_SUNSET). Empty signatures still
     // evaluate to false without verification.
     //
@@ -164,7 +133,7 @@ bool CheckSignatureEncoding(const std::vector<unsigned char> &vchSig, unsigned i
 
 struct PrecomputedTransactionData
 {
-    // BIP341 precomputed data.
+    // Witness v2 (SLH-DSA) precomputed data, laid out as BIP341's.
     // These are single-SHA256, see https://github.com/bitcoin/bips/blob/master/bip-0341.mediawiki#cite_note-16.
     uint256 m_prevouts_single_hash;
     uint256 m_sequences_single_hash;
@@ -172,7 +141,7 @@ struct PrecomputedTransactionData
     uint256 m_spent_amounts_single_hash;
     uint256 m_spent_scripts_single_hash;
     //! Whether the 5 fields above are initialized.
-    bool m_bip341_taproot_ready = false;
+    bool m_pq_ready = false;
 
     // BIP143 precomputed data (double-SHA256).
     uint256 hashPrevouts, hashSequence, hashOutputs;
@@ -201,10 +170,8 @@ struct PrecomputedTransactionData
 
 enum class SigVersion
 {
-    BASE = 0,        //!< Bare scripts and ordinary P2SH redeem scripts
-    WITNESS_V0 = 1,  //!< Witness v0 (P2WPKH and P2WSH); see BIP 141
-    TAPROOT = 2,     //!< Native witness v1 with 32-byte program, key path spending; see BIP 341
-    TAPSCRIPT = 3,   //!< Native witness v1 with 32-byte program, script path spending, leaf version 0xc0; see BIP 342
+    BASE = 0,        //!< Legacy scripts (P2PKH)
+    WITNESS_V0 = 1,  //!< Witness v0 keyhash (P2WPKH); see BIP 141
     WITNESS_V2_PQ = 4, //!< Native witness v2 with 32-byte program: an SLH-DSA-SHA2-128s public key (F-724)
 };
 
@@ -216,53 +183,13 @@ constexpr bool PQSighashCommitsPowTail(int hash_type)
     return hash_type == SIGHASH_DEFAULT || hash_type == SIGHASH_ALL;
 }
 
-struct ScriptExecutionData
-{
-    //! Whether m_tapleaf_hash is initialized.
-    bool m_tapleaf_hash_init = false;
-    //! The tapleaf hash.
-    uint256 m_tapleaf_hash;
-
-    //! Whether m_codeseparator_pos is initialized.
-    bool m_codeseparator_pos_init = false;
-    //! Opcode position of the last executed OP_CODESEPARATOR (or 0xFFFFFFFF if none executed).
-    uint32_t m_codeseparator_pos;
-
-    //! Whether m_annex_present and (when needed) m_annex_hash are initialized.
-    bool m_annex_init = false;
-    //! Whether an annex is present.
-    bool m_annex_present;
-    //! Hash of the annex data.
-    uint256 m_annex_hash;
-
-    //! Whether m_validation_weight_left is initialized.
-    bool m_validation_weight_left_init = false;
-    //! How much validation weight is left (decremented for every successful non-empty signature check).
-    int64_t m_validation_weight_left;
-
-    //! The hash of the corresponding output
-    std::optional<uint256> m_output_hash;
-};
-
 /** Signature hash sizes */
-static constexpr size_t WITNESS_V0_SCRIPTHASH_SIZE = 32;
 static constexpr size_t WITNESS_V0_KEYHASH_SIZE = 20;
-static constexpr size_t WITNESS_V1_TAPROOT_SIZE = 32;
 static constexpr size_t WITNESS_V2_SLHDSA_SIZE = 32;
 /** A witness v2 spend is one stack element: the SLH-DSA-SHA2-128s signature, optionally
  *  followed by one hash-type byte (never SIGHASH_DEFAULT, which is implied by its absence). */
 static constexpr size_t SLHDSA_SIGNATURE_SIZE = 7856;
 
-static constexpr uint8_t TAPROOT_LEAF_MASK = 0xfe;
-static constexpr uint8_t TAPROOT_LEAF_TAPSCRIPT = 0xc0;
-static constexpr size_t TAPROOT_CONTROL_BASE_SIZE = 33;
-static constexpr size_t TAPROOT_CONTROL_NODE_SIZE = 32;
-static constexpr size_t TAPROOT_CONTROL_MAX_NODE_COUNT = 128;
-static constexpr size_t TAPROOT_CONTROL_MAX_SIZE = TAPROOT_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * TAPROOT_CONTROL_MAX_NODE_COUNT;
-
-extern const HashWriter HASHER_TAPSIGHASH; //!< Hasher with tag "TapSighash" pre-fed to it.
-extern const HashWriter HASHER_TAPLEAF;    //!< Hasher with tag "TapLeaf" pre-fed to it.
-extern const HashWriter HASHER_TAPBRANCH;  //!< Hasher with tag "TapBranch" pre-fed to it.
 extern const HashWriter HASHER_PQSIGHASH;  //!< Hasher with tag "QSPQ/SigHash" pre-fed to it (witness v2).
 
 template <class T>
@@ -276,24 +203,9 @@ public:
         return false;
     }
 
-    virtual bool CheckSchnorrSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const
+    virtual bool CheckSLHDSASignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, ScriptError* serror = nullptr) const
     {
         return false;
-    }
-
-    virtual bool CheckSLHDSASignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const
-    {
-        return false;
-    }
-
-    virtual bool CheckLockTime(const CScriptNum& nLockTime) const
-    {
-         return false;
-    }
-
-    virtual bool CheckSequence(const CScriptNum& nSequence) const
-    {
-         return false;
     }
 
     virtual ~BaseSignatureChecker() = default;
@@ -308,8 +220,10 @@ enum class MissingDataBehavior
     FAIL,         //!< Just act as if the signature was invalid
 };
 
+/** The witness v2 (SLH-DSA) signature hash (F-724, F-623): BIP341's key-path message layout under the
+ *  QSPQ/SigHash tag, ending with the proof-of-work tail for SIGHASH_DEFAULT and SIGHASH_ALL. */
 template<typename T>
-bool SignatureHashSchnorr(uint256& hash_out, ScriptExecutionData& execdata, const T& tx_to, uint32_t in_pos, uint8_t hash_type, SigVersion sigversion, const PrecomputedTransactionData& cache, MissingDataBehavior mdb);
+bool SignatureHashPQ(uint256& hash_out, const T& tx_to, uint32_t in_pos, uint8_t hash_type, const PrecomputedTransactionData& cache, MissingDataBehavior mdb);
 
 template <class T>
 class GenericTransactionSignatureChecker : public BaseSignatureChecker
@@ -323,17 +237,13 @@ private:
 
 protected:
     virtual bool VerifyECDSASignature(const std::vector<unsigned char>& vchSig, const CPubKey& vchPubKey, const uint256& sighash) const;
-    virtual bool VerifySchnorrSignature(Span<const unsigned char> sig, const XOnlyPubKey& pubkey, const uint256& sighash) const;
     virtual bool VerifySLHDSASignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, const uint256& sighash) const;
 
 public:
     GenericTransactionSignatureChecker(const T* txToIn, unsigned int nInIn, const CAmount& amountIn, MissingDataBehavior mdb) : txTo(txToIn), m_mdb(mdb), nIn(nInIn), amount(amountIn), txdata(nullptr) {}
     GenericTransactionSignatureChecker(const T* txToIn, unsigned int nInIn, const CAmount& amountIn, const PrecomputedTransactionData& txdataIn, MissingDataBehavior mdb) : txTo(txToIn), m_mdb(mdb), nIn(nInIn), amount(amountIn), txdata(&txdataIn) {}
     bool CheckECDSASignature(const std::vector<unsigned char>& scriptSig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const override;
-    bool CheckSchnorrSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override;
-    bool CheckSLHDSASignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override;
-    bool CheckLockTime(const CScriptNum& nLockTime) const override;
-    bool CheckSequence(const CScriptNum& nSequence) const override;
+    bool CheckSLHDSASignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, ScriptError* serror = nullptr) const override;
 };
 
 using TransactionSignatureChecker = GenericTransactionSignatureChecker<CTransaction>;
@@ -352,40 +262,16 @@ public:
         return m_checker.CheckECDSASignature(scriptSig, vchPubKey, scriptCode, sigversion);
     }
 
-    bool CheckSchnorrSignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override
+    bool CheckSLHDSASignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, ScriptError* serror = nullptr) const override
     {
-        return m_checker.CheckSchnorrSignature(sig, pubkey, sigversion, execdata, serror);
-    }
-
-    bool CheckSLHDSASignature(Span<const unsigned char> sig, Span<const unsigned char> pubkey, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override
-    {
-        return m_checker.CheckSLHDSASignature(sig, pubkey, execdata, serror);
-    }
-
-    bool CheckLockTime(const CScriptNum& nLockTime) const override
-    {
-        return m_checker.CheckLockTime(nLockTime);
-    }
-    bool CheckSequence(const CScriptNum& nSequence) const override
-    {
-        return m_checker.CheckSequence(nSequence);
+        return m_checker.CheckSLHDSASignature(sig, pubkey, serror);
     }
 };
 
-/** Compute the BIP341 tapleaf hash from leaf version & script. */
-uint256 ComputeTapleafHash(uint8_t leaf_version, Span<const unsigned char> script);
-/** Compute the BIP341 tapbranch hash from two branches.
-  * Spans must be 32 bytes each. */
-uint256 ComputeTapbranchHash(Span<const unsigned char> a, Span<const unsigned char> b);
-/** Compute the BIP341 taproot script tree Merkle root from control block and leaf hash.
- *  Requires control block to have valid length (33 + k*32, with k in {0,1,..,128}). */
-uint256 ComputeTaprootMerkleRoot(Span<const unsigned char> control, const uint256& tapleaf_hash);
-
-bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& script, unsigned int flags, const BaseSignatureChecker& checker, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* error = nullptr);
 bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& script, unsigned int flags, const BaseSignatureChecker& checker, SigVersion sigversion, ScriptError* error = nullptr);
 bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, const CScriptWitness* witness, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror = nullptr);
 
-size_t CountWitnessSigOps(const CScript& scriptSig, const CScript& scriptPubKey, const CScriptWitness* witness, unsigned int flags);
+size_t CountWitnessSigOps(const CScript& scriptPubKey, unsigned int flags);
 
 int FindAndDelete(CScript& script, const CScript& b);
 

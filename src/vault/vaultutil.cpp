@@ -53,10 +53,6 @@ VaultDescriptor GenerateVaultDescriptor(const CExtPubKey& master_key, const Outp
         desc_prefix = "wpkh(" + xpub + "/84h";
         break;
     }
-    case OutputType::BECH32M: {
-        // F-677: the vault makes no Taproot descriptor (CVault::RefuseBech32m refuses before this).
-        throw std::runtime_error("GenerateVaultDescriptor: bech32m descriptors are not created");
-    }
     case OutputType::SLHDSA: {
         // F-724: SLH-DSA keys are derived only through hardened steps (m/360h/<coin>h/0h/<0|1>h/<index>h),
         // because each key is made from the BIP32 child's private key and chain code.

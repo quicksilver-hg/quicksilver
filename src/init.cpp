@@ -23,7 +23,6 @@
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
 #include <crypto/cuckatoo/cuckatoo.h>
-#include <deploymentstatus.h>
 #include <gpu/helper_config.h>
 #include <hash.h>
 #include <httprpc.h>
@@ -63,7 +62,6 @@
 #include <node/peerman_args.h>
 #include <node/warnings.h>
 #include <policy/policy.h>
-#include <policy/settings.h>
 #include <protocol.h>
 #include <rpc/blockchain.h>
 #include <rpc/register.h>
@@ -623,17 +621,12 @@ void SetupServerArgs(ArgsManager& argsman)
     SetupChainParamsBaseOptions(argsman);
 
     argsman.AddArg("-acceptnonstdtxn", strprintf("Relay and mine \"non-standard\" transactions (test networks only; default: %u)", DEFAULT_ACCEPT_NON_STD_TXN), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::NODE_RELAY);
-    argsman.AddArg("-bytespersigop", strprintf("Equivalent bytes per sigop in transactions for relay and mining (default: %u)", DEFAULT_BYTES_PER_SIGOP), ArgsManager::ALLOW_ANY, OptionsCategory::NODE_RELAY);
     argsman.AddArg("-datacarrier", strprintf("Relay and mine data carrier transactions (default: %u)", DEFAULT_ACCEPT_DATACARRIER), ArgsManager::ALLOW_ANY, OptionsCategory::NODE_RELAY);
     argsman.AddArg("-datacarriersize",
                    strprintf("Relay and mine transactions whose data-carrying output script "
                              "is of this size or less (default: %u)",
                              MAX_OP_RETURN_RELAY),
                    ArgsManager::ALLOW_ANY, OptionsCategory::NODE_RELAY);
-    // F-677: the relay pool refuses bare multisig outputs with every other output type it does not
-    // take, so -permitbaremultisig was removed. It stays accepted, hidden and ignored, so a
-    // configuration that still sets it starts.
-    argsman.AddHiddenArgs({"-permitbaremultisig"});
     argsman.AddArg("-blockmaxweight=<n>", strprintf("Set maximum BIP141 block weight (default: %d)", DEFAULT_BLOCK_MAX_WEIGHT), ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
     argsman.AddArg("-blockreservedweight=<n>", strprintf("Reserve space for the fixed-size block header plus the largest coinbase transaction the mining software may add to the block. (default: %d).", DEFAULT_BLOCK_RESERVED_WEIGHT), ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
     argsman.AddArg("-blockversion=<n>", "Override block version to test forking scenarios", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::BLOCK_CREATION);
@@ -644,9 +637,6 @@ void SetupServerArgs(ArgsManager& argsman)
     argsman.AddArg("-minewithoutpeers", "Let the background miner start before any peer has sent block headers, so a lone node can mine a test chain. Not available on main, where mining waits until a peer's headers show the node has caught up with the network (default: 1 on sandbox and publictest)", ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
     argsman.AddArg("-minezeroclaim", "Mine blocks that claim no reward: the coinbase pays 0, so neither the block subsidy nor the per-transaction mint allowance is created. Blocks still include and confirm transactions. Requires -minescript with a provably unspendable script, such as 6a. Not for anyone mining for income (default: 0)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::BLOCK_CREATION);
 
-    // The REST interface was removed (F-643). -rest stays accepted, hidden and ignored,
-    // so a configuration that still sets it starts.
-    argsman.AddHiddenArgs({"-rest"});
     argsman.AddArg("-rpcallowip=<ip>", "Allow JSON-RPC connections from specified source. Valid values for <ip> are a single IP (e.g. 1.2.3.4), a network/netmask (e.g. 1.2.3.4/255.255.255.0), a network/CIDR (e.g. 1.2.3.4/24), all ipv4 (0.0.0.0/0), or all ipv6 (::/0). This option can be specified multiple times", ArgsManager::ALLOW_ANY, OptionsCategory::RPC);
     argsman.AddArg("-rpcauth=<userpw>", "Username and HMAC-SHA-256 hashed password for JSON-RPC connections. The field <userpw> comes in the format: <USERNAME>:<SALT>$<HASH>. A canonical python script is included in share/rpcauth. The client then connects normally using the rpcuser=<USERNAME>/rpcpassword=<PASSWORD> pair of arguments. This option can be specified multiple times", ArgsManager::ALLOW_ANY | ArgsManager::SENSITIVE, OptionsCategory::RPC);
     argsman.AddArg("-rpcbind=<addr>[:port]", "Bind to given address to listen for JSON-RPC connections. Do not expose the RPC server to untrusted networks such as the public internet! This option is ignored unless -rpcallowip is also passed. Port is optional and overrides -rpcport. Use [host]:port notation for IPv6. This option can be specified multiple times (default: 127.0.0.1 and ::1 i.e., localhost)", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::RPC);
@@ -688,7 +678,6 @@ static void StartupNotify(const ArgsManager& args)
 
 static bool AppInitServers(NodeContext& node)
 {
-    const ArgsManager& args = *Assert(node.args);
     if (!InitHTTPServer(*Assert(node.shutdown_signal))) {
         return false;
     }
@@ -696,7 +685,6 @@ static bool AppInitServers(NodeContext& node)
     node.rpc_interruption_point = RpcInterruptionPoint;
     if (!StartHTTPRPC(&node))
         return false;
-    if (args.IsArgSet("-rest")) LogInfo(HgLog::INIT, "The REST interface was removed; -rest is ignored\n");
     StartHTTPServer();
     return true;
 }
@@ -997,12 +985,6 @@ bool AppInitParameterInteraction(const ArgsManager& args)
             return InitError(strprintf(_("Specified -blockreservedweight (%d) is lower than minimum safety value of (%d)"), block_reserved_weight, MINIMUM_BLOCK_RESERVED_WEIGHT));
         }
     }
-
-    const int64_t bytes_per_sigop{args.GetIntArg("-bytespersigop", nBytesPerSigOp)};
-    if (bytes_per_sigop < 0 || bytes_per_sigop > std::numeric_limits<unsigned int>::max()) {
-        return InitError(_("-bytespersigop is outside the supported range"));
-    }
-    nBytesPerSigOp = static_cast<unsigned int>(bytes_per_sigop);
 
     if (!g_vault_init_interface.ParameterInteraction()) return false;
 
@@ -1331,7 +1313,6 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
                   args.GetArg("-datadir", ""), fs::PathToString(fs::current_path()));
     }
 
-    if (args.IsArgSet("-permitbaremultisig")) LogInfo(HgLog::INIT, "-permitbaremultisig was removed and is ignored\n");
 
     assert(!node.scheduler);
     node.scheduler = std::make_unique<CScheduler>();

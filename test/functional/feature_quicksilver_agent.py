@@ -31,7 +31,7 @@ from test_framework import slhdsa
 from test_framework.address import key_to_p2wpkh, program_to_witness
 from test_framework.descriptors import descsum_create
 from test_framework.test_framework import QuicksilverTestFramework
-from test_framework.util import assert_equal, assert_raises_process_error, assert_raises_rpc_error, p2p_port
+from test_framework.util import assert_equal, assert_raises_process_error, p2p_port
 from test_framework.vault_util import generate_keypair
 
 
@@ -156,14 +156,14 @@ class QuicksilverAgentTest(QuicksilverTestFramework):
         self.private_descriptor = descsum_create(f"slh({seed})")
         funding_address = node.deriveaddresses(self.funding_descriptor)[0]
         destination = key_to_p2wpkh(dest_pubkey)
-        # From the fork a spend may pay only an slhdsa address (D8).
+        # A spend may pay only an slhdsa address (D4, D8).
         pq_destination = program_to_witness(2, slhdsa.keygen(os.urandom(slhdsa.SEED_SIZE))[0])
         genesis = node.getblockhash(0)
 
-        self._test_sequential_spend_uses_change(funding_address, destination, seed, genesis)
-        self._test_spent_today_is_summed_from_ledger(funding_address, destination, seed, genesis)
+        # D4: the agent pays only slhdsa addresses, at every height (F-726).
+        self._test_sequential_spend_uses_change(funding_address, pq_destination, seed, genesis)
+        self._test_spent_today_is_summed_from_ledger(funding_address, pq_destination, seed, genesis)
         self.generatetoaddress(node, 101, self.funder.getnewaddress())
-        self._test_allotment_unpayable_before_fork(funding_address)
         self.generatetoaddress(node, PQ_FORK - 1 - node.getblockcount(), self.funder.getnewaddress())
         self.funded_request("agent_unrelayed", funding_address, pq_destination, seed, genesis)
         reclaim = self._test_agent_spends_alone(funding_address, pq_destination, destination, seed, genesis)
@@ -287,14 +287,6 @@ class QuicksilverAgentTest(QuicksilverTestFramework):
         assert_equal(len(witness), 1)
         assert_equal(len(witness[0]), 2 * SLHDSA_SIG_SIZE)
         return result, json.dumps(bundle)
-
-    def _test_allotment_unpayable_before_fork(self, funding_address):
-        # Witness v2 outputs are non-standard before the fork and anyone could take them,
-        # which is why the vault refuses to create an allotment before it; nothing can pay one.
-        node = self.nodes[0]
-        assert node.getblockcount() < PQ_FORK - 1
-        assert_equal(node.getaddressinfo(funding_address)["witness_version"], 2)
-        assert_raises_rpc_error(None, f"post-quantum fork height ({PQ_FORK})", self.funder.sendtoaddress, funding_address, 1)
 
     def _test_agent_spends_alone(self, funding_address, destination, non_pq_destination, seed, genesis):
         node = self.nodes[0]

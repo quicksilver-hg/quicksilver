@@ -11,7 +11,6 @@
         <file alias="receiving_addresses">res/icons/receive.png</file>
         <file alias="agent">res/icons/agent.png</file>
         <file alias="editpaste">res/icons/editpaste.png</file>
-        <file alias="editcopy">res/icons/editcopy.png</file>
         <file alias="history">res/icons/history.png</file>
         <file alias="overview">res/icons/overview.png</file>
         <file alias="remove">res/icons/remove.png</file>

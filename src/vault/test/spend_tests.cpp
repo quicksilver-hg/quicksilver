@@ -11,8 +11,10 @@
 #include <crypto/cuckatoo/gpu_devices.h>
 #include <pow.h>
 #include <script/descriptor.h>
+#include <script/interpreter.h>
 #include <script/solver.h>
 #include <test/util/logging.h>
+#include <test/util/pq.h>
 #include <validation.h>
 #include <vault/coincontrol.h>
 #include <vault/spend.h>
@@ -79,22 +81,23 @@ private:
 struct SpendTestingSetup : public TestChain100Setup {
     CpuOnlyGrind cpu_only;
 };
+
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(spend_tests)
 
 BOOST_FIXTURE_TEST_CASE(ExactValueChange, SpendTestingSetup)
 {
-    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
-    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
+    CreateAndProcessBlock({}, pq_test::V2Script(coinbasePQKey));
+    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey, coinbasePQKey);
     const CAmount input_amount{WITH_LOCK(vault->cs_vault, return AvailableCoins(*vault).GetTotalAmount())};
     BOOST_REQUIRE_GT(input_amount, 0);
 
     // Quicksilver is feeless: tiny remainders remain exact-value change.
     auto check_tx = [&vault, input_amount](CAmount leftover_input_amount) {
-        CRecipient recipient{PKHash{}, input_amount - leftover_input_amount};
+        CRecipient recipient{WitnessV2SLHDSA{}, input_amount - leftover_input_amount};
         CCoinControl coin_control;
-        coin_control.m_change_type = OutputType::BASE58;
+        coin_control.m_change_type = OutputType::SLHDSA;
         auto res = CreateTransaction(*vault, {recipient}, /*change_pos=*/std::nullopt, coin_control);
         BOOST_REQUIRE_MESSAGE(res, util::ErrorString(res).original);
         const auto& txr = *res;
@@ -124,8 +127,8 @@ BOOST_FIXTURE_TEST_CASE(vault_duplicated_preset_inputs_test, SpendTestingSetup)
     // Verify that the vault's Coin Selection process does not include pre-selected inputs twice in a transaction.
 
     // Add 4 spendable UTXO, 50 Hg each, to the vault (total balance 200 Hg)
-    for (int i = 0; i < 4; i++) CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
-    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
+    for (int i = 0; i < 4; i++) CreateAndProcessBlock({}, pq_test::V2Script(coinbasePQKey));
+    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey, coinbasePQKey);
 
     LOCK(vault->cs_vault);
     auto available_coins = AvailableCoins(*vault);
@@ -136,7 +139,7 @@ BOOST_FIXTURE_TEST_CASE(vault_duplicated_preset_inputs_test, SpendTestingSetup)
 
     // Try to create a tx that spends more than what preset inputs + vault selected inputs are covering for.
     // The vault can cover up to 200 Hg, and the tx target is 299 Hg.
-    std::vector<CRecipient> recipients{{*Assert(vault->GetNewDestination(OutputType::BECH32, "dummy")),
+    std::vector<CRecipient> recipients{{*Assert(vault->GetNewDestination(OutputType::SLHDSA, "dummy")),
                                            /*nAmount=*/299 * COIN}};
     CCoinControl coin_control;
     coin_control.m_allow_other_inputs = true;
@@ -164,9 +167,9 @@ BOOST_FIXTURE_TEST_CASE(vault_duplicated_preset_inputs_test, SpendTestingSetup)
 // each amount, but the GUI and agent paths reach CreateTransaction with none.
 BOOST_FIXTURE_TEST_CASE(recipient_total_out_of_money_range_is_refused, SpendTestingSetup)
 {
-    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
-    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
-    const CTxDestination dest{*Assert(vault->GetNewDestination(OutputType::BECH32, ""))};
+    CreateAndProcessBlock({}, pq_test::V2Script(coinbasePQKey));
+    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey, coinbasePQKey);
+    const CTxDestination dest{*Assert(vault->GetNewDestination(OutputType::SLHDSA, ""))};
     CCoinControl coin_control;
 
     // A total that overflows int64.
@@ -201,12 +204,12 @@ BOOST_FIXTURE_TEST_CASE(recipient_total_out_of_money_range_is_refused, SpendTest
 // Harmless while size did not affect validity; an under-grind afterwards.
 BOOST_FIXTURE_TEST_CASE(MaximumSignedTxSizeIncludesThePowTail, SpendTestingSetup)
 {
-    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
-    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
+    CreateAndProcessBlock({}, pq_test::V2Script(coinbasePQKey));
+    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey, coinbasePQKey);
 
-    CRecipient recipient{PKHash{}, 1 * COIN};
+    CRecipient recipient{WitnessV2SLHDSA{}, 1 * COIN};
     CCoinControl coin_control;
-    coin_control.m_change_type = OutputType::BASE58;
+    coin_control.m_change_type = OutputType::SLHDSA;
     auto res = CreateTransaction(*vault, {recipient}, /*change_pos=*/std::nullopt, coin_control);
     BOOST_REQUIRE_MESSAGE(res, util::ErrorString(res).original);
     const CTransactionRef tx = res->tx;
@@ -226,10 +229,12 @@ BOOST_FIXTURE_TEST_CASE(MaximumSignedTxSizeIncludesThePowTail, SpendTestingSetup
     const int64_t actual_bytes{static_cast<int64_t>(::GetSerializeSize(TX_WITH_WITNESS(*tx)))};
     BOOST_CHECK_GE(est.bytes, actual_bytes);
     // It must also be a REAL byte count, not the weight proxy. weight is 3*base +
-    // total, so for this zero-witness transaction weight is exactly 4x bytes, and
-    // grinding against weight would have charged four times the required work.
+    // total, and grinding against weight would have charged up to four times the
+    // required work. The witness v2 input (D8) has an empty scriptSig, so the
+    // estimate's base is the finished transaction's own.
     BOOST_CHECK_LT(est.bytes, est.weight);
-    BOOST_CHECK_EQUAL(est.weight, est.bytes * WITNESS_SCALE_FACTOR);
+    const int64_t base_bytes{static_cast<int64_t>(::GetSerializeSize(TX_NO_WITNESS(*tx)))};
+    BOOST_CHECK_EQUAL(est.weight, base_bytes * (WITNESS_SCALE_FACTOR - 1) + est.bytes);
 }
 
 // S0192-A-07: the four-argument estimate takes one spent output per input. A list
@@ -238,12 +243,12 @@ BOOST_FIXTURE_TEST_CASE(MaximumSignedTxSizeIncludesThePowTail, SpendTestingSetup
 // output its vault transaction lacks is refused rather than asserted.
 BOOST_FIXTURE_TEST_CASE(MaximumSignedTxSizeRefusesMismatchedInputs, SpendTestingSetup)
 {
-    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
-    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
+    CreateAndProcessBlock({}, pq_test::V2Script(coinbasePQKey));
+    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey, coinbasePQKey);
 
-    CRecipient recipient{PKHash{}, 1 * COIN};
+    CRecipient recipient{WitnessV2SLHDSA{}, 1 * COIN};
     CCoinControl coin_control;
-    coin_control.m_change_type = OutputType::BASE58;
+    coin_control.m_change_type = OutputType::SLHDSA;
     auto res = CreateTransaction(*vault, {recipient}, /*change_pos=*/std::nullopt, coin_control);
     BOOST_REQUIRE_MESSAGE(res, util::ErrorString(res).original);
     const CTransactionRef tx = res->tx;
@@ -278,16 +283,16 @@ BOOST_FIXTURE_TEST_CASE(MaximumSignedTxSizeRefusesMismatchedInputs, SpendTesting
 // produce a transaction the network rejects.
 BOOST_FIXTURE_TEST_CASE(SignedTransactionCarriesEnoughWork, SpendTestingSetup)
 {
-    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
-    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
+    CreateAndProcessBlock({}, pq_test::V2Script(coinbasePQKey));
+    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey, coinbasePQKey);
 
     // The sandbox's coupling makes the base work 1, so a small transfer needs
     // work 1 and every cycle meets its target: the check below could not fail
     // (F-668, S0207-C-01). The byte and new-output terms still scale, so 150
     // outputs need several cycles' worth of work at the shipped parameters.
-    const std::vector<CRecipient> recipients(150, CRecipient{PKHash{}, COIN / 100});
+    const std::vector<CRecipient> recipients(150, CRecipient{WitnessV2SLHDSA{}, COIN / 100});
     CCoinControl coin_control;
-    coin_control.m_change_type = OutputType::BASE58;
+    coin_control.m_change_type = OutputType::SLHDSA;
     auto res = CreateTransaction(*vault, recipients, /*change_pos=*/std::nullopt, coin_control);
     BOOST_REQUIRE_MESSAGE(res, util::ErrorString(res).original);
     const CTransactionRef tx = res->tx;
@@ -333,8 +338,8 @@ BOOST_FIXTURE_TEST_CASE(SignedTransactionCarriesEnoughWork, SpendTestingSetup)
 //! vault, and writes only nAnchorHeight, nCycle and nPowNonce on a local transaction.
 BOOST_FIXTURE_TEST_CASE(create_transaction_does_not_hold_vault_lock_while_grinding, SpendTestingSetup)
 {
-    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
-    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
+    CreateAndProcessBlock({}, pq_test::V2Script(coinbasePQKey));
+    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey, coinbasePQKey);
 
     std::atomic<bool> probed{false};
     std::atomic<bool> lock_was_available{false};
@@ -351,9 +356,9 @@ BOOST_FIXTURE_TEST_CASE(create_transaction_does_not_hold_vault_lock_while_grindi
         probe.join();
     };
 
-    CRecipient recipient{PKHash{}, 1 * COIN};
+    CRecipient recipient{WitnessV2SLHDSA{}, 1 * COIN};
     CCoinControl coin_control;
-    coin_control.m_change_type = OutputType::BASE58;
+    coin_control.m_change_type = OutputType::SLHDSA;
     auto res = CreateTransaction(*vault, {recipient}, /*change_pos=*/std::nullopt, coin_control,
                                  /*sign=*/true, progress, /*tx_proof_cancel=*/{});
     BOOST_REQUIRE_MESSAGE(res, util::ErrorString(res).original);
@@ -371,8 +376,8 @@ BOOST_FIXTURE_TEST_CASE(create_transaction_does_not_hold_vault_lock_while_grindi
 // to the debug log, which used to say nothing about it.
 BOOST_FIXTURE_TEST_CASE(a_failed_graphics_helper_is_logged_on_the_transfer_path, SpendTestingSetup)
 {
-    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
-    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
+    CreateAndProcessBlock({}, pq_test::V2Script(coinbasePQKey));
+    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey, coinbasePQKey);
 
     // The stub lists one card (its default listing) and exits 2 on every solve.
     const fs::path script{m_path_root / "f727-helper.stub"};
@@ -384,9 +389,9 @@ BOOST_FIXTURE_TEST_CASE(a_failed_graphics_helper_is_logged_on_the_transfer_path,
     CpuOnlyGrind::SetEnv("CUCKATOO_GPU_SOLVER", SOLVER_STUB_PATH);
     cuckatoo::ResetGpuDiscoveryForTesting();
 
-    CRecipient recipient{PKHash{}, 1 * COIN};
+    CRecipient recipient{WitnessV2SLHDSA{}, 1 * COIN};
     CCoinControl coin_control;
-    coin_control.m_change_type = OutputType::BASE58;
+    coin_control.m_change_type = OutputType::SLHDSA;
     {
         ASSERT_DEBUG_LOG("tx-pow: graphics helper failed on device pci:0000:01:00.0 (status=solver-error): the helper exited with code 2");
         auto res = CreateTransaction(*vault, {recipient}, /*change_pos=*/std::nullopt, coin_control);
@@ -437,15 +442,15 @@ BOOST_FIXTURE_TEST_CASE(no_cycle_mode_skips_solver_but_meets_target, NoCycleTest
 // the cause, so the lock is named instead -- in the message and in the log.
 BOOST_FIXTURE_TEST_CASE(signing_failure_names_a_locked_vault, SpendTestingSetup)
 {
-    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
-    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
+    CreateAndProcessBlock({}, pq_test::V2Script(coinbasePQKey));
+    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey, coinbasePQKey);
     BOOST_REQUIRE(vault->EncryptVault(SecureString{"test"}));
     BOOST_REQUIRE(vault->Lock());
     BOOST_REQUIRE(vault->IsLocked());
 
-    CRecipient recipient{PKHash{}, 1 * COIN};
+    CRecipient recipient{WitnessV2SLHDSA{}, 1 * COIN};
     CCoinControl coin_control;
-    coin_control.m_change_type = OutputType::BASE58;
+    coin_control.m_change_type = OutputType::SLHDSA;
     {
         ASSERT_DEBUG_LOG("Signing transaction failed: locked=1");
         auto res = CreateTransaction(*vault, {recipient}, /*change_pos=*/std::nullopt, coin_control);
@@ -457,7 +462,7 @@ BOOST_FIXTURE_TEST_CASE(signing_failure_names_a_locked_vault, SpendTestingSetup)
 // Unlocked but without the key: the message carries the input and its reason.
 BOOST_FIXTURE_TEST_CASE(signing_failure_names_the_input_and_reason, SpendTestingSetup)
 {
-    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    CreateAndProcessBlock({}, pq_test::V2Script(coinbasePQKey));
     auto vault = std::make_unique<CVault>(m_node.chain.get(), "", CreateMockableVaultDatabase());
     {
         LOCK2(vault->cs_vault, ::cs_main);
@@ -467,7 +472,8 @@ BOOST_FIXTURE_TEST_CASE(signing_failure_names_the_input_and_reason, SpendTesting
         vault->SetVaultFlag(VAULT_FLAG_DISABLE_PRIVATE_KEYS);
         FlatSigningProvider provider;
         std::string error;
-        auto descs = Parse("combo(" + HexStr(coinbaseKey.GetPubKey()) + ")", provider, error, /*require_checksum=*/false);
+        // Watch-only for the witness v2 coinbases (outputs are witness v2 from the fork, D8).
+        auto descs = Parse("slh(" + HexStr(coinbasePQKey.pk) + ")", provider, error, /*require_checksum=*/false);
         BOOST_REQUIRE_EQUAL(descs.size(), 1U);
         VaultDescriptor w_desc(std::move(descs.at(0)), 0, 0, 1, 1);
         BOOST_REQUIRE(vault->AddVaultDescriptor(w_desc, provider, "", false));
@@ -483,25 +489,27 @@ BOOST_FIXTURE_TEST_CASE(signing_failure_names_the_input_and_reason, SpendTesting
 
     // One preselected input, so the message's "1 of 1" is fixed.
     const COutPoint spent{WITH_LOCK(vault->cs_vault, return AvailableCoins(*vault).All().at(0).outpoint)};
-    CRecipient recipient{PKHash{}, 1 * COIN};
+    CRecipient recipient{WitnessV2SLHDSA{}, 1 * COIN};
     CCoinControl coin_control;
-    coin_control.m_change_type = OutputType::BASE58;
+    coin_control.m_change_type = OutputType::SLHDSA;
     coin_control.m_allow_other_inputs = false;
     coin_control.Select(spent);
     // A watch-only vault has no change keys of its own.
-    coin_control.destChange = PKHash(coinbaseKey.GetPubKey());
+    coin_control.destChange = WitnessV2SLHDSA{uint256{Span<const unsigned char>{coinbasePQKey.pk}}};
+    // The input is witness v2 (D8): with no key the signer leaves its witness empty, and the
+    // interpreter's reason for that input is the one reported.
     {
-        ASSERT_DEBUG_LOG("Signing transaction failed: input 0 (" + spent.ToString() + "): Unable to sign input, invalid stack size (possibly missing key)");
+        ASSERT_DEBUG_LOG("Signing transaction failed: input 0 (" + spent.ToString() + "): Witness program was passed an empty witness");
         auto res = CreateTransaction(*vault, {recipient}, /*change_pos=*/std::nullopt, coin_control, /*sign=*/true);
         BOOST_REQUIRE(!res);
-        BOOST_CHECK_EQUAL(util::ErrorString(res).original, "Signing transaction failed for input 1 of 1: Unable to sign input, invalid stack size (possibly missing key)");
+        BOOST_CHECK_EQUAL(util::ErrorString(res).original, "Signing transaction failed for input 1 of 1: Witness program was passed an empty witness");
     }
 }
 
 // An input the vault holds no transaction for is reported, not dropped.
 BOOST_FIXTURE_TEST_CASE(signing_reports_an_input_not_in_the_vault, SpendTestingSetup)
 {
-    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
+    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey, coinbasePQKey);
     CMutableTransaction tx;
     tx.vin.emplace_back(COutPoint{Txid::FromUint256(ArithToUint256(1)), 0});
     tx.vout.emplace_back(COIN, CScript{});
@@ -519,12 +527,26 @@ BOOST_FIXTURE_TEST_CASE(signing_reports_an_input_not_in_the_vault, SpendTestingS
 // to 704 weight over the cap (fuzz seed s144: cap 994, one input, two outputs, 1556).
 BOOST_FIXTURE_TEST_CASE(max_tx_weight_caps_the_finished_transaction, SpendTestingSetup)
 {
-    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
-    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
-    const CRecipient recipient{PKHash{}, 1 * COIN};
+    // Fund a second vault with one witness v2 coin (outputs are witness v2 from the
+    // post-quantum fork, D8), so the spend below has one input of a known shape.
+    CreateAndProcessBlock({}, pq_test::V2Script(coinbasePQKey));
+    auto& chainman{*Assert(m_node.chainman)};
+    auto funder = CreateSyncedVault(*m_node.chain, WITH_LOCK(chainman.GetMutex(), return chainman.ActiveChain()), coinbaseKey, coinbasePQKey);
+    const CKey key{GenerateRandomKey()};
+    const pq_test::PQKey pq_key{pq_test::MakePQKey(/*tweak=*/2)};
+    const CTxDestination dest{WitnessV2SLHDSA{uint256{Span<const unsigned char>{pq_key.pk}}}};
+    CCoinControl fund_control;
+    fund_control.m_change_type = OutputType::SLHDSA;
+    const auto funding{CreateTransaction(*funder, {{dest, 5 * COIN}}, /*change_pos=*/std::nullopt, fund_control)};
+    BOOST_REQUIRE_MESSAGE(funding, util::ErrorString(funding).original);
+    CreateAndProcessBlock({CMutableTransaction(*funding->tx)}, pq_test::V2Script(coinbasePQKey));
+    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(chainman.GetMutex(), return chainman.ActiveChain()), key, pq_key);
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(vault->cs_vault, return AvailableCoins(*vault).GetTotalAmount()), 5 * COIN);
+
+    const CRecipient recipient{WitnessV2SLHDSA{}, 1 * COIN};
     const auto create{[&](std::optional<int> cap) {
         CCoinControl coin_control;
-        coin_control.m_change_type = OutputType::BASE58;
+        coin_control.m_change_type = OutputType::SLHDSA;
         coin_control.m_max_tx_weight = cap;
         return CreateTransaction(*vault, {recipient}, /*change_pos=*/std::nullopt, coin_control);
     }};
@@ -535,25 +557,21 @@ BOOST_FIXTURE_TEST_CASE(max_tx_weight_caps_the_finished_transaction, SpendTestin
     BOOST_REQUIRE_EQUAL(uncapped->tx->vin.size(), 1U);
     BOOST_REQUIRE_EQUAL(uncapped->tx->vout.size(), 2U);
     const int weight{static_cast<int>(GetTransactionWeight(*uncapped->tx))};
-    // Selection budgets each signature at 71 bytes with the sighash byte, R ground low. DER
-    // drops a leading zero byte of R or S, so about one signing in 170 gives a signature a
-    // byte shorter, and a scriptSig 4 weight lighter. Each input here spends a P2PK coin,
-    // whose scriptSig is the signature's one-byte push and the signature.
-    const auto short_weight{[](const CTransaction& tx) {
-        int short_bytes{0};
+    // An SLH-DSA signature has one size: the input's witness is one element of exactly
+    // SLHDSA_SIGNATURE_SIZE bytes (SIGHASH_DEFAULT, no hash-type byte), with no shorter
+    // signing to allow for. Its input weighs 41 * 4 + 1 + 3 + 7856 = 8024, a whole number of
+    // virtual bytes, so selection's per-input round-up adds nothing either: selection's bound
+    // is the finished weight.
+    const auto check_v2_witness{[](const CTransaction& tx) {
         for (const CTxIn& txin : tx.vin) {
-            BOOST_REQUIRE(txin.scriptWitness.IsNull());
-            BOOST_REQUIRE(!txin.scriptSig.empty());
-            const unsigned int sig_len{txin.scriptSig[0]};
-            BOOST_REQUIRE_LE(sig_len, 71U);
-            BOOST_REQUIRE_EQUAL(txin.scriptSig.size(), 1U + sig_len);
-            short_bytes += 71 - static_cast<int>(sig_len);
+            BOOST_REQUIRE(txin.scriptSig.empty());
+            BOOST_REQUIRE_EQUAL(txin.scriptWitness.stack.size(), 1U);
+            BOOST_REQUIRE_EQUAL(txin.scriptWitness.stack[0].size(), SLHDSA_SIGNATURE_SIZE);
         }
-        return 4 * short_bytes;
     }};
-    // Selection's bound: the finished weight plus 4 weight per byte a signature fell short.
-    const int bound{weight + short_weight(*uncapped->tx)};
-    BOOST_TEST_MESSAGE("uncapped weight " << weight << ", signature " << int{uncapped->tx->vin.at(0).scriptSig[0]} << " bytes, selection bound " << bound);
+    check_v2_witness(*uncapped->tx);
+    const int bound{weight};
+    BOOST_TEST_MESSAGE("uncapped weight " << weight << ", selection bound " << bound);
 
     // The s144 shape: a cap the transaction exceeds is refused, never overshot.
     const auto over{create(994)};
@@ -567,13 +585,11 @@ BOOST_FIXTURE_TEST_CASE(max_tx_weight_caps_the_finished_transaction, SpendTestin
         BOOST_CHECK_EQUAL(CalculateMaximumSignedTxSize(*uncapped->tx, vault.get(), &coin_control).weight, bound);
     }
 
-    // No input spends a witness program, so selection budgets no witness allowance: a cap
-    // exactly at the bound succeeds (F-714 ruling A), and the transaction weighs the bound
-    // less 4 weight per byte its own signature fell short. With full-length signatures the
-    // bound is the finished weight.
+    // A cap exactly at the bound succeeds (F-714 ruling A), and the transaction weighs the bound.
     const auto at_weight{create(bound)};
     BOOST_REQUIRE_MESSAGE(at_weight, util::ErrorString(at_weight).original);
-    BOOST_CHECK_EQUAL(static_cast<int>(GetTransactionWeight(*at_weight->tx)) + short_weight(*at_weight->tx), bound);
+    check_v2_witness(*at_weight->tx);
+    BOOST_CHECK_EQUAL(static_cast<int>(GetTransactionWeight(*at_weight->tx)), bound);
     // One under the bound is refused at selection, never returned over the cap.
     const auto under{create(bound - 1)};
     if (under) BOOST_ERROR("cap " << bound - 1 << " returned a transaction of weight " << GetTransactionWeight(*under->tx));
@@ -583,27 +599,29 @@ BOOST_FIXTURE_TEST_CASE(max_tx_weight_caps_the_finished_transaction, SpendTestin
 BOOST_FIXTURE_TEST_CASE(max_tx_weight_never_under_budgets_a_witness_spend, SpendTestingSetup)
 {
     // F-714: a spend of a witness program carries the witness marker and flag, which
-    // selection must budget. Fund a second vault with one P2WPKH coin, then spend it under
+    // selection must budget. Fund a second vault with one witness v2 coin (outputs are
+    // witness v2 from the post-quantum fork, D8), then spend it under
     // caps around its finished weight. Selection may refuse a cap the transaction would
     // have met, but must never pass one the finished transaction exceeds: that would reach
     // the final size check as "Transaction too large".
-    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    CreateAndProcessBlock({}, pq_test::V2Script(coinbasePQKey));
     auto& chainman{*Assert(m_node.chainman)};
-    auto funder = CreateSyncedVault(*m_node.chain, WITH_LOCK(chainman.GetMutex(), return chainman.ActiveChain()), coinbaseKey);
+    auto funder = CreateSyncedVault(*m_node.chain, WITH_LOCK(chainman.GetMutex(), return chainman.ActiveChain()), coinbaseKey, coinbasePQKey);
     const CKey witness_key{GenerateRandomKey()};
-    const CTxDestination witness_dest{WitnessV0KeyHash(witness_key.GetPubKey())};
+    const pq_test::PQKey witness_pq_key{pq_test::MakePQKey(/*tweak=*/2)};
+    const CTxDestination witness_dest{WitnessV2SLHDSA{uint256{Span<const unsigned char>{witness_pq_key.pk}}}};
     CCoinControl fund_control;
-    fund_control.m_change_type = OutputType::BASE58;
+    fund_control.m_change_type = OutputType::SLHDSA;
     const auto funding{CreateTransaction(*funder, {{witness_dest, 5 * COIN}}, /*change_pos=*/std::nullopt, fund_control)};
     BOOST_REQUIRE_MESSAGE(funding, util::ErrorString(funding).original);
-    CreateAndProcessBlock({CMutableTransaction(*funding->tx)}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
-    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(chainman.GetMutex(), return chainman.ActiveChain()), witness_key);
+    CreateAndProcessBlock({CMutableTransaction(*funding->tx)}, pq_test::V2Script(coinbasePQKey));
+    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(chainman.GetMutex(), return chainman.ActiveChain()), witness_key, witness_pq_key);
     BOOST_REQUIRE_EQUAL(WITH_LOCK(vault->cs_vault, return AvailableCoins(*vault).GetTotalAmount()), 5 * COIN);
 
-    const CRecipient recipient{PKHash{}, 1 * COIN};
+    const CRecipient recipient{WitnessV2SLHDSA{}, 1 * COIN};
     const auto create{[&](std::optional<int> cap) {
         CCoinControl coin_control;
-        coin_control.m_change_type = OutputType::BECH32;
+        coin_control.m_change_type = OutputType::SLHDSA;
         coin_control.m_max_tx_weight = cap;
         return CreateTransaction(*vault, {recipient}, /*change_pos=*/std::nullopt, coin_control);
     }};
@@ -628,66 +646,61 @@ BOOST_FIXTURE_TEST_CASE(max_tx_weight_never_under_budgets_a_witness_spend, Spend
     BOOST_CHECK(met_a_cap);
 }
 
-BOOST_FIXTURE_TEST_CASE(max_tx_weight_is_tight_for_a_mixed_input_set, SpendTestingSetup)
+BOOST_FIXTURE_TEST_CASE(max_tx_weight_is_tight_for_two_witness_inputs, SpendTestingSetup)
 {
-    // F-714: one spend with a legacy input and a P2WPKH input. The witness gives the
-    // transaction its marker and flag, and the legacy input its empty stack count, which
-    // selection must budget per plain input. Selection sizes a witness input in whole
-    // virtual bytes, so its bound sits above the finished weight by that input's round-up
-    // and by nothing else: a cap at the bound succeeds, and one under it is refused at
-    // selection, never by the final "Transaction too large" check.
-    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    // F-714: one spend with two witness v2 inputs. Selection sizes each witness input in
+    // whole virtual bytes, so its bound sits above the finished weight by the inputs'
+    // round-up and by nothing else: a cap at the bound succeeds, and one under it is
+    // refused at selection, never by the final "Transaction too large" check.
+    CreateAndProcessBlock({}, pq_test::V2Script(coinbasePQKey));
     auto& chainman{*Assert(m_node.chainman)};
-    auto funder = CreateSyncedVault(*m_node.chain, WITH_LOCK(chainman.GetMutex(), return chainman.ActiveChain()), coinbaseKey);
+    auto funder = CreateSyncedVault(*m_node.chain, WITH_LOCK(chainman.GetMutex(), return chainman.ActiveChain()), coinbaseKey, coinbasePQKey);
     const CKey key{GenerateRandomKey()};
+    const pq_test::PQKey pq_key{pq_test::MakePQKey(/*tweak=*/2)};
+    const CTxDestination dest{WitnessV2SLHDSA{uint256{Span<const unsigned char>{pq_key.pk}}}};
     CCoinControl fund_control;
-    fund_control.m_change_type = OutputType::BASE58;
-    const auto funding{CreateTransaction(*funder, {{PKHash(key.GetPubKey()), 3 * COIN}, {WitnessV0KeyHash(key.GetPubKey()), 3 * COIN}},
-                                         /*change_pos=*/std::nullopt, fund_control)};
+    fund_control.m_change_type = OutputType::SLHDSA;
+    const auto funding{CreateTransaction(*funder, {{dest, 2 * COIN}, {dest, 2 * COIN}}, /*change_pos=*/std::nullopt, fund_control)};
     BOOST_REQUIRE_MESSAGE(funding, util::ErrorString(funding).original);
-    CreateAndProcessBlock({CMutableTransaction(*funding->tx)}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
-    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(chainman.GetMutex(), return chainman.ActiveChain()), key);
-    BOOST_REQUIRE_EQUAL(WITH_LOCK(vault->cs_vault, return AvailableCoins(*vault).GetTotalAmount()), 6 * COIN);
+    CreateAndProcessBlock({CMutableTransaction(*funding->tx)}, pq_test::V2Script(coinbasePQKey));
+    auto vault = CreateSyncedVault(*m_node.chain, WITH_LOCK(chainman.GetMutex(), return chainman.ActiveChain()), key, pq_key);
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(vault->cs_vault, return AvailableCoins(*vault).GetTotalAmount()), 4 * COIN);
 
-    // 5 coins out of two 3-coin coins: selection has to take both.
-    const CRecipient recipient{PKHash{}, 5 * COIN};
+    // 3 coins out of two 2-coin coins: selection has to take both.
+    const CRecipient recipient{WitnessV2SLHDSA{}, 3 * COIN};
     const auto create{[&](std::optional<int> cap) {
         CCoinControl coin_control;
-        coin_control.m_change_type = OutputType::BASE58;
+        coin_control.m_change_type = OutputType::SLHDSA;
         coin_control.m_max_tx_weight = cap;
         return CreateTransaction(*vault, {recipient}, /*change_pos=*/std::nullopt, coin_control);
     }};
     const auto uncapped{create(std::nullopt)};
     BOOST_REQUIRE_MESSAGE(uncapped, util::ErrorString(uncapped).original);
     BOOST_REQUIRE_EQUAL(uncapped->tx->vin.size(), 2U);
-    std::optional<size_t> witness_index;
-    for (size_t i{0}; i < uncapped->tx->vin.size(); ++i) {
-        if (uncapped->tx->vin[i].scriptWitness.IsNull()) continue;
-        BOOST_REQUIRE(!witness_index);
-        witness_index = i;
-    }
-    BOOST_REQUIRE(witness_index);
+    for (const CTxIn& txin : uncapped->tx->vin) BOOST_REQUIRE(!txin.scriptWitness.IsNull());
     const int weight{static_cast<int>(GetTransactionWeight(*uncapped->tx))};
 
     // The signed-size estimate counts exact weights: it is the finished weight at the
-    // largest signatures. The witness input's own estimated weight is what one input adds
-    // over none, less the marker and flag its witness brings.
-    int estimate, witness_input_weight;
+    // largest signatures. Each input's own estimated weight is what one input adds over
+    // none, less the marker and flag its witness brings.
+    int estimate, round_up{0};
     {
         LOCK(vault->cs_vault);
         CCoinControl coin_control;
         estimate = CalculateMaximumSignedTxSize(*uncapped->tx, vault.get(), &coin_control).weight;
-        CMutableTransaction only_witness{*uncapped->tx}, no_inputs{*uncapped->tx};
-        only_witness.vin = {uncapped->tx->vin[*witness_index]};
+        CMutableTransaction no_inputs{*uncapped->tx};
         no_inputs.vin.clear();
-        witness_input_weight = CalculateMaximumSignedTxSize(CTransaction{only_witness}, vault.get(), &coin_control).weight -
-                               CalculateMaximumSignedTxSize(CTransaction{no_inputs}, vault.get(), &coin_control).weight - 2;
+        const int64_t none{CalculateMaximumSignedTxSize(CTransaction{no_inputs}, vault.get(), &coin_control).weight};
+        for (const CTxIn& txin : uncapped->tx->vin) {
+            CMutableTransaction only_this{*uncapped->tx};
+            only_this.vin = {txin};
+            const int64_t input_weight{CalculateMaximumSignedTxSize(CTransaction{only_this}, vault.get(), &coin_control).weight - none - 2};
+            round_up += static_cast<int>((WITNESS_SCALE_FACTOR - input_weight % WITNESS_SCALE_FACTOR) % WITNESS_SCALE_FACTOR);
+        }
     }
     BOOST_REQUIRE_GE(estimate, weight);
-    const int round_up{(WITNESS_SCALE_FACTOR - witness_input_weight % WITNESS_SCALE_FACTOR) % WITNESS_SCALE_FACTOR};
     const int bound{estimate + round_up};
-    BOOST_TEST_MESSAGE("mixed spend weight " << weight << ", estimate " << estimate << ", witness input " << witness_input_weight
-                       << " (round-up " << round_up << "), selection bound " << bound);
+    BOOST_TEST_MESSAGE("two-input spend weight " << weight << ", estimate " << estimate << " (round-up " << round_up << "), selection bound " << bound);
 
     const auto at_bound{create(bound)};
     BOOST_REQUIRE_MESSAGE(at_bound, "cap " << bound << ": " << util::ErrorString(at_bound).original);

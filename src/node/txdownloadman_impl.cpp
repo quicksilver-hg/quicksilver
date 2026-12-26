@@ -59,11 +59,7 @@ RejectedTxTodo TxDownloadManager::RelayPoolRejectedTx(const CTransactionRef& ptx
 {
     return m_impl->RelayPoolRejectedTx(ptx, state, nodeid, first_time_failure);
 }
-void TxDownloadManager::RelayPoolRejectedPackage(const Package& package)
-{
-    m_impl->RelayPoolRejectedPackage(package);
-}
-std::pair<bool, std::optional<PackageToValidate>> TxDownloadManager::ReceivedTx(NodeId nodeid, const CTransactionRef& ptx)
+bool TxDownloadManager::ReceivedTx(NodeId nodeid, const CTransactionRef& ptx)
 {
     return m_impl->ReceivedTx(nodeid, ptx);
 }
@@ -92,7 +88,6 @@ std::vector<TxOrphanage::OrphanTxBase> TxDownloadManager::GetOrphanTransactions(
 void TxDownloadManagerImpl::ActiveTipChange()
 {
     RecentRejectsFilter().reset();
-    RecentRejectsReconsiderableFilter().reset();
 }
 
 void TxDownloadManagerImpl::BlockConnected(const std::shared_ptr<const CBlock>& pblock)
@@ -122,7 +117,7 @@ void TxDownloadManagerImpl::BlockDisconnected()
     RecentConfirmedTransactionsFilter().reset();
 }
 
-bool TxDownloadManagerImpl::AlreadyHaveTx(const GenTxid& gtxid, bool include_reconsiderable)
+bool TxDownloadManagerImpl::AlreadyHaveTx(const GenTxid& gtxid)
 {
     const uint256& hash = gtxid.GetHash();
 
@@ -143,8 +138,6 @@ bool TxDownloadManagerImpl::AlreadyHaveTx(const GenTxid& gtxid, bool include_rec
         // help us find non-segwit transactions, saving bandwidth, and should have no false positives.
         if (m_orphanage.HaveTx(Wtxid::FromUint256(hash))) return true;
     }
-
-    if (include_reconsiderable && RecentRejectsReconsiderableFilter().contains(hash)) return true;
 
     if (RecentConfirmedTransactionsFilter().contains(hash)) return true;
 
@@ -183,7 +176,7 @@ bool TxDownloadManagerImpl::AddTxAnnouncement(NodeId peer, const GenTxid& gtxid,
         if (auto orphan_tx{m_orphanage.GetTx(wtxid)}) {
             auto unique_parents{GetUniqueParents(*orphan_tx)};
             std::erase_if(unique_parents, [&](const auto& txid){
-                return AlreadyHaveTx(GenTxid::Txid(txid), /*include_reconsiderable=*/false);
+                return AlreadyHaveTx(GenTxid::Txid(txid));
             });
 
             // The missing parents may have all been rejected or accepted since the orphan was added to the orphanage.
@@ -202,7 +195,7 @@ bool TxDownloadManagerImpl::AddTxAnnouncement(NodeId peer, const GenTxid& gtxid,
     }
 
     // If this is an inv received from a peer and we already have it, we can drop it.
-    if (AlreadyHaveTx(gtxid, /*include_reconsiderable=*/true)) return true;
+    if (AlreadyHaveTx(gtxid)) return true;
 
     auto it = m_peer_info.find(peer);
     if (it == m_peer_info.end()) return false;
@@ -263,7 +256,7 @@ bool TxDownloadManagerImpl::MaybeAddOrphanResolutionCandidate(const std::vector<
     for (const auto& parent_txid : unique_parents) {
         m_txrequest.ReceivedInv(nodeid, GenTxid::Txid(parent_txid), info.m_preferred, now + delay);
     }
-    LogDebug(HgLog::TXPACKAGES, "added peer=%d as a candidate for resolving orphan %s\n", nodeid, wtxid.ToString());
+    LogDebug(HgLog::RELAYPOOL, "added peer=%d as a candidate for resolving orphan %s\n", nodeid, wtxid.ToString());
     return true;
 }
 
@@ -277,7 +270,7 @@ std::vector<GenTxid> TxDownloadManagerImpl::GetRequestsToSend(NodeId nodeid, std
             entry.second.GetHash().ToString(), entry.first);
     }
     for (const GenTxid& gtxid : requestable) {
-        if (!AlreadyHaveTx(gtxid, /*include_reconsiderable=*/false)) {
+        if (!AlreadyHaveTx(gtxid)) {
             LogDebug(HgLog::MESH, "Requesting %s %s peer=%d\n", gtxid.IsWtxid() ? "wtx" : "tx",
                 gtxid.GetHash().ToString(), nodeid);
             requests.emplace_back(gtxid);
@@ -298,32 +291,6 @@ void TxDownloadManagerImpl::ReceivedNotFound(NodeId nodeid, const std::vector<ui
         // completed in TxRequestTracker.
         m_txrequest.ReceivedResponse(nodeid, txhash);
     }
-}
-
-std::optional<PackageToValidate> TxDownloadManagerImpl::Find1P1CPackage(const CTransactionRef& ptx, NodeId nodeid)
-{
-    const auto& parent_wtxid{ptx->GetWitnessHash()};
-
-    Assume(RecentRejectsReconsiderableFilter().contains(parent_wtxid.ToUint256()));
-
-    // Only consider children from this peer. This helps prevent censorship attempts in which an attacker
-    // sends lots of fake children for the parent, and we (unluckily) keep selecting the fake
-    // children instead of the real one provided by the honest peer. Since we track all announcers
-    // of an orphan, this does not exclude parent + orphan pairs that we happened to request from
-    // different peers.
-    const auto package_candidates_same_peer{m_orphanage.GetChildrenFromSamePeer(ptx, nodeid)};
-
-    // These children should be sorted from newest to oldest. In the (probably uncommon) case
-    // of children that replace each other, this helps us accept the highest surplus-work rate
-    // (probably the most recent) one efficiently.
-    for (const auto& child : package_candidates_same_peer) {
-        Package maybe_package{ptx, child};
-        if (!RecentRejectsReconsiderableFilter().contains(GetPackageHash(maybe_package)) &&
-            !RecentRejectsFilter().contains(child->GetHash().ToUint256())) {
-            return PackageToValidate{ptx, child, nodeid, nodeid};
-        }
-    }
-    return std::nullopt;
 }
 
 void TxDownloadManagerImpl::RelayPoolAcceptedTx(const CTransactionRef& tx)
@@ -361,12 +328,10 @@ node::RejectedTxTodo TxDownloadManagerImpl::RelayPoolRejectedTx(const CTransacti
     bool add_extra_compact_tx{first_time_failure};
     // Hashes to pass to AddKnownTx later
     std::vector<Txid> unique_parents;
-    // Populated if failure is reconsiderable and eligible package is found.
-    std::optional<node::PackageToValidate> package_to_validate;
 
     if (state.GetResult() == TxValidationResult::TX_MISSING_INPUTS) {
-        // Only process a new orphan if this is a first time failure, as otherwise it must be either
-        // already in orphanage or from 1p1c processing.
+        // Only process a new orphan if this is a first time failure, as otherwise it must be
+        // already in orphanage.
         if (first_time_failure && !RecentRejectsFilter().contains(ptx->GetWitnessHash().ToUint256())) {
             bool fRejectedParents = false; // It may be the case that the orphans parents have all been rejected
 
@@ -374,34 +339,16 @@ node::RejectedTxTodo TxDownloadManagerImpl::RelayPoolRejectedTx(const CTransacti
             // the same parent txid more than once down below.
             unique_parents = GetUniqueParents(tx);
 
-            // Distinguish between parents in m_lazy_recent_rejects and m_lazy_recent_rejects_reconsiderable.
-            // We can tolerate having up to 1 parent in m_lazy_recent_rejects_reconsiderable since we
-            // submit 1p1c packages. However, fail immediately if any are in m_lazy_recent_rejects.
-            std::optional<Txid> rejected_parent_reconsiderable;
             for (const Txid& parent_txid : unique_parents) {
                 if (RecentRejectsFilter().contains(parent_txid.ToUint256())) {
                     fRejectedParents = true;
                     break;
-                } else if (RecentRejectsReconsiderableFilter().contains(parent_txid.ToUint256()) &&
-                           !m_opts.m_relaypool.exists(GenTxid::Txid(parent_txid))) {
-                    // More than 1 parent in m_lazy_recent_rejects_reconsiderable: 1p1c will not be
-                    // sufficient to accept this package, so just give up here.
-                    if (rejected_parent_reconsiderable.has_value()) {
-                        fRejectedParents = true;
-                        break;
-                    }
-                    rejected_parent_reconsiderable = parent_txid;
                 }
             }
             if (!fRejectedParents) {
                 // Filter parents that we already have.
-                // Exclude m_lazy_recent_rejects_reconsiderable: the missing parent may have been
-                // previously rejected for a reason a package context can change: too
-                // little surplus work against its own conflicts.
-                // A child never supplies work for its parent (see package_no_work_subsidy_tests).
-                // Full-pool rejection is TX_RELAYPOOL_POLICY, not reconsiderable.
                 std::erase_if(unique_parents, [&](const auto& txid){
-                    return AlreadyHaveTx(GenTxid::Txid(txid), /*include_reconsiderable=*/false);
+                    return AlreadyHaveTx(GenTxid::Txid(txid));
                 });
                 const auto now{GetTime<std::chrono::microseconds>()};
                 const auto& wtxid = ptx->GetWitnessHash();
@@ -461,22 +408,7 @@ node::RejectedTxTodo TxDownloadManagerImpl::RelayPoolRejectedTx(const CTransacti
         // We can remove this restriction (and always add wtxids to
         // the filter even for witness stripped transactions) once
         // wtxid-based relay is broadly deployed.
-        if (state.GetResult() == TxValidationResult::TX_RECONSIDERABLE) {
-            // If the result is TX_RECONSIDERABLE, add it to m_lazy_recent_rejects_reconsiderable
-            // because we should not download or submit this transaction by itself again, but may
-            // submit it as part of a package later.
-            RecentRejectsReconsiderableFilter().insert(ptx->GetWitnessHash().ToUint256());
-
-            if (first_time_failure) {
-                // When a transaction fails for TX_RECONSIDERABLE, look for a matching child in the
-                // orphanage, as it is possible that they succeed as a package.
-                LogDebug(HgLog::TXPACKAGES, "tx %s (wtxid=%s) failed but reconsiderable, looking for child in orphanage\n",
-                         ptx->GetHash().ToString(), ptx->GetWitnessHash().ToString());
-                package_to_validate = Find1P1CPackage(ptx, nodeid);
-            }
-        } else {
-            RecentRejectsFilter().insert(ptx->GetWitnessHash().ToUint256());
-        }
+        RecentRejectsFilter().insert(ptx->GetWitnessHash().ToUint256());
         m_txrequest.ForgetTxHash(ptx->GetWitnessHash().ToUint256());
         // If the transaction failed for TX_INPUTS_NOT_STANDARD,
         // then we know that the witness was irrelevant to the policy
@@ -497,22 +429,16 @@ node::RejectedTxTodo TxDownloadManagerImpl::RelayPoolRejectedTx(const CTransacti
     // If the tx failed in ProcessOrphanTx, it should be removed from the orphanage unless the
     // tx was still missing inputs. If the tx was not in the orphanage, EraseTx does nothing and returns 0.
     if (state.GetResult() != TxValidationResult::TX_MISSING_INPUTS && m_orphanage.EraseTx(ptx->GetWitnessHash()) > 0) {
-        LogDebug(HgLog::TXPACKAGES, "   removed orphan tx %s (wtxid=%s)\n", ptx->GetHash().ToString(), ptx->GetWitnessHash().ToString());
+        LogDebug(HgLog::RELAYPOOL, "   removed orphan tx %s (wtxid=%s)\n", ptx->GetHash().ToString(), ptx->GetWitnessHash().ToString());
     }
 
     return RejectedTxTodo{
         .m_should_add_extra_compact_tx = add_extra_compact_tx,
         .m_unique_parents = std::move(unique_parents),
-        .m_package_to_validate = std::move(package_to_validate)
     };
 }
 
-void TxDownloadManagerImpl::RelayPoolRejectedPackage(const Package& package)
-{
-    RecentRejectsReconsiderableFilter().insert(GetPackageHash(package));
-}
-
-std::pair<bool, std::optional<PackageToValidate>> TxDownloadManagerImpl::ReceivedTx(NodeId nodeid, const CTransactionRef& ptx)
+bool TxDownloadManagerImpl::ReceivedTx(NodeId nodeid, const CTransactionRef& ptx)
 {
     const Txid& txid = ptx->GetHash();
     const Wtxid& wtxid = ptx->GetWitnessHash();
@@ -534,7 +460,7 @@ std::pair<bool, std::optional<PackageToValidate>> TxDownloadManagerImpl::Receive
     // already; and an adversary can already relay us old transactions
     // (older than our recency filter) if trying to DoS us, without any need
     // for witness malleation.
-    if (AlreadyHaveTx(GenTxid::Wtxid(wtxid), /*include_reconsiderable=*/false)) {
+    if (AlreadyHaveTx(GenTxid::Wtxid(wtxid))) {
         // If a tx is detected by m_lazy_recent_rejects it is ignored. Because we haven't
         // submitted the tx to our relaypool, we won't have computed a DoS
         // score for it or determined exactly why we consider it invalid.
@@ -550,18 +476,10 @@ std::pair<bool, std::optional<PackageToValidate>> TxDownloadManagerImpl::Receive
         // due to node policy (vs. consensus). So we can't blanket penalize a
         // peer simply for relaying a tx that our m_lazy_recent_rejects has caught,
         // regardless of false positives.
-        return {false, std::nullopt};
-    } else if (RecentRejectsReconsiderableFilter().contains(wtxid.ToUint256())) {
-        // When a transaction is already in m_lazy_recent_rejects_reconsiderable, we shouldn't submit
-        // it by itself again. However, look for a matching child in the orphanage, as it is
-        // possible that they succeed as a package.
-        LogDebug(HgLog::TXPACKAGES, "found tx %s (wtxid=%s) in reconsiderable rejects, looking for child in orphanage\n",
-                 txid.ToString(), wtxid.ToString());
-        return {false, Find1P1CPackage(ptx, nodeid)};
+        return false;
     }
 
-
-    return {true, std::nullopt};
+    return true;
 }
 
 bool TxDownloadManagerImpl::HaveMoreWork(NodeId nodeid)

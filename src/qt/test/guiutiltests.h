@@ -23,6 +23,7 @@ private Q_SLOTS:
     void timeOffsetOfANegativeAgeIsLeftToTheCaller();
     void saveDialogAsksBeforeReplacingTheSuffixedFile();
     void messageBoxHandsOverALiveButton();
+    void dummyAddressIsAWitnessV2FormWithAFailingChecksum();
 #if defined(Q_OS_LINUX)
     void autostartExecArgumentEscapesReservedCharacters_data();
     void autostartExecArgumentEscapesReservedCharacters();

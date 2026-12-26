@@ -93,7 +93,6 @@ BOOST_AUTO_TEST_CASE(descriptor_range_round_trip)
     BOOST_REQUIRE_MESSAGE(desc, error);
     BOOST_CHECK(desc->IsRange());
     BOOST_CHECK(desc->IsSolvable());
-    BOOST_CHECK(desc->IsSingleType());
     BOOST_CHECK(desc->GetOutputType() == OutputType::SLHDSA);
     BOOST_CHECK_EQUAL(*desc->ScriptSize(), 34);
     BOOST_CHECK_EQUAL(*desc->MaxSatisfactionWeight(/*use_max_sig=*/false), 3 + 7856);
@@ -186,10 +185,11 @@ BOOST_AUTO_TEST_CASE(descriptor_refusals)
         BOOST_CHECK_MESSAGE(Parse(str, keys, error, /*require_checksum=*/false).empty(), str);
         BOOST_CHECK_MESSAGE(error.find(expected) != std::string::npos, str + " -> " + error);
     };
-    // Top level only.
-    refused("wsh(" + inner + ")", "Can only have slh() at top level");
-    refused("sh(" + inner + ")", "Can only have slh() at top level");
-    refused("tr(" + EncodeExtKey(VectorMaster()) + "/86h/1h/0h/0/*," + inner + ")", "Can only have slh() at top level");
+    // Top level only. F-726: there are no wrapping descriptors any more, so a wrapper is refused
+    // as an unknown function before slh() is reached.
+    refused("wsh(" + inner + ")", "is not a valid descriptor function");
+    refused("sh(" + inner + ")", "is not a valid descriptor function");
+    refused("tr(" + EncodeExtKey(VectorMaster()) + "/86h/1h/0h/0/*," + inner + ")", "is not a valid descriptor function");
     // Every derivation step hardened, ending in a hardened range.
     refused("slh(" + xprv + "/360h/1h/0h/0/*h)", "every derivation step must be hardened");
     refused("slh(" + xprv + "/360h/1h/0h/0h/*)", "every derivation step must be hardened");
@@ -235,7 +235,7 @@ BOOST_AUTO_TEST_CASE(sign_through_produce_signature)
             BOOST_CHECK_EQUAL(sigdata.scriptWitness.stack[0].size(), SLHDSA_SIGNATURE_SIZE + (hash_type == SIGHASH_DEFAULT ? 0 : 1));
             const MutableTransactionSignatureChecker checker{&tx, i, spent[i].nValue, txdata, MissingDataBehavior::FAIL};
             ScriptError serror;
-            BOOST_CHECK(VerifyScript(CScript{}, spk, &sigdata.scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_PQ, checker, &serror));
+            BOOST_CHECK(VerifyScript(CScript{}, spk, &sigdata.scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS, checker, &serror));
             BOOST_CHECK_EQUAL(serror, SCRIPT_ERR_OK);
         }
     }
@@ -253,8 +253,6 @@ BOOST_AUTO_TEST_CASE(sign_through_produce_signature)
     BOOST_CHECK(ProduceSignature(provider, DUMMY_SIGNATURE_CREATOR, spk, dummy));
     BOOST_REQUIRE_EQUAL(dummy.scriptWitness.stack.size(), 1U);
     BOOST_CHECK_EQUAL(dummy.scriptWitness.stack[0].size(), SLHDSA_SIGNATURE_SIZE);
-    BOOST_CHECK(SignerVerifyFlags(spk) & SCRIPT_VERIFY_PQ);
-    BOOST_CHECK(!(SignerVerifyFlags(GetScriptForDestination(WitnessV0KeyHash{VectorMaster().key.GetPubKey()})) & SCRIPT_VERIFY_PQ));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

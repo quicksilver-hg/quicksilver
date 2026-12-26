@@ -895,7 +895,8 @@ class P2PDataStore(P2PInterface):
                     assert tx.hash not in raw_relaypool, "{} tx found in relaypool".format(tx.hash)
 
 class P2PTxInvStore(P2PInterface):
-    """A P2PInterface which stores a count of how many times each txid has been announced."""
+    """A P2PInterface which stores a count of how many times each tx hash (a wtxid under
+    wtxid relay, else a txid) has been announced."""
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.tx_invs_received = defaultdict(int)
@@ -905,18 +906,21 @@ class P2PTxInvStore(P2PInterface):
         # Store how many times invs have been received for each tx.
         for i in message.inv:
             if (i.type == MSG_TX) or (i.type == MSG_WTX):
-                # save txid
+                # save the announced hash
                 self.tx_invs_received[i.hash] += 1
 
     def get_invs(self):
         with p2p_lock:
             return list(self.tx_invs_received.keys())
 
-    def wait_for_broadcast(self, txns, *, timeout=60):
-        """Waits for the txns (list of txids) to complete initial broadcast.
+    def wait_for_broadcast(self, wtxids, *, timeout=60):
+        """Waits for the transactions (a list of wtxids) to complete initial broadcast.
         The relaypool should mark unbroadcast=False for these transactions.
+
+        The peer relays by wtxid (BIP339), so the invs carry wtxids. Every spend from the
+        post-quantum fork carries a witness, so its wtxid is not its txid (F-726).
         """
-        # Wait until invs have been received (and getdatas sent) for each txid.
-        self.wait_until(lambda: set(self.tx_invs_received.keys()) == set([int(tx, 16) for tx in txns]), timeout=timeout)
+        # Wait until invs have been received (and getdatas sent) for each wtxid.
+        self.wait_until(lambda: set(self.tx_invs_received.keys()) == set([int(wtxid, 16) for wtxid in wtxids]), timeout=timeout)
         # Flush messages and wait for the getdatas to be processed
         self.sync_with_ping()

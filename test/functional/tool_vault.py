@@ -12,9 +12,10 @@ import subprocess
 import textwrap
 
 from collections import OrderedDict
+from decimal import Decimal
 
 from test_framework.test_framework import QuicksilverTestFramework
-from test_framework.txpow import prove_raw_tx_pow
+from test_framework.txpow import prove_then_sign
 from test_framework.util import (
     assert_equal,
     assert_greater_than,
@@ -75,7 +76,12 @@ class ToolVaultTest(QuicksilverTestFramework):
 
     def get_expected_info_output(self, name="", transactions=0, keypool=2, address=0, imported_privs=0):
         vault_name = self.default_vault_name if name == "" else name
-        output_types = 2  # Base58, Bech32; a new vault has no Taproot (Bech32m) descriptor (D5)
+        # A new vault holds the slhdsa pair only (F-726), with its look-ahead made whether or not
+        # the vault is attached to a chain. Past the post-quantum fork the imported coinbase key is
+        # one slh() address rather than a legacy key's two (test chains are post-quantum from block 1).
+        post_fork = self.nodes[0].pq_fork_height == 1
+        output_types = 1
+        addresses_per_import = 1 if post_fork else 2
         return textwrap.dedent('''\
             Vault info
             ==========
@@ -87,7 +93,7 @@ class ToolVaultTest(QuicksilverTestFramework):
             Keypool Size: %d
             Transactions: %d
             Address Book: %d
-        ''' % (vault_name, keypool * output_types, transactions, imported_privs * 2 + address))
+        ''' % (vault_name, keypool * output_types, transactions, imported_privs * addresses_per_import + address))
 
     def read_dump(self, filename):
         dump = OrderedDict()
@@ -244,7 +250,8 @@ class ToolVaultTest(QuicksilverTestFramework):
         shasum_before = self.vault_shasum()
         timestamp_before = self.vault_timestamp()
         self.log.debug('Vault file timestamp before calling create: {}'.format(timestamp_before))
-        out = "Topping up keypool...\n" + self.get_expected_info_output(name="foo", keypool=2000)
+        # The slhdsa pair keeps a look-ahead of 20 each (SLHDSA_KEYPOOL_SIZE), below -keypool's 1,000.
+        out = "Topping up keypool...\n" + self.get_expected_info_output(name="foo", keypool=40)
         p = self.quicksilver_vault_process('-vault=foo', 'create')
         stdout, stderr = p.communicate()
         assert_equal(p.poll(), 0)
@@ -274,9 +281,9 @@ class ToolVaultTest(QuicksilverTestFramework):
         self.log.debug('Vault file timestamp after calling getvaultinfo: {}'.format(timestamp_after))
 
         assert_equal(0, out['txcount'])
-        # 1000 keys for each of the two default address types (no Taproot, D5)
-        assert_equal(2000, out['keypoolsize'])
-        assert_equal(2000, out['keypoolsize_hd_internal'])
+        # The tool made the slh() pair only (F-726), each with min(-keypool, 20) = 20 keys at its default -keypool.
+        assert_equal(20, out['keypoolsize'])
+        assert_equal(20, out['keypoolsize_hd_internal'])
 
         self.log_vault_timestamp_comparison(timestamp_before, timestamp_after)
         assert_equal(timestamp_before, timestamp_after)
@@ -373,7 +380,8 @@ class ToolVaultTest(QuicksilverTestFramework):
 
         def limit_file_size():
             signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-            resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+            # Below the dump's size: a new vault's dump (the slh() pair only, F-726) is about 3 KiB.
+            resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
 
         args = [self.options.quicksilvervault, f'-datadir={self.nodes[0].datadir_path}', f'-chain={self.chain}',
                 '-vault=todump', f'-dumpfile={dump_path}', 'dump']
@@ -405,11 +413,11 @@ class ToolVaultTest(QuicksilverTestFramework):
 
         self.nodes[0].createvault("conflicts")
         vault = self.nodes[0].get_vault_rpc("conflicts")
-        def_vault.sendtoaddress(vault.getnewaddress(), 10)
+        def_vault.sendtoaddress(vault.getnewaddress(), 1)
         self.generate(self.nodes[0], 1)
 
         # parent tx
-        parent_txid = vault.sendtoaddress(vault.getnewaddress(), 9)
+        parent_txid = vault.sendtoaddress(vault.getnewaddress(), Decimal("0.9"))
         parent_txid_bytes = bytes.fromhex(parent_txid)[::-1]
         conflict_utxo = vault.gettransaction(txid=parent_txid, verbose=True)["decoded"]["vin"][0]
 
@@ -419,7 +427,7 @@ class ToolVaultTest(QuicksilverTestFramework):
         locktime = 500000000 # Use locktime as nonce, starting at unix timestamp minimum
         addr = vault.getnewaddress()
         while True:
-            child_send_res = vault.send(outputs=[{addr: 8}], add_to_vault=False, locktime=locktime)
+            child_send_res = vault.send(outputs=[{addr: Decimal("0.8")}], add_to_vault=False, locktime=locktime)
             child_txid = child_send_res["txid"]
             child_txid_bytes = bytes.fromhex(child_txid)[::-1]
             if (child_txid_bytes > parent_txid_bytes):
@@ -428,9 +436,9 @@ class ToolVaultTest(QuicksilverTestFramework):
             locktime += 1
 
         # conflict with parent
-        conflict_unsigned = self.nodes[0].createrawtransaction(inputs=[conflict_utxo], outputs=[{vault.getnewaddress(): 10}])
-        conflict_signed = vault.signrawtransactionwithvault(conflict_unsigned)["hex"]
-        conflict_txid = self.nodes[0].sendrawtransaction(prove_raw_tx_pow(conflict_signed, self.nodes[0]))
+        conflict_unsigned = self.nodes[0].createrawtransaction(inputs=[conflict_utxo], outputs=[{vault.getnewaddress(): 1}])
+        conflict_signed = prove_then_sign(vault, conflict_unsigned, node=self.nodes[0])["hex"]
+        conflict_txid = self.nodes[0].sendrawtransaction(conflict_signed)
         self.generate(self.nodes[0], 1)
         assert_equal(vault.gettransaction(txid=parent_txid)["confirmations"], -1)
         assert_equal(vault.gettransaction(txid=child_txid)["confirmations"], -1)
@@ -439,18 +447,7 @@ class ToolVaultTest(QuicksilverTestFramework):
         self.stop_node(0)
 
         # Vault tool should successfully give info for this vault
-        expected_output = textwrap.dedent('''\
-            Vault info
-            ==========
-            Name: conflicts
-            Format: sqlite
-            Descriptors: yes
-            Encrypted: no
-            HD (hd seed available): yes
-            Keypool Size: 4
-            Transactions: 4
-            Address Book: 4
-        ''')
+        expected_output = self.get_expected_info_output(name="conflicts", transactions=4, address=4)
         self.assert_tool_output(expected_output, "-vault=conflicts", "info")
 
     def test_dump_very_large_records(self):
@@ -463,12 +460,13 @@ class ToolVaultTest(QuicksilverTestFramework):
         # SQLite can store large records across overflow pages.
         # in one or more overflow pages. We want to make sure that our tooling can dump such
         # records, even when they span multiple pages. To make a large record, we just need
-        # to make a very big transaction.
+        # to make a very big transaction. Past the post-quantum fork every input carries an SLH-DSA
+        # signature of about 8 kB, so a dozen inputs pass 70 kB where 500 base58 inputs once did.
         self.generate(self.nodes[0], 101)
         def_vault = self.nodes[0].get_vault_rpc(self.default_vault_name)
         outputs = {}
-        for i in range(500):
-            outputs[vault.getnewaddress(address_type="base58")] = 0.01
+        for i in range(12):
+            outputs[vault.getnewaddress()] = 0.01
         def_vault.sendmany(amounts=outputs)
         self.generate(self.nodes[0], 1)
         send_res = vault.sendall([def_vault.getnewaddress()])

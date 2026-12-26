@@ -48,7 +48,7 @@ class QuicksilverGbtTest(QuicksilverTestFramework):
     def run_test(self):
         node = self.nodes[0]
         node.createvault(vault_name="m")
-        addr = node.getnewaddress(address_type="bech32")
+        addr = node.getnewaddress()
         self.generatetoaddress(node, 110, addr)
 
         # a feeless mint-bearing tx (vault grinds the real per-tx proof) -> ΣC > 0
@@ -56,7 +56,7 @@ class QuicksilverGbtTest(QuicksilverTestFramework):
         entry = node.getrelaypoolentry(txid)
         assert "fees" not in entry
 
-        tmpl = node.getblocktemplate({"rules": ["segwit"]})
+        tmpl = node.getblocktemplate({})
         tx_entry = next(t for t in tmpl["transactions"] if t["txid"] == txid)
         assert "fee" not in tx_entry
         assert_equal(tx_entry["mintvalue"], 100000000)
@@ -79,7 +79,7 @@ class QuicksilverGbtTest(QuicksilverTestFramework):
 
         # proposal mode: a well-formed assembled block validates (PoW skipped per BIP23)
         block = self._assemble_and_solve(tmpl, script)
-        prop = node.getblocktemplate({"rules": ["segwit"], "mode": "proposal",
+        prop = node.getblocktemplate({"mode": "proposal",
                                       "data": block.serialize().hex()})
         assert prop is None, f"valid proposal rejected: {prop}"
 
@@ -87,7 +87,7 @@ class QuicksilverGbtTest(QuicksilverTestFramework):
         bad = self._assemble_and_solve(tmpl, script)
         bad.hashMerkleRoot ^= 1
         bad.rehash()
-        rej = node.getblocktemplate({"rules": ["segwit"], "mode": "proposal",
+        rej = node.getblocktemplate({"mode": "proposal",
                                      "data": bad.serialize().hex()})
         assert rej is not None, "tampered proposal was not rejected"
 
@@ -99,7 +99,7 @@ class QuicksilverGbtTest(QuicksilverTestFramework):
         assert_equal(node.gettransaction(txid)["confirmations"], 1)
 
         # longpoll id advances after the new tip
-        tmpl2 = node.getblocktemplate({"rules": ["segwit"]})
+        tmpl2 = node.getblocktemplate({})
         assert tmpl2["longpollid"] != longpoll_before, "longpollid did not advance"
         self.log.info("Quicksilver GBT external-miner round-trip + proposal + longpoll: PASS")
 

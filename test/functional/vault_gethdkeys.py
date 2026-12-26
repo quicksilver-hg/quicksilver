@@ -29,8 +29,6 @@ class VaultGetHDKeyTest(QuicksilverTestFramework):
         self.test_basic_gethdkeys()
         self.test_ranged_imports()
         self.test_lone_key_imports()
-        self.test_ranged_multisig()
-        self.test_mixed_multisig()
 
     def test_basic_gethdkeys(self):
         self.log.info("Test gethdkeys basics")
@@ -140,56 +138,6 @@ class VaultGetHDKeyTest(QuicksilverTestFramework):
         assert_equal(qpub_info[0]["qpub"], qpub)
         assert_equal(qpub_info[0]["has_private"], False)
         assert "qprv" not in qpub_info[0]
-
-    def test_ranged_multisig(self):
-        self.log.info("HD keys of a multisig appear in gethdkeys")
-        def_vault = self.nodes[0].get_vault_rpc(self.default_vault_name)
-        self.nodes[0].createvault("ranged_multisig")
-        vault = self.nodes[0].get_vault_rpc("ranged_multisig")
-
-        qpub1 = vault.gethdkeys()[0]["qpub"]
-        qprv1 = vault.gethdkeys(private=True)[0]["qprv"]
-        qpub2 = def_vault.gethdkeys()[0]["qpub"]
-
-        prv_multi_desc = descsum_create(f"wsh(multi(2,{qprv1}/*,{qpub2}/*))")
-        pub_multi_desc = descsum_create(f"wsh(multi(2,{qpub1}/*,{qpub2}/*))")
-        assert_equal(vault.importdescriptors([{"desc": prv_multi_desc, "timestamp": "now"}])[0]["success"], True)
-
-        qpub_info = vault.gethdkeys()
-        assert_equal(len(qpub_info), 2)
-        for x in qpub_info:
-            if x["qpub"] == qpub1:
-                found_desc = next((d for d in qpub_info[0]["descriptors"] if d["desc"] == pub_multi_desc), None)
-                assert found_desc is not None
-                assert_equal(found_desc["active"], False)
-            elif x["qpub"] == qpub2:
-                assert_equal(len(x["descriptors"]), 1)
-                assert_equal(x["descriptors"][0]["desc"], pub_multi_desc)
-                assert_equal(x["descriptors"][0]["active"], False)
-            else:
-                assert False
-
-    def test_mixed_multisig(self):
-        self.log.info("Non-HD keys of a multisig do not appear in gethdkeys")
-        def_vault = self.nodes[0].get_vault_rpc(self.default_vault_name)
-        self.nodes[0].createvault("single_multisig")
-        vault = self.nodes[0].get_vault_rpc("single_multisig")
-
-        qpub = vault.gethdkeys()[0]["qpub"]
-        qprv = vault.gethdkeys(private=True)[0]["qprv"]
-        pub = def_vault.getaddressinfo(def_vault.getnewaddress())["pubkey"]
-
-        prv_multi_desc = descsum_create(f"wsh(multi(2,{qprv},{pub}))")
-        pub_multi_desc = descsum_create(f"wsh(multi(2,{qpub},{pub}))")
-        import_res = vault.importdescriptors([{"desc": prv_multi_desc, "timestamp": "now"}])
-        assert_equal(import_res[0]["success"], True)
-
-        qpub_info = vault.gethdkeys()
-        assert_equal(len(qpub_info), 1)
-        assert_equal(qpub_info[0]["qpub"], qpub)
-        found_desc = next((d for d in qpub_info[0]["descriptors"] if d["desc"] == pub_multi_desc), None)
-        assert found_desc is not None
-        assert_equal(found_desc["active"], False)
 
 
 if __name__ == '__main__':

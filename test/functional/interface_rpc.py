@@ -11,6 +11,7 @@ import subprocess
 from dataclasses import dataclass
 from threading import Thread
 
+from test_framework.address import ADDRESS_SHG1_V2_UNSPENDABLE
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.util import assert_equal, assert_greater_than_or_equal
 
@@ -214,8 +215,9 @@ class RPCInterfaceTest(QuicksilverTestFramework):
         # Not notification: has "id" field
         expect_http_rpc_status(200, None,                   self.nodes[0], "getblockcount", [])
         block_count = self.nodes[0].getblockcount()
-        # Notification response status code: HTTP_NO_CONTENT
-        expect_http_rpc_status(204, None,                   self.nodes[0], "generatetoaddress", [1, "shg1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqtsgs9d"], True)
+        # Notification response status code: HTTP_NO_CONTENT. The coinbase pays the unspendable
+        # witness v2 address (was the v0 one): from block 1 outputs are witness v2 or OP_RETURN only.
+        expect_http_rpc_status(204, None,                   self.nodes[0], "generatetoaddress", [1, ADDRESS_SHG1_V2_UNSPENDABLE], True)
         # The command worked even though there was no response
         assert_equal(block_count + 1, self.nodes[0].getblockcount())
         # No error response for notifications even if they are invalid

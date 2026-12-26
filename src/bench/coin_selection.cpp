@@ -151,7 +151,7 @@ static void ExactSearchExhaustion(benchmark::Bench& bench)
 }
 
 // S0304-B-02: a pool no single OutputType can fund but the mixed pool can.
-// 600 COIN of BECH32 and 600 COIN of BECH32M against a 1000 COIN target: each
+// 600 COIN of BECH32 and 600 COIN of BASE58 against a 1000 COIN target: each
 // type alone falls short, so AttemptSelection must take the mixed path, and the
 // same pool without mixing must fail.
 static void CoinSelectionMixedOutputTypes(benchmark::Bench& bench)
@@ -166,11 +166,11 @@ static void CoinSelectionMixedOutputTypes(benchmark::Bench& bench)
     addCoin(600 * COIN, vault, wtxs);
     vault::CoinsResult available_coins;
     std::set<COutPoint> bech32_outpoints;
-    std::set<COutPoint> bech32m_outpoints;
+    std::set<COutPoint> base58_outpoints;
     for (size_t i = 0; i < wtxs.size(); ++i) {
         const COutPoint outpoint{wtxs[i]->GetHash(), 0};
-        const OutputType type{i == 0 ? OutputType::BECH32 : OutputType::BECH32M};
-        (i == 0 ? bech32_outpoints : bech32m_outpoints).insert(outpoint);
+        const OutputType type{i == 0 ? OutputType::BECH32 : OutputType::BASE58};
+        (i == 0 ? bech32_outpoints : base58_outpoints).insert(outpoint);
         available_coins.Add(type, COutput{outpoint, wtxs[i]->tx->vout.at(0), /*depth=*/6 * 24, BENCH_INPUT_BYTES, /*solvable=*/true, /*safe=*/true, wtxs[i]->GetTxTime(), /*from_me=*/true});
     }
 
@@ -186,12 +186,12 @@ static void CoinSelectionMixedOutputTypes(benchmark::Bench& bench)
     const auto check = [&](const util::Result<vault::SelectionResult>& result) {
         assert(result);
         bool has_bech32{false};
-        bool has_bech32m{false};
+        bool has_base58{false};
         for (const auto& input : result->GetInputSet()) {
             has_bech32 |= bech32_outpoints.count(input->outpoint) > 0;
-            has_bech32m |= bech32m_outpoints.count(input->outpoint) > 0;
+            has_base58 |= base58_outpoints.count(input->outpoint) > 0;
         }
-        assert(has_bech32 && has_bech32m);
+        assert(has_bech32 && has_base58);
         assert(result->GetSelectedValue() == 1200 * COIN);
     };
     check(AttemptSelection(1000 * COIN, group, coin_selection_params, /*allow_mixed_output_types=*/true));

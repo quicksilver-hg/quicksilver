@@ -9,7 +9,6 @@
 #include <node/miner.h>
 #include <node/txdownloadman.h>
 #include <node/txdownloadman_impl.h>
-#include <policy/packages.h>
 #include <test/fuzz/FuzzedDataProvider.h>
 #include <test/fuzz/fuzz.h>
 #include <test/fuzz/util.h>
@@ -43,7 +42,6 @@ static TxValidationResult TESTED_TX_RESULTS[] = {
     TxValidationResult::TX_CONFLICT,
     TxValidationResult::TX_RELAYPOOL_POLICY,
     // Skip TX_NO_RELAYPOOL
-    TxValidationResult::TX_RECONSIDERABLE,
 };
 
 // Precomputed transactions. Some may conflict with each other.
@@ -152,18 +150,6 @@ void initialize()
     }
 }
 
-void CheckPackageToValidate(const node::PackageToValidate& package_to_validate, NodeId peer)
-{
-    Assert(package_to_validate.m_senders.size() == 2);
-    Assert(package_to_validate.m_senders.front() == peer);
-    Assert(package_to_validate.m_senders.back() < NUM_PEERS);
-
-    // Package is a 1p1c
-    const auto& package = package_to_validate.m_txns;
-    Assert(IsChildWithParents(package));
-    Assert(package.size() == 2);
-}
-
 FUZZ_TARGET(txdownloadman, .init = initialize)
 {
     SeedRandomStateForTest(SeedRand::ZEROS);
@@ -237,14 +223,6 @@ FUZZ_TARGET(txdownloadman, .init = initialize)
             },
             [&] {
                 txdownloadman.ReceivedTx(rand_peer, rand_tx);
-                const auto& [should_validate, maybe_package] = txdownloadman.ReceivedTx(rand_peer, rand_tx);
-                // The only possible results should be:
-                // - Don't validate the tx, no package.
-                // - Don't validate the tx, package.
-                // - Validate the tx, no package.
-                // The only combination that doesn't make sense is validate both tx and package.
-                Assert(!(should_validate && maybe_package.has_value()));
-                if (maybe_package.has_value()) CheckPackageToValidate(*maybe_package, rand_peer);
             },
             [&] {
                 txdownloadman.ReceivedNotFound(rand_peer, {rand_tx->GetWitnessHash().ToUint256()});
@@ -260,12 +238,6 @@ FUZZ_TARGET(txdownloadman, .init = initialize)
                     // returned true.
                     Assert(expect_work);
                 }
-            },
-            [&] {
-                // S0404-A-01: net_processing reports an invalid 1p1c package result
-                // with RelayPoolRejectedPackage (net_processing.cpp, ProcessPackageResult).
-                const Package package{rand_tx, MakeTransactionSpending({COutPoint{rand_tx->GetHash(), 0}}, /*num_outputs=*/1, /*add_witness=*/false)};
-                txdownloadman.RelayPoolRejectedPackage(package);
             }
         );
         // Jump forwards or backwards
@@ -348,8 +320,6 @@ FUZZ_TARGET(txdownloadman_impl, .init = initialize)
                 for (const auto& tx : TRANSACTIONS) {
                     Assert(!txdownload_impl.RecentRejectsFilter().contains(tx->GetWitnessHash().ToUint256()));
                     Assert(!txdownload_impl.RecentRejectsFilter().contains(tx->GetHash().ToUint256()));
-                    Assert(!txdownload_impl.RecentRejectsReconsiderableFilter().contains(tx->GetWitnessHash().ToUint256()));
-                    Assert(!txdownload_impl.RecentRejectsReconsiderableFilter().contains(tx->GetHash().ToUint256()));
                 }
             },
             [&] {
@@ -387,35 +357,14 @@ FUZZ_TARGET(txdownloadman_impl, .init = initialize)
             [&] {
                 const auto getdata_requests = txdownload_impl.GetRequestsToSend(rand_peer, time);
                 // TxDownloadManager should not be telling us to request things we already have.
-                // Exclude reconsiderable rejects because an orphan package may make an
-                // individually insufficient-surplus parent acceptable.
                 for (const auto& gtxid : getdata_requests) {
-                    Assert(!txdownload_impl.AlreadyHaveTx(gtxid, /*include_reconsiderable=*/false));
+                    Assert(!txdownload_impl.AlreadyHaveTx(gtxid));
                 }
             },
             [&] {
-                const auto& [should_validate, maybe_package] = txdownload_impl.ReceivedTx(rand_peer, rand_tx);
-                // The only possible results should be:
-                // - Don't validate the tx, no package.
-                // - Don't validate the tx, package.
-                // - Validate the tx, no package.
-                // The only combination that doesn't make sense is validate both tx and package.
-                Assert(!(should_validate && maybe_package.has_value()));
+                const bool should_validate{txdownload_impl.ReceivedTx(rand_peer, rand_tx)};
                 if (should_validate) {
-                    Assert(!txdownload_impl.AlreadyHaveTx(GenTxid::Wtxid(rand_tx->GetWitnessHash()), /*include_reconsiderable=*/true));
-                }
-                if (maybe_package.has_value()) {
-                    CheckPackageToValidate(*maybe_package, rand_peer);
-
-                    const auto& package = maybe_package->m_txns;
-                    // Parent is in m_lazy_recent_rejects_reconsiderable and child is in m_orphanage
-                    Assert(txdownload_impl.RecentRejectsReconsiderableFilter().contains(rand_tx->GetWitnessHash().ToUint256()));
-                    Assert(txdownload_impl.m_orphanage.HaveTx(maybe_package->m_txns.back()->GetWitnessHash()));
-                    // Package has not been rejected
-                    Assert(!txdownload_impl.RecentRejectsReconsiderableFilter().contains(GetPackageHash(package)));
-                    // Neither is in m_lazy_recent_rejects
-                    Assert(!txdownload_impl.RecentRejectsFilter().contains(package.front()->GetWitnessHash().ToUint256()));
-                    Assert(!txdownload_impl.RecentRejectsFilter().contains(package.back()->GetWitnessHash().ToUint256()));
+                    Assert(!txdownload_impl.AlreadyHaveTx(GenTxid::Wtxid(rand_tx->GetWitnessHash())));
                 }
             },
             [&] {
@@ -431,26 +380,13 @@ FUZZ_TARGET(txdownloadman_impl, .init = initialize)
                     // However, if there was a non-null tx in the workset, HaveMoreWork should have
                     // returned true.
                     Assert(expect_work);
-                    Assert(txdownload_impl.AlreadyHaveTx(GenTxid::Wtxid(ptx->GetWitnessHash()), /*include_reconsiderable=*/false));
+                    Assert(txdownload_impl.AlreadyHaveTx(GenTxid::Wtxid(ptx->GetWitnessHash())));
                     // Presumably we have validated this tx. Use "missing inputs" to keep it in the
                     // orphanage longer. Later iterations might call RelayPoolAcceptedTx or
                     // RelayPoolRejectedTx with a different error.
                     TxValidationState state_missing_inputs;
                     state_missing_inputs.Invalid(TxValidationResult::TX_MISSING_INPUTS, "");
                     txdownload_impl.RelayPoolRejectedTx(ptx, state_missing_inputs, rand_peer, fuzzed_data_provider.ConsumeBool());
-                }
-            },
-            [&] {
-                // S0404-A-01: as net_processing does for an invalid package result.
-                // The package hash is suppressed until the tip changes.
-                const Package package{rand_tx, MakeTransactionSpending({COutPoint{rand_tx->GetHash(), 0}}, /*num_outputs=*/1, /*add_witness=*/false)};
-                const uint256 package_hash{GetPackageHash(package)};
-                txdownload_impl.RelayPoolRejectedPackage(package);
-                Assert(txdownload_impl.RecentRejectsReconsiderableFilter().contains(package_hash));
-                if (fuzzed_data_provider.ConsumeBool()) {
-                    txdownload_impl.ActiveTipChange();
-                    // A reset filter is empty, so this has no false positive.
-                    Assert(!txdownload_impl.RecentRejectsReconsiderableFilter().contains(package_hash));
                 }
             }
         );

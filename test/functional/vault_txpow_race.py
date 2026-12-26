@@ -7,8 +7,8 @@
 The vault logs `tx-pow final` for the target it ground against. Consensus logs
 `accepted` or `rejected reason=tx-pow-invalid` for the target it checked. Both
 carry the txid, so a pair is the same transaction. F-333 was one such pair
-whose verdict flipped (`failed=cycle` was the shape seen once, in
-vault_taproot.py) after the vault had already paid for the proof.
+whose verdict flipped (`failed=cycle` was the shape seen once, in the
+Taproot spend test since removed) after the vault had already paid for the proof.
 
 test_runner.py lists this file in NON_SCRIPTS, so no suite runs it. It stays
 there until a run reproduces the divergence. Run it by name.

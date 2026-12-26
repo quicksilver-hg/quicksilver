@@ -5,22 +5,19 @@
 
 #include <chainparamsbase.h>
 #include <clientversion.h>
-#include <coins.h>
 #include <common/args.h>
 #include <common/system.h>
 #include <compat/compat.h>
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
 #include <core_io.h>
+#include <key.h>
 #include <key_io.h>
 #include <policy/policy.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
-#include <script/sign.h>
-#include <script/signingprovider.h>
 #include <univalue.h>
 #include <util/exception.h>
-#include <util/fs.h>
 #include <util/moneystr.h>
 #include <util/strencodings.h>
 #include <util/string.h>
@@ -36,7 +33,6 @@ using util::TrimString;
 using util::TrimStringView;
 
 static bool fCreateBlank;
-static std::map<std::string,UniValue> registers;
 static const int CONTINUE_EXECUTION=-1;
 
 const TranslateFn G_TRANSLATION_FUN{nullptr};
@@ -60,14 +56,6 @@ static void SetupQuicksilverTxArgs(ArgsManager &argsman)
     argsman.AddArg("outdata=[VALUE:]DATA", "Add data-based output to TX", ArgsManager::ALLOW_ANY, OptionsCategory::COMMANDS);
     argsman.AddArg("outpubkey=VALUE:PUBKEY", "Add a P2WPKH output for PUBKEY to TX.", ArgsManager::ALLOW_ANY, OptionsCategory::COMMANDS);
     argsman.AddArg("outscript=VALUE:SCRIPT", "Add raw script output to TX.", ArgsManager::ALLOW_ANY, OptionsCategory::COMMANDS);
-    argsman.AddArg("sign=SIGHASH-FLAGS", "Add zero or more signatures to transaction. "
-        "This command requires JSON registers:"
-        "prevtxs=JSON object, "
-        "privatekeys=JSON object. "
-        "See signrawtransactionwithkey docs for format of sighash flags, JSON objects.", ArgsManager::ALLOW_ANY, OptionsCategory::COMMANDS);
-
-    argsman.AddArg("load=NAME:FILENAME", "Load JSON file FILENAME into register NAME", ArgsManager::ALLOW_ANY, OptionsCategory::REGISTER_COMMANDS);
-    argsman.AddArg("set=NAME:JSON-STRING", "Set register NAME to given JSON-STRING", ArgsManager::ALLOW_ANY, OptionsCategory::REGISTER_COMMANDS);
 }
 
 //
@@ -119,73 +107,6 @@ static int AppInitRawTx(int argc, char* argv[])
         return EXIT_SUCCESS;
     }
     return CONTINUE_EXECUTION;
-}
-
-static void RegisterSetJson(const std::string& key, const std::string& rawJson)
-{
-    UniValue val;
-    if (!val.read(rawJson)) {
-        std::string strErr = "Cannot parse JSON for key " + key;
-        throw std::runtime_error(strErr);
-    }
-
-    registers[key] = val;
-}
-
-static void RegisterSet(const std::string& strInput)
-{
-    // separate NAME:VALUE in string
-    size_t pos = strInput.find(':');
-    if ((pos == std::string::npos) ||
-        (pos == 0) ||
-        (pos == (strInput.size() - 1)))
-        throw std::runtime_error("Register input requires NAME:VALUE");
-
-    std::string key = strInput.substr(0, pos);
-    std::string valStr = strInput.substr(pos + 1, std::string::npos);
-
-    RegisterSetJson(key, valStr);
-}
-
-static void RegisterLoad(const std::string& strInput)
-{
-    // separate NAME:FILENAME in string
-    size_t pos = strInput.find(':');
-    if ((pos == std::string::npos) ||
-        (pos == 0) ||
-        (pos == (strInput.size() - 1)))
-        throw std::runtime_error("Register load requires NAME:FILENAME");
-
-    std::string key = strInput.substr(0, pos);
-    std::string filename = strInput.substr(pos + 1, std::string::npos);
-
-    FILE *f = fsbridge::fopen(filename.c_str(), "r");
-    if (!f) {
-        std::string strErr = "Cannot open file " + filename;
-        throw std::runtime_error(strErr);
-    }
-
-    // load file chunks into one big buffer
-    std::string valStr;
-    while ((!feof(f)) && (!ferror(f))) {
-        char buf[4096];
-        int bread = fread(buf, 1, sizeof(buf), f);
-        if (bread <= 0)
-            break;
-
-        valStr.insert(valStr.size(), buf, bread);
-    }
-
-    int error = ferror(f);
-    fclose(f);
-
-    if (error) {
-        std::string strErr = "Error reading file " + filename;
-        throw std::runtime_error(strErr);
-    }
-
-    // evaluate as JSON buffer register
-    RegisterSetJson(key, valStr);
 }
 
 static CAmount ExtractAndValidateValue(const std::string& strValue)
@@ -392,209 +313,6 @@ static void MutateTxDelOutput(CMutableTransaction& tx, const std::string& strOut
     tx.vout.erase(tx.vout.begin() + outIdx);
 }
 
-static const unsigned int N_SIGHASH_OPTS = 7;
-static const struct {
-    const char *flagStr;
-    int flags;
-} sighashOptions[N_SIGHASH_OPTS] = {
-    {"DEFAULT", SIGHASH_DEFAULT},
-    {"ALL", SIGHASH_ALL},
-    {"NONE", SIGHASH_NONE},
-    {"SINGLE", SIGHASH_SINGLE},
-    {"ALL|ANYONECANPAY", SIGHASH_ALL|SIGHASH_ANYONECANPAY},
-    {"NONE|ANYONECANPAY", SIGHASH_NONE|SIGHASH_ANYONECANPAY},
-    {"SINGLE|ANYONECANPAY", SIGHASH_SINGLE|SIGHASH_ANYONECANPAY},
-};
-
-static bool findSighashFlags(int& flags, const std::string& flagStr)
-{
-    flags = 0;
-
-    for (unsigned int i = 0; i < N_SIGHASH_OPTS; i++) {
-        if (flagStr == sighashOptions[i].flagStr) {
-            flags = sighashOptions[i].flags;
-            return true;
-        }
-    }
-
-    return false;
-}
-
-static CAmount AmountFromValue(const UniValue& value)
-{
-    if (!value.isNum() && !value.isStr())
-        throw std::runtime_error("Amount is not a number or string");
-    CAmount amount;
-    if (!ParseFixedPoint(value.getValStr(), 8, &amount))
-        throw std::runtime_error("Invalid amount");
-    if (!MoneyRange(amount))
-        throw std::runtime_error("Amount out of range");
-    return amount;
-}
-
-static std::vector<unsigned char> ParseHexUV(const UniValue& v, const std::string& strName)
-{
-    std::string strHex;
-    if (v.isStr())
-        strHex = v.getValStr();
-    if (!IsHex(strHex))
-        throw std::runtime_error(strName + " must be hexadecimal string (not '" + strHex + "')");
-    return ParseHex(strHex);
-}
-
-static void MutateTxSign(CMutableTransaction& tx, const std::string& flagStr)
-{
-    int nHashType = SIGHASH_ALL;
-
-    if (flagStr.size() > 0)
-        if (!findSighashFlags(nHashType, flagStr))
-            throw std::runtime_error("unknown sighash flag/sign option");
-
-    // mergedTx will end up with all the signatures; it
-    // starts as a clone of the raw tx:
-    CMutableTransaction mergedTx{tx};
-    const CMutableTransaction txv{tx};
-    CCoinsView viewDummy;
-    CCoinsViewCache view(&viewDummy);
-
-    if (!registers.count("privatekeys"))
-        throw std::runtime_error("privatekeys register variable must be set.");
-    FillableSigningProvider tempKeystore;
-    UniValue keysObj = registers["privatekeys"];
-
-    for (unsigned int kidx = 0; kidx < keysObj.size(); kidx++) {
-        if (!keysObj[kidx].isStr())
-            throw std::runtime_error("privatekey not a std::string");
-        CKey key = DecodeSecret(keysObj[kidx].getValStr());
-        if (!key.IsValid()) {
-            throw std::runtime_error("privatekey not valid");
-        }
-        tempKeystore.AddKey(key);
-    }
-
-    // Add previous txouts given in the RPC call:
-    if (!registers.count("prevtxs"))
-        throw std::runtime_error("prevtxs register variable must be set.");
-    UniValue prevtxsObj = registers["prevtxs"];
-    {
-        for (unsigned int previdx = 0; previdx < prevtxsObj.size(); previdx++) {
-            const UniValue& prevOut = prevtxsObj[previdx];
-            if (!prevOut.isObject())
-                throw std::runtime_error("expected prevtxs internal object");
-
-            if (prevOut.exists("scriptPubKey")) {
-                throw std::runtime_error("Use output_script instead of scriptPubKey");
-            }
-            if (prevOut.exists("redeemScript")) {
-                throw std::runtime_error("Use redeem_script instead of redeemScript");
-            }
-            if (prevOut.exists("witnessScript")) {
-                throw std::runtime_error("Use witness_script instead of witnessScript");
-            }
-
-            std::map<std::string, UniValue::VType> types = {
-                {"txid", UniValue::VSTR},
-                {"vout", UniValue::VNUM},
-                {"output_script", UniValue::VSTR},
-            };
-            if (!prevOut.checkObject(types))
-                throw std::runtime_error("prevtxs internal object typecheck fail");
-
-            auto txid{Txid::FromHex(prevOut["txid"].get_str())};
-            if (!txid) {
-                throw std::runtime_error("txid must be hexadecimal string (not '" + prevOut["txid"].get_str() + "')");
-            }
-
-            const int nOut = prevOut["vout"].getInt<int>();
-            if (nOut < 0)
-                throw std::runtime_error("vout cannot be negative");
-
-            COutPoint out(*txid, nOut);
-            std::vector<unsigned char> pkData(ParseHexUV(prevOut["output_script"], "output_script"));
-            CScript scriptPubKey(pkData.begin(), pkData.end());
-
-            {
-                const Coin& coin = view.AccessCoin(out);
-                if (!coin.IsSpent() && coin.out.scriptPubKey != scriptPubKey) {
-                    std::string err("Previous output_script mismatch:\n");
-                    err = err + ScriptToAsmStr(coin.out.scriptPubKey) + "\nvs:\n"+
-                        ScriptToAsmStr(scriptPubKey);
-                    throw std::runtime_error(err);
-                }
-                Coin newcoin;
-                newcoin.out.scriptPubKey = scriptPubKey;
-                newcoin.out.nValue = MAX_MONEY;
-                if (prevOut.exists("amount")) {
-                    newcoin.out.nValue = AmountFromValue(prevOut["amount"]);
-                }
-                newcoin.nHeight = 1;
-                view.AddCoin(out, std::move(newcoin), true);
-            }
-
-            // F-639: the same rule as signrawtransactionwithkey (ParsePrevouts in
-            // rpc/rawtransaction_util.cpp): redeem_script only for P2SH,
-            // witness_script only for native P2WSH, and the script must hash to
-            // output_script. A script for another output type is not consulted.
-            const bool is_p2sh = scriptPubKey.IsPayToScriptHash();
-            const bool is_p2wsh = scriptPubKey.IsPayToWitnessScriptHash();
-            const bool has_rs = prevOut.exists("redeem_script");
-            const bool has_ws = prevOut.exists("witness_script");
-            if (is_p2sh && (has_rs || has_ws)) {
-                if (!has_rs) throw std::runtime_error("Missing redeem_script");
-                if (has_ws) throw std::runtime_error("witness_script is not valid for a P2SH input");
-                const std::vector<unsigned char> rsData(ParseHexUV(prevOut["redeem_script"], "redeem_script"));
-                const CScript redeemScript(rsData.begin(), rsData.end());
-                int witness_version;
-                std::vector<unsigned char> witness_program;
-                if (redeemScript.IsWitnessProgram(witness_version, witness_program)) {
-                    throw std::runtime_error("P2SH-wrapped witness programs are not supported");
-                }
-                if (scriptPubKey != GetScriptForDestination(ScriptHash(redeemScript))) {
-                    throw std::runtime_error("redeem_script does not match output_script");
-                }
-                tempKeystore.AddCScript(redeemScript);
-            } else if (is_p2wsh && (has_rs || has_ws)) {
-                if (!has_ws) throw std::runtime_error("Missing witness_script");
-                if (has_rs) throw std::runtime_error("redeem_script is not valid for a P2WSH input");
-                const std::vector<unsigned char> wsData(ParseHexUV(prevOut["witness_script"], "witness_script"));
-                const CScript witnessScript(wsData.begin(), wsData.end());
-                if (scriptPubKey != GetScriptForDestination(WitnessV0ScriptHash(witnessScript))) {
-                    throw std::runtime_error("witness_script does not match output_script");
-                }
-                tempKeystore.AddCScript(witnessScript);
-            }
-        }
-    }
-
-    const FillableSigningProvider& keystore = tempKeystore;
-
-    bool fHashSingle = ((nHashType & ~SIGHASH_ANYONECANPAY) == SIGHASH_SINGLE);
-
-    // Sign what we can:
-    for (unsigned int i = 0; i < mergedTx.vin.size(); i++) {
-        CTxIn& txin = mergedTx.vin[i];
-        const Coin& coin = view.AccessCoin(txin.prevout);
-        if (coin.IsSpent()) {
-            continue;
-        }
-        const CScript& prevPubKey = coin.out.scriptPubKey;
-        const CAmount& amount = coin.out.nValue;
-
-        SignatureData sigdata = DataFromTransaction(mergedTx, i, coin.out);
-        // Only sign SIGHASH_SINGLE if there's a corresponding output:
-        if (!fHashSingle || (i < mergedTx.vout.size()))
-            ProduceSignature(keystore, MutableTransactionSignatureCreator(mergedTx, i, amount, nHashType), prevPubKey, sigdata);
-
-        if (amount == MAX_MONEY && !sigdata.scriptWitness.IsNull()) {
-            throw std::runtime_error(strprintf("Missing amount for CTxOut with output script=%s", HexStr(prevPubKey)));
-        }
-
-        UpdateInput(txin, sigdata);
-    }
-
-    tx = mergedTx;
-}
-
 static void MutateTx(CMutableTransaction& tx, const std::string& command,
                      const std::string& commandVal)
 {
@@ -620,17 +338,6 @@ static void MutateTx(CMutableTransaction& tx, const std::string& command,
         MutateTxAddOutScript(tx, commandVal);
     else if (command == "outdata")
         MutateTxAddOutData(tx, commandVal);
-
-    else if (command == "sign") {
-        ecc.reset(new ECC_Context());
-        MutateTxSign(tx, commandVal);
-    }
-
-    else if (command == "load")
-        RegisterLoad(commandVal);
-
-    else if (command == "set")
-        RegisterSet(commandVal);
 
     else
         throw std::runtime_error("unknown command");

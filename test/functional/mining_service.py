@@ -24,7 +24,7 @@ class MiningServiceTest(QuicksilverTestFramework):
 
     def run_test(self):
         node = self.nodes[0]
-        addr = node.get_deterministic_priv_key().address
+        addr = node.get_deterministic_payout_address()
 
         self.log.info("Inactive status before starting")
         st = node.getminingstatus()
@@ -86,7 +86,7 @@ class MiningServiceTest(QuicksilverTestFramework):
         # grinding nothing at all.
         assert_equal(st["template_height"], 0)
         assert_equal(st["template_transactions"], 0)
-        node.getblocktemplate({"rules": ["segwit"]})
+        node.getblocktemplate({})
         assert "currentblocktx" in node.getmininginfo()
         st = node.getminingstatus()
         assert_equal(st["template_height"], 0)

@@ -15,7 +15,6 @@
 
 static const std::string OUTPUT_TYPE_STRING_BASE58 = "base58";
 static const std::string OUTPUT_TYPE_STRING_BECH32 = "bech32";
-static const std::string OUTPUT_TYPE_STRING_BECH32M = "bech32m";
 static const std::string OUTPUT_TYPE_STRING_UNKNOWN = "unknown";
 static const std::string OUTPUT_TYPE_STRING_SLHDSA = "slhdsa";
 
@@ -25,8 +24,6 @@ std::optional<OutputType> ParseOutputType(const std::string& type)
         return OutputType::BASE58;
     } else if (type == OUTPUT_TYPE_STRING_BECH32) {
         return OutputType::BECH32;
-    } else if (type == OUTPUT_TYPE_STRING_BECH32M) {
-        return OutputType::BECH32M;
     } else if (type == OUTPUT_TYPE_STRING_SLHDSA) {
         return OutputType::SLHDSA;
     }
@@ -47,7 +44,6 @@ const std::string& FormatOutputType(OutputType type)
     switch (type) {
     case OutputType::BASE58: return OUTPUT_TYPE_STRING_BASE58;
     case OutputType::BECH32: return OUTPUT_TYPE_STRING_BECH32;
-    case OutputType::BECH32M: return OUTPUT_TYPE_STRING_BECH32M;
     case OutputType::UNKNOWN: return OUTPUT_TYPE_STRING_UNKNOWN;
     case OutputType::SLHDSA: return OUTPUT_TYPE_STRING_SLHDSA;
     } // no default case, so the compiler can warn about missing cases
@@ -55,17 +51,11 @@ const std::string& FormatOutputType(OutputType type)
 }
 
 std::optional<OutputType> OutputTypeFromDestination(const CTxDestination& dest) {
-    if (std::holds_alternative<PKHash>(dest) ||
-        std::holds_alternative<ScriptHash>(dest)) {
+    if (std::holds_alternative<PKHash>(dest)) {
         return OutputType::BASE58;
     }
-    if (std::holds_alternative<WitnessV0KeyHash>(dest) ||
-        std::holds_alternative<WitnessV0ScriptHash>(dest)) {
+    if (std::holds_alternative<WitnessV0KeyHash>(dest)) {
         return OutputType::BECH32;
-    }
-    if (std::holds_alternative<WitnessV1Taproot>(dest) ||
-        std::holds_alternative<WitnessUnknown>(dest)) {
-        return OutputType::BECH32M;
     }
     if (std::holds_alternative<WitnessV2SLHDSA>(dest)) {
         return OutputType::SLHDSA;

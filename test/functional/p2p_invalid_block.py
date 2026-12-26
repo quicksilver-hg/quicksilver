@@ -18,15 +18,21 @@ import time
 
 from test_framework.blocktools import (
     MAX_FUTURE_BLOCK_TIME,
+    add_witness_commitment,
     create_block,
     create_coinbase,
     create_tx_with_script,
+    rederive_block_congestion,
 )
+from test_framework.messages import CTxInWitness
 from test_framework.p2p import P2PDataStore
-from test_framework.script import OP_TRUE
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.txpow import prove_tx_pow
 from test_framework.util import assert_equal
+from test_framework.vault import (
+    MiniVault,
+    MiniVaultMode,
+)
 
 
 class InvalidBlockRequestTest(QuicksilverTestFramework):
@@ -42,21 +48,33 @@ class InvalidBlockRequestTest(QuicksilverTestFramework):
         node = self.nodes[0]  # convenience reference to the node
         peer = node.add_p2p_connection(P2PDataStore())
 
+        # F-726: from block 1 every output is witness v2 or OP_RETURN (D8), so the coinbase and the
+        # spends pay one slhdsa key (they were anyone-can-spend), and each spend is signed by the
+        # node for it (SIGHASH NONE|ANYONECANPAY, which leaves the outputs and the PoW tail out).
+        signer = MiniVault(node, mode=MiniVaultMode.ADDRESS_SLHDSA, tag_name="p2p_invalid_block")
+        v2_spk = signer.get_output_script()
+
+        def finish_block(block):
+            # Its spends carry a witness, and their weight moves the congestion multiplier.
+            add_witness_commitment(block)
+            rederive_block_congestion(block, node)
+            block.solve()
+
         best_block = node.getblock(node.getbestblockhash())
         tip = int(node.getbestblockhash(), 16)
         height = best_block["height"] + 1
         block_time = best_block["time"] + 1
 
-        self.log.info("Create a new block with an anyone-can-spend coinbase")
+        self.log.info("Create a new block with a coinbase that pays the test's witness v2 key")
 
-        block = create_block(tip, create_coinbase(height), block_time)
+        block = create_block(tip, create_coinbase(height, script_pubkey=v2_spk), block_time)
         block.solve()
         # Save the coinbase for later
         block1 = block
         peer.send_blocks_and_test([block1], node, success=True)
 
         self.log.info("Mature the block.")
-        self.generatetoaddress(node, 100, node.get_deterministic_priv_key().address)
+        self.generatetoaddress(node, 100, node.get_deterministic_payout_address())
 
         best_block = node.getblock(node.getbestblockhash())
         tip = int(node.getbestblockhash(), 16)
@@ -73,13 +91,15 @@ class InvalidBlockRequestTest(QuicksilverTestFramework):
 
         block1_value = block1.vtx[0].vout[0].nValue
         anchor_height = height - 1
-        tx1 = create_tx_with_script(block1.vtx[0], 0, script_sig=bytes([OP_TRUE]), amount=block1_value)
+        tx1 = create_tx_with_script(block1.vtx[0], 0, amount=block1_value, output_script=v2_spk)
+        signer.sign_tx(tx1, spend_values=[block1_value])
         prove_tx_pow(tx1, anchor_height=anchor_height)
-        tx2 = create_tx_with_script(tx1, 0, script_sig=bytes([OP_TRUE]), amount=block1_value)
+        tx2 = create_tx_with_script(tx1, 0, amount=block1_value, output_script=v2_spk)
+        signer.sign_tx(tx2, spend_values=[block1_value])
         prove_tx_pow(tx2, anchor_height=anchor_height)
         block2 = create_block(tip, create_coinbase(height), block_time, txlist=[tx1, tx2])
         block_time += 1
-        block2.solve()
+        finish_block(block2)
         orig_hash = block2.sha256
         block2_orig = copy.deepcopy(block2)
 
@@ -96,9 +116,11 @@ class InvalidBlockRequestTest(QuicksilverTestFramework):
 
         block2_dup = copy.deepcopy(block2_orig)
         block2_dup.vtx[2].vin.append(block2_dup.vtx[2].vin[0])
+        # F-726: the copy carries the same witness (a witness per input, as serialization needs)
+        block2_dup.vtx[2].wit.vtxinwit.append(copy.deepcopy(block2_dup.vtx[2].wit.vtxinwit[0]))
         block2_dup.vtx[2].rehash()
-        block2_dup.hashMerkleRoot = block2_dup.calc_merkle_root()
-        block2_dup.solve()
+        block2_dup.vtx[0].vout.pop()  # the witness commitment, re-derived for the new body
+        finish_block(block2_dup)
         peer.send_blocks_and_test([block2_dup], node, success=False, reject_reason='bad-txns-inputs-duplicate')
 
         self.log.info("Test very broken block.")
@@ -123,11 +145,14 @@ class InvalidBlockRequestTest(QuicksilverTestFramework):
 
         # Complete testing of CVE-2018-17144, by checking for the inflation bug.
         # Create a block that spends the output of a tx in a previous block.
-        tx3 = create_tx_with_script(tx2, 0, script_sig=bytes([OP_TRUE]), amount=block1_value)
+        tx3 = create_tx_with_script(tx2, 0, amount=block1_value, output_script=v2_spk)
+        signer.sign_tx(tx3, spend_values=[block1_value])
         tx3.vin.append(tx3.vin[0])  # Duplicates input
+        tx3.wit.vtxinwit.append(CTxInWitness())
+        tx3.wit.vtxinwit[1].scriptWitness.stack = list(tx3.wit.vtxinwit[0].scriptWitness.stack)
         prove_tx_pow(tx3, anchor_height=height - 1)
         block4 = create_block(tip, create_coinbase(height), block_time, txlist=[tx3])
-        block4.solve()
+        finish_block(block4)
         self.log.info("Test inflation by duplicating input")
         peer.send_blocks_and_test([block4], node, success=False,  reject_reason='bad-txns-inputs-duplicate')
 

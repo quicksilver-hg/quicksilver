@@ -27,7 +27,7 @@
 #include <node/kernel_notifications.h>
 #include <node/miner.h>
 #include <test/util/mining.h>
-#include <test/util/script.h>
+#include <test/util/pq.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
 #include <util/task_runner.h>
@@ -81,12 +81,14 @@ struct TrustAnchorSetup : public SandboxingSetup {
     int m_node_count{0};
     int m_coinbase_counter{0};
     int64_t m_time{Params().GenesisBlock().nTime};
+    const CScript m_payout_script{pq_test::V2Script(pq_test::MakePQKey(/*tweak=*/1))};
 
     //! An unsolved block on prev_hash, valid at its height, with a unique coinbase.
     std::shared_ptr<CBlock> Block(const uint256& prev_hash)
     {
         BlockAssembler::Options options;
-        options.coinbase_output_script = CScript{} << m_coinbase_counter++ << OP_TRUE;
+        // Outputs are witness v2 or OP_RETURN from the post-quantum fork (D8); the counter keeps each coinbase unique.
+        options.coinbase_output_script = CScript{} << OP_RETURN << m_coinbase_counter++;
         auto ptemplate = BlockAssembler{m_node.chainman->ActiveChainstate(), m_node.relaypool.get(), options}.CreateNewBlock();
         auto pblock = std::make_shared<CBlock>(ptemplate->block);
         pblock->hashPrevBlock = prev_hash;
@@ -95,7 +97,7 @@ struct TrustAnchorSetup : public SandboxingSetup {
         const int height{WITH_LOCK(::cs_main, return m_node.chainman->m_blockman.LookupBlockIndex(prev_hash)->nHeight + 1)};
         CMutableTransaction coinbase(*pblock->vtx[0]);
         coinbase.vout.resize(2);
-        coinbase.vout[1].scriptPubKey = P2WSH_OP_TRUE;
+        coinbase.vout[1].scriptPubKey = m_payout_script;
         coinbase.vout[1].nValue = GetBlockSubsidy(height, Params().GetConsensus());
         coinbase.vout[0].nValue = 0;
         coinbase.vin[0].scriptWitness.SetNull();

@@ -8,16 +8,14 @@
 from copy import deepcopy
 import math
 
+from test_framework.address import ADDRESS_SHG1_V2_UNSPENDABLE, address_to_scriptpubkey
 from test_framework.blocktools import COINBASE_MATURITY
 from test_framework.cuckatoo import solve_trivial
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.messages import (
-    COIN,
     SEQUENCE_NONFINAL,
     COutPoint,
-    CTransaction,
     CTxIn,
-    CTxInWitness,
     CTxOut,
     MAX_BLOCK_WEIGHT,
     WITNESS_SCALE_FACTOR,
@@ -30,14 +28,9 @@ from test_framework.script import (
     OP_0,
     OP_HASH160,
     OP_RETURN,
-    SIGHASH_ALL,
-    sign_input_legacy,
 )
 from test_framework.script_util import (
-    key_to_p2wpkh_script,
     keys_to_multisig_script,
-    PAY_TO_ANCHOR,
-    script_to_p2sh_script,
 )
 from test_framework.util import (
     assert_equal,
@@ -66,14 +59,6 @@ class RelayPoolAcceptanceTest(QuicksilverTestFramework):
         assert_equal(result_expected, result_test)
         assert_equal(self.nodes[0].getrelaypoolinfo()['size'], self.relaypool_size)  # Must not change relaypool state
 
-    def prove_tx(self, tx):
-        tx.nAnchorHeight = self.nodes[0].getblockcount()
-        tx.nPowNonce = 0
-        tx.nCycle = solve_trivial((1 << 248) - 1)
-        tx.sha256 = None
-        tx.hash = None
-        return tx
-
     def run_test(self):
         node = self.nodes[0]
         self.vault = MiniVault(node)
@@ -86,8 +71,8 @@ class RelayPoolAcceptanceTest(QuicksilverTestFramework):
 
         self.log.info('Should not accept garbage to testrelaypoolaccept')
         assert_raises_rpc_error(-3, 'JSON value of type string is not of expected type array', lambda: node.testrelaypoolaccept(rawtxs='ff00baar'))
-        assert_raises_rpc_error(-8, 'Array must contain between 1 and 25 transactions.', lambda: node.testrelaypoolaccept(rawtxs=['ff22']*26))
-        assert_raises_rpc_error(-8, 'Array must contain between 1 and 25 transactions.', lambda: node.testrelaypoolaccept(rawtxs=[]))
+        assert_raises_rpc_error(-8, 'Array must contain exactly one transaction.', lambda: node.testrelaypoolaccept(rawtxs=['ff22']*2))
+        assert_raises_rpc_error(-8, 'Array must contain exactly one transaction.', lambda: node.testrelaypoolaccept(rawtxs=[]))
         assert_raises_rpc_error(-22, 'TX decode failed', lambda: node.testrelaypoolaccept(rawtxs=['ff00baar']))
 
         self.log.info('A transaction already in the blockchain')
@@ -282,16 +267,19 @@ class RelayPoolAcceptanceTest(QuicksilverTestFramework):
         )
         tx = tx_from_hex(raw_tx_reference)
         tx.vout[0].scriptPubKey = CScript([OP_0])  # Some non-standard script
-        # F-677: before the fork only P2PKH, P2WPKH and OP_RETURN outputs are relayed; that check comes first.
+        # F-726: the chain is post-quantum from block 1, so the pre-fork output-kind check (F-677,
+        # output-type-not-allowed) no longer applies, and IsStandardTx refuses the script first.
         self.check_relaypool_result(
-            result_expected=[{'txid': tx.rehash(), 'allowed': False, 'reject-reason': 'output-type-not-allowed'}],
+            result_expected=[{'txid': tx.rehash(), 'allowed': False, 'reject-reason': 'scriptpubkey'}],
             rawtxs=[tx.serialize().hex()],
         )
         tx = tx_from_hex(raw_tx_reference)
         _, pubkey = generate_keypair()
         tx.vout[0].scriptPubKey = keys_to_multisig_script([pubkey] * 3, k=2)  # Some bare multisig script (2-of-3)
+        # F-726: the solver no longer knows bare multisig, so IsStandardTx refuses the script before the
+        # D8 rule (output-not-pq) is reached.
         self.check_relaypool_result(
-            result_expected=[{'txid': tx.rehash(), 'allowed': False, 'reject-reason': 'output-type-not-allowed'}],
+            result_expected=[{'txid': tx.rehash(), 'allowed': False, 'reject-reason': 'scriptpubkey'}],
             rawtxs=[tx.serialize().hex()],
         )
         tx = tx_from_hex(raw_tx_reference)
@@ -307,10 +295,11 @@ class RelayPoolAcceptanceTest(QuicksilverTestFramework):
             rawtxs=[tx.serialize().hex()],
         )
         tx = tx_from_hex(raw_tx_reference)
-        # P2WPKH outputs: an output kind the relay pool takes (F-677), so only the size is refused.
-        output_p2wpkh_burn = CTxOut(nValue=540, scriptPubKey=key_to_p2wpkh_script(pubkey))
-        num_scripts = 100000 // len(output_p2wpkh_burn.serialize())  # Use enough outputs to make the tx too large for our policy
-        tx.vout = [output_p2wpkh_burn] * num_scripts
+        # Witness v2 outputs: an output kind the relay pool takes from the fork (D8, F-726; they were
+        # P2WPKH, which it took before the fork, F-677), so only the size is refused.
+        output_v2_burn = CTxOut(nValue=540, scriptPubKey=address_to_scriptpubkey(ADDRESS_SHG1_V2_UNSPENDABLE))
+        num_scripts = 100000 // len(output_v2_burn.serialize())  # Use enough outputs to make the tx too large for our policy
+        tx.vout = [output_v2_burn] * num_scripts
         self.check_relaypool_result(
             result_expected=[{'txid': tx.rehash(), 'allowed': False, 'reject-reason': 'tx-size'}],
             rawtxs=[tx.serialize().hex()],
@@ -340,87 +329,17 @@ class RelayPoolAcceptanceTest(QuicksilverTestFramework):
             rawtxs=[tx.serialize().hex()],
         )
 
-        self.log.info('OP_1 <0x4e73> (once pay-to-anchor) is not relayed, and spending one is non-standard (F-677)')
-        anchor_value = 10000
-        create_anchor_tx = self.vault.create_self_transfer()["tx"]
-        create_anchor_tx.vout[0].nValue -= anchor_value
-        create_anchor_tx.vout.append(CTxOut(anchor_value, PAY_TO_ANCHOR))
-        self.prove_tx(create_anchor_tx)
-        self.check_relaypool_result(
-            result_expected=[{'txid': create_anchor_tx.rehash(), 'allowed': False, 'reject-reason': 'output-type-not-allowed'}],
-            rawtxs=[create_anchor_tx.serialize().hex()],
-        )
-        # but is consensus-legal
-        self.generateblock(node, self.vault.get_address(), [create_anchor_tx.serialize().hex()])
-        self.vault.rescan_utxos()
+        # F-726: the pay-to-anchor (P2A), P2SH-wrapped witness program and bare multisig spend cases
+        # went: from block 1 a block pays only witness v2 and OP_RETURN outputs (D8), and the plan
+        # removes P2A, P2SH and bare multisig, so none of those coins can be made.
 
-        # It is an unknown witness program now, and spending one is non-standard, with or without witness
-        anchor_spend = CTransaction()
-        anchor_spend.vin.append(CTxIn(COutPoint(create_anchor_tx.sha256, 1), b""))
-        anchor_spend.vout.append(CTxOut(anchor_value, self.vault.get_output_script()))
-        anchor_spend.wit.vtxinwit.append(CTxInWitness())
-        self.prove_tx(anchor_spend)
-        assert_equal(anchor_spend.rehash(), anchor_spend.getwtxid())
-        self.check_relaypool_result(
-            result_expected=[{'txid': anchor_spend.rehash(), 'allowed': False, 'reject-reason': 'bad-txns-nonstandard-inputs'}],
-            rawtxs=[anchor_spend.serialize().hex()],
-        )
-        # Consensus treats it as any unknown witness program, which spends with any witness: the removed
-        # pay-to-anchor branch of the interpreter changed no block's validity.
-        anchor_spend.wit.vtxinwit[0].scriptWitness.stack.append(b"f")
-        self.generateblock(node, self.vault.get_address(), [anchor_spend.serialize().hex()])
-        self.vault.rescan_utxos()
-
-        self.log.info('A P2SH-wrapped witness program cannot be spent')
-        nested_anchor_tx = self.vault.create_self_transfer(sequence=SEQUENCE_FINAL)['tx']
-        nested_anchor_tx.vout[0].scriptPubKey = script_to_p2sh_script(PAY_TO_ANCHOR)
-        nested_anchor_tx.rehash()
-        self.generateblock(node, self.vault.get_address(), [nested_anchor_tx.serialize().hex()])
-
-        nested_anchor_spend = CTransaction()
-        nested_anchor_spend.vin.append(CTxIn(COutPoint(nested_anchor_tx.sha256, 0), b""))
-        nested_anchor_spend.vin[0].scriptSig = CScript([bytes(PAY_TO_ANCHOR)])
-        nested_anchor_spend.vout.append(CTxOut(nested_anchor_tx.vout[0].nValue, self.vault.get_output_script()))
-        self.prove_tx(nested_anchor_spend)
-        nested_anchor_spend.rehash()
-
-        self.check_relaypool_result(
-            result_expected=[{'txid': nested_anchor_spend.rehash(), 'allowed': False, 'reject-reason': 'bad-txns-nonstandard-inputs'}],
-            rawtxs=[nested_anchor_spend.serialize().hex()],
-        )
-        # and is consensus-invalid too: wrapped witness is rejected by a mandatory
-        # script-verify flag, so it cannot be mined either
-        assert_raises_rpc_error(
-            -25,
-            'mandatory-script-verify-flag-failed (P2SH-wrapped witness programs are not supported)',
-            lambda: self.generateblock(node, self.vault.get_address(), [nested_anchor_spend.serialize().hex()]),
-        )
-
-        self.log.info('Spending a confirmed bare multisig is okay')
-        privkey, pubkey = generate_keypair()
-        # A fresh coin: the reference transaction's input was spent by the P2A block above.
-        multisig_coin = self.vault.mine_to(scriptPubKey=keys_to_multisig_script([pubkey] * 3, k=1), amount=COIN)  # Some bare multisig script (1-of-3)
-        tx = tx_from_hex(node.getrawtransaction(multisig_coin["txid"]))
-        tx_spend = CTransaction()
-        tx_spend.vin.append(CTxIn(COutPoint(int(multisig_coin["txid"], 16), multisig_coin["vout"]), b""))
-        tx_spend.vout.append(CTxOut(tx.vout[multisig_coin["vout"]].nValue, self.vault.get_output_script()))
-        self.prove_tx(tx_spend)
-        tx_spend.rehash()
-        sign_input_legacy(tx_spend, 0, CScript(tx.vout[multisig_coin["vout"]].scriptPubKey), privkey, sighash_type=SIGHASH_ALL)
-        tx_spend.vin[0].scriptSig = bytes(CScript([OP_0])) + tx_spend.vin[0].scriptSig
-        self.check_relaypool_result(
-            result_expected=[{'txid': tx_spend.rehash(), 'allowed': True, 'vsize': tx_spend.get_vsize()}],
-            rawtxs=[tx_spend.serialize().hex()],
-        )
-
-        self.log.info('-permitbaremultisig was removed: it is accepted, logged and ignored (F-677)')
-        with node.assert_debug_log(["-permitbaremultisig was removed and is ignored"]):
-            self.restart_node(0, extra_args=self.extra_args[0] + ['-permitbaremultisig=1'])
+        self.log.info('A bare multisig output is refused (-permitbaremultisig is gone: feature_config_args)')
         tx = tx_from_hex(raw_tx_reference)
         _, pubkey = generate_keypair()
         tx.vout[0].scriptPubKey = keys_to_multisig_script([pubkey] * 3, k=2)
+        # Refused as above (F-726: the solver no longer knows bare multisig, so it is non-standard)
         self.check_relaypool_result(
-            result_expected=[{'txid': tx.rehash(), 'allowed': False, 'reject-reason': 'output-type-not-allowed'}],
+            result_expected=[{'txid': tx.rehash(), 'allowed': False, 'reject-reason': 'scriptpubkey'}],
             rawtxs=[tx.serialize().hex()],
         )
 

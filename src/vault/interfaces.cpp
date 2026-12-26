@@ -195,10 +195,6 @@ public:
         LOCK(m_vault->cs_vault);
         return m_vault->GetNewDestination(type, label);
     }
-    SigningResult signMessage(const std::string& message, const PKHash& pkhash, std::string& str_sig) override
-    {
-        return m_vault->SignMessage(message, pkhash, str_sig);
-    }
     bool isSpendable(const CTxDestination& dest) override
     {
         LOCK(m_vault->cs_vault);
@@ -430,12 +426,11 @@ public:
     }
     std::optional<PSQTError> fillPSQT(int sighash_type,
                                       bool sign,
-                                      bool bip32derivs,
                                       size_t* n_signed,
                                       PartiallySignedQuicksilverTransaction& psqtx,
                                       bool& complete) override
     {
-        return m_vault->FillPSQT(psqtx, complete, sighash_type, sign, bip32derivs, n_signed);
+        return m_vault->FillPSQT(psqtx, complete, sighash_type, sign, n_signed);
     }
     VaultBalances getBalances() override
     {
@@ -577,7 +572,6 @@ public:
         return m_vault->GetScriptPubKeyMan(type, /*internal=*/false) != nullptr;
     }
     OutputType getDefaultAddressType() override { return m_vault->GetDefaultAddressType(); }
-    bool isPQActive() override { return m_vault->IsPQActive(); }
     bool remove(std::optional<bool> load_on_start = false) override
     {
         return RemoveVault(m_context, m_vault, load_on_start);

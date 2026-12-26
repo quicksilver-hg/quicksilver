@@ -79,7 +79,6 @@ void ReceiveRequestDialog::setInfo(const SendCoinsRecipient &_info)
     QString format = tr("Unknown");
     if (type == OutputType::BASE58) format = QStringLiteral("Base58");
     if (type == OutputType::BECH32) format = QStringLiteral("Bech32");
-    if (type == OutputType::BECH32M) format = QStringLiteral("Bech32m");
     if (type == OutputType::SLHDSA) format = QStringLiteral("SLH-DSA");
     ui->address_format_content->setText(format);
 

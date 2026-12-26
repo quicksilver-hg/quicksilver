@@ -34,7 +34,6 @@ from test_framework.util import (
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.vault import (
     MiniVault,
-    MiniVaultMode,
 )
 
 # Time to bump forward (using setmocktime) before waiting for the node to send getdata(tx) in response
@@ -250,87 +249,6 @@ class OrphanHandlingTest(QuicksilverTestFramework):
         # Sync with ping to ensure orphans are reconsidered
         peer.send_and_ping(msg_tx(missing_tx["tx"]))
         assert_equal(node.getrelaypoolentry(orphan["txid"])["ancestorcount"], 3)
-
-    @cleanup
-    def test_orphans_overlapping_parents(self):
-        node = self.nodes[0]
-        # In the process of relaying inflight_parent_AB
-        peer_txrequest = node.add_p2p_connection(PeerTxRelayer())
-        # Sends the orphans
-        peer_orphans = node.add_p2p_connection(PeerTxRelayer())
-
-        confirmed_utxos = [self.vault_nonsegwit.get_utxo() for _ in range(4)]
-        assert all([utxo["confirmations"] > 0 for utxo in confirmed_utxos])
-        self.log.info("Test handling of multiple orphans with missing parents that are already being requested")
-        # Parent of child_A only
-        missing_parent_A = self.vault_nonsegwit.create_self_transfer(utxo_to_spend=confirmed_utxos[0])
-        # Parents of child_A and child_B
-        missing_parent_AB = self.vault_nonsegwit.create_self_transfer(utxo_to_spend=confirmed_utxos[1])
-        inflight_parent_AB = self.vault_nonsegwit.create_self_transfer(utxo_to_spend=confirmed_utxos[2])
-        # Parent of child_B only
-        missing_parent_B = self.vault_nonsegwit.create_self_transfer(utxo_to_spend=confirmed_utxos[3])
-        child_A = self.vault_nonsegwit.create_self_transfer_multi(
-            utxos_to_spend=[missing_parent_A["new_utxo"], missing_parent_AB["new_utxo"], inflight_parent_AB["new_utxo"]]
-        )
-        child_B = self.vault_nonsegwit.create_self_transfer_multi(
-            utxos_to_spend=[missing_parent_B["new_utxo"], missing_parent_AB["new_utxo"], inflight_parent_AB["new_utxo"]]
-        )
-
-        # The wtxid and txid need to be the same for the node to recognize that the missing input
-        # and in-flight request for inflight_parent_AB are the same transaction.
-        assert_equal(inflight_parent_AB["txid"], inflight_parent_AB["wtxid"])
-
-        # Announce inflight_parent_AB and wait for getdata
-        peer_txrequest.send_and_ping(msg_inv([CInv(t=MSG_WTX, h=int(inflight_parent_AB["tx"].getwtxid(), 16))]))
-        self.nodes[0].bumpmocktime(NONPREF_PEER_TX_DELAY)
-        peer_txrequest.wait_for_getdata([int(inflight_parent_AB["tx"].getwtxid(), 16)])
-
-        self.log.info("Test that the node does not request a parent if it has an in-flight txrequest")
-        # Relay orphan child_A
-        self.relay_transaction(peer_orphans, child_A["tx"])
-        self.nodes[0].bumpmocktime(NONPREF_PEER_TX_DELAY + TXID_RELAY_DELAY)
-        assert tx_in_orphanage(node, child_A["tx"])
-        # There are 3 missing parents. missing_parent_A and missing_parent_AB should be requested.
-        # But inflight_parent_AB should not, because there is already an in-flight request for it.
-        peer_orphans.wait_for_parent_requests([int(missing_parent_A["txid"], 16), int(missing_parent_AB["txid"], 16)])
-
-        self.log.info("Test that the node does not request a parent if it has an in-flight orphan parent request")
-        # Relay orphan child_B
-        self.relay_transaction(peer_orphans, child_B["tx"])
-        self.nodes[0].bumpmocktime(NONPREF_PEER_TX_DELAY + TXID_RELAY_DELAY)
-        assert tx_in_orphanage(node, child_B["tx"])
-        # Only missing_parent_B should be requested. Not inflight_parent_AB or missing_parent_AB
-        # because they are already being requested from peer_txrequest and peer_orphans respectively.
-        peer_orphans.wait_for_parent_requests([int(missing_parent_B["txid"], 16)])
-        peer_orphans.assert_never_requested(int(inflight_parent_AB["txid"], 16))
-
-        # But inflight_parent_AB will be requested eventually if original peer doesn't respond
-        node.bumpmocktime(GETDATA_TX_INTERVAL)
-        peer_orphans.wait_for_parent_requests([int(inflight_parent_AB["txid"], 16)])
-
-    @cleanup
-    def test_orphan_of_orphan(self):
-        node = self.nodes[0]
-        peer = node.add_p2p_connection(PeerTxRelayer())
-
-        self.log.info("Test handling of an orphan with a parent who is another orphan")
-        missing_grandparent = self.vault_nonsegwit.create_self_transfer()
-        missing_parent_orphan = self.vault_nonsegwit.create_self_transfer(utxo_to_spend=missing_grandparent["new_utxo"])
-        missing_parent = self.vault_nonsegwit.create_self_transfer()
-        orphan = self.vault_nonsegwit.create_self_transfer_multi(utxos_to_spend=[missing_parent["new_utxo"], missing_parent_orphan["new_utxo"]])
-
-        # The node should put missing_parent_orphan into the orphanage and request missing_grandparent
-        self.relay_transaction(peer, missing_parent_orphan["tx"])
-        self.nodes[0].bumpmocktime(NONPREF_PEER_TX_DELAY + TXID_RELAY_DELAY)
-        assert tx_in_orphanage(node, missing_parent_orphan["tx"])
-        peer.wait_for_parent_requests([int(missing_grandparent["txid"], 16)])
-
-        # The node should put the orphan into the orphanage and request missing_parent, skipping
-        # missing_parent_orphan because it already has it in the orphanage.
-        self.relay_transaction(peer, orphan["tx"])
-        self.nodes[0].bumpmocktime(NONPREF_PEER_TX_DELAY + TXID_RELAY_DELAY)
-        assert tx_in_orphanage(node, orphan["tx"])
-        peer.wait_for_parent_requests([int(missing_parent["txid"], 16)])
 
     @cleanup
     def test_same_txid_orphan(self):
@@ -619,16 +537,16 @@ class OrphanHandlingTest(QuicksilverTestFramework):
 
     def run_test(self):
         self.nodes[0].setmocktime(int(time.time()))
-        self.vault_nonsegwit = MiniVault(self.nodes[0], mode=MiniVaultMode.RAW_P2PKH)
-        self.generate(self.vault_nonsegwit, 10)
+        # F-726: the non-segwit (txid == wtxid) cases, test_orphans_overlapping_parents and
+        # test_orphan_of_orphan, went with the RAW_P2PKH MiniVault they ran on: from block 1 every
+        # output is witness v2 or OP_RETURN (D8), so every spend carries a witness and its txid is
+        # never its wtxid.
         self.vault = MiniVault(self.nodes[0])
         self.generate(self.vault, 160)
 
         self.test_arrival_timing_orphan()
         self.log.info("Skip zero-fee rejected-parent orphan checks: Quicksilver transactions are feeless")
         self.test_orphan_multiple_parents()
-        self.test_orphans_overlapping_parents()
-        self.test_orphan_of_orphan()
         self.log.info("Skip rejected-parent inheritance checks: Quicksilver accepts zero-fee parents")
         self.test_same_txid_orphan()
         self.test_same_txid_orphan_of_orphan()

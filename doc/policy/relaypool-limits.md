@@ -18,29 +18,13 @@ in the relay pool in its ancestor set, including itself.
 A relay pool entry's *descendant size* is the aggregated virtual size of the unconfirmed
 transactions in the relay pool in its descendant set, including itself.
 
-Transactions submitted to the relay pool must not exceed the ancestor and descendant limits (aka
-relay pool *package limits*) set by the node (see `-limitancestorcount`, `-limitancestorsize`,
-`-limitdescendantcount`, `-limitdescendantsize`).
+Transactions submitted to the relay pool must not exceed the ancestor and descendant limits set by
+the node (see `-limitancestorcount`, `-limitancestorsize`, `-limitdescendantcount`,
+`-limitdescendantsize`).
 
 ## Exemptions
 
-### Child Carve Out
-
-**Child Carve Out** if a transaction candidate for submission to the
-relay pool would cause some relay pool entry to exceed its descendant limits, an exemption is made
-if all of the following conditions are met:
-
-1. The candidate transaction is no more than 10,000 virtual bytes.
-
-2. The candidate transaction has an ancestor count of 2 (itself and exactly 1 ancestor).
-
-3. The descendant count of the transaction already in the relay pool, including the candidate
-   transaction, would only exceed the limit by 1.
-
-*Rationale*: this rule was introduced to prevent pinning by domination of a transaction's descendant
-limits in two-party contract protocols such as LN.
-
-### Single-Conflict Replacement Carve Out
+### Single-Conflict Replacement
 
 When a candidate transaction for submission to the relay pool would replace relay pool entries, it
 may also decrease the descendant count of other relay pool entries. Since ancestor/descendant limits
@@ -58,5 +42,8 @@ The following discounts are given to account for the would-be-replaced transacti
 
 1. The descendant count limit is temporarily increased by 1.
 
-2. The descendant size limit temporarily is increased by the virtual size of the to-be-replaced
-   directly conflicting transaction.
+2. The descendant size limit is temporarily increased by the virtual size of the directly
+   conflicting transaction and its descendants.
+
+*Rationale*: replacement by surplus work must still work when the transaction it replaces is the
+last of a chain that is at the limits.

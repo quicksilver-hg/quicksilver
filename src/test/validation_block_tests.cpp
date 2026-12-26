@@ -14,7 +14,8 @@
 #include <pow.h>
 #include <random.h>
 #include <test/util/random.h>
-#include <test/util/script.h>
+#include <crypto/slhdsa/slhdsa.h>
+#include <test/util/pq.h>
 #include <test/util/setup_common.h>
 #include <util/time.h>
 #include <validation.h>
@@ -27,8 +28,11 @@ using node::BlockAssembler;
 
 namespace validation_block_tests {
 struct MinerTestingSetup : public TestingSetup {
-    // The chain pays anyone-can-spend P2WSH, which the relay rule refuses (F-677); the subject is reorgs, not standardness.
-    MinerTestingSetup() : TestingSetup{ChainType::SANDBOX, {.extra_args = {"-acceptnonstdtxn=1"}}} {}
+    MinerTestingSetup() : TestingSetup{ChainType::SANDBOX} {}
+    //! F-726: from the post-quantum fork (height 1 here) every output is a witness v2 SLH-DSA program or
+    //! OP_RETURN (D8). The coinbase reward pays m_key's v2 script, so a spend is signed with SLH-DSA.
+    const pq_test::PQKey m_key{pq_test::MakePQKey(/*tweak=*/1)};
+    const CScript m_spk{pq_test::V2Script(m_key)};
     std::shared_ptr<CBlock> Block(const uint256& prev_hash);
     std::shared_ptr<const CBlock> GoodBlock(const uint256& prev_hash);
     std::shared_ptr<const CBlock> BadBlock(const uint256& prev_hash);
@@ -37,17 +41,33 @@ struct MinerTestingSetup : public TestingSetup {
 };
 } // namespace validation_block_tests
 
-// Grind a valid per-tx Cuckatoo proof into `mtx`, bound to `anchor_hash`. Callers
-// must set mtx.nAnchorHeight to the height of `anchor_hash` so that relaypool/block
-// validation resolves the same anchor (per-transaction PoW anchor).
-static void GrindProof(CMutableTransaction& mtx, uint8_t edgebits, const uint256& anchor_hash)
+// Grind a valid per-tx Cuckatoo proof into `mtx`, bound to the anchor block `anchor`. Sets
+// mtx.nAnchorHeight to the anchor's height so that relaypool/block validation resolves the same
+// anchor (per-transaction PoW anchor). The work a transaction owes grows with its size, so mtx's
+// witness must already have its final size; a witness v2 spend (a 7,856-byte signature) may need
+// more than the first cycle.
+static void GrindProof(CMutableTransaction& mtx, const CBlockIndex& anchor, const Consensus::Params& consensus)
 {
-    const auto pre = CTransaction(mtx).PowPreimage(anchor_hash);
+    mtx.nAnchorHeight = static_cast<uint32_t>(anchor.nHeight);
+    const auto pre = CTransaction(mtx).PowPreimage(anchor.GetBlockHash());
+    const uint256 target{GetTxPowTarget(consensus, &anchor, CTransaction(mtx))};
     cuckatoo::Cycle cyc{};
     uint32_t won = 0;
-    BOOST_REQUIRE(cuckatoo::CuckatooSolveBytes(pre.data(), pre.size(), edgebits, 0, 1u << 20, cyc, won));
+    uint32_t start = 0;
+    do {
+        BOOST_REQUIRE(cuckatoo::CuckatooSolveBytes(pre.data(), pre.size(), consensus.nTxEdgeBits, start, 1u << 20, cyc, won));
+        start = won + 1;
+    } while (UintToArith256(cuckatoo::CuckatooProofHash(cyc)) > UintToArith256(target));
     mtx.nCycle = cyc;
     mtx.nPowNonce = won;
+}
+
+// Sign input 0 of mtx, which spends `spent` (a witness v2 output of key), with SLH-DSA
+// (SIGHASH_DEFAULT). The signature commits the PoW tail, so call this after GrindProof (F-623).
+static void SignPQInput(CMutableTransaction& mtx, const CTxOut& spent, const pq_test::PQKey& key)
+{
+    const uint256 hash{pq_test::PQSighash(mtx, spent, SIGHASH_DEFAULT)};
+    mtx.vin[0].scriptWitness.stack = {pq_test::PQSign(key, hash, SIGHASH_DEFAULT)};
 }
 
 BOOST_FIXTURE_TEST_SUITE(validation_block_tests, MinerTestingSetup)
@@ -85,19 +105,19 @@ std::shared_ptr<CBlock> MinerTestingSetup::Block(const uint256& prev_hash)
     static uint64_t time = Params().GenesisBlock().nTime;
 
     BlockAssembler::Options options;
-    options.coinbase_output_script = CScript{} << i++ << OP_TRUE;
+    options.coinbase_output_script = CScript{} << OP_RETURN << i++;
     auto ptemplate = BlockAssembler{m_node.chainman->ActiveChainstate(), m_node.relaypool.get(), options}.CreateNewBlock();
     auto pblock = std::make_shared<CBlock>(ptemplate->block);
     pblock->hashPrevBlock = prev_hash;
     pblock->nTime = ++time;
 
     // Make the coinbase transaction with two outputs:
-    // One zero-value one that has a unique pubkey to make sure that blocks at the same height can have a different hash
-    // Another one that has the coinbase reward in a P2WSH with OP_TRUE as witness program to make it easy to spend
+    // One zero-value OP_RETURN with a unique number to make sure that blocks at the same height can have a different hash
+    // Another one that has the coinbase reward in m_key's witness v2 script (F-726: D8 refuses the P2WSH OP_TRUE it was)
     const int height{WITH_LOCK(::cs_main, return m_node.chainman->m_blockman.LookupBlockIndex(prev_hash)->nHeight + 1)};
     CMutableTransaction txCoinbase(*pblock->vtx[0]);
     txCoinbase.vout.resize(2);
-    txCoinbase.vout[1].scriptPubKey = P2WSH_OP_TRUE;
+    txCoinbase.vout[1].scriptPubKey = m_spk;
     // BlockAssembler valued the coinbase for the active tip+1 (genesis+1 here, since
     // BuildChain only submits headers and never connects), but this block is
     // repositioned onto prev_hash at `height`. Under the tail-subsidy ramp the
@@ -276,7 +296,8 @@ BOOST_AUTO_TEST_CASE(relaypool_locks_reorg)
         for (int num_txs = 22; num_txs > 0; --num_txs) {
             CMutableTransaction mtx;
             mtx.vin.emplace_back(COutPoint{last_mined->vtx[0]->GetHash(), 1}, CScript{});
-            mtx.vin[0].scriptWitness.stack.push_back(WITNESS_STACK_ELEM_OP_TRUE);
+            // A placeholder of the signature's size until the proof is ground (the work owed depends on it).
+            mtx.vin[0].scriptWitness.stack = {std::vector<unsigned char>(slhdsa::SIGNATURE_SIZE)};
             mtx.vout.push_back(last_mined->vtx[0]->vout[1]);
             mtxs.push_back(std::move(mtx));
 
@@ -298,11 +319,10 @@ BOOST_AUTO_TEST_CASE(relaypool_locks_reorg)
         {
             LOCK(cs_main);
             const CBlockIndex* tip = m_node.chainman->ActiveChain().Tip();
-            const uint256 anchor_hash = tip->GetBlockHash();
-            const uint8_t edgebits = Params().GetConsensus().nTxEdgeBits;
             for (CMutableTransaction& mtx : mtxs) {
-                mtx.nAnchorHeight = static_cast<uint32_t>(tip->nHeight);
-                GrindProof(mtx, edgebits, anchor_hash);
+                GrindProof(mtx, *tip, Params().GetConsensus());
+                // Feeless: the spend pays the coinbase reward output verbatim, so it is also the spent output.
+                SignPQInput(mtx, mtx.vout[0], m_key);
                 txs.push_back(MakeTransactionRef(mtx));
             }
         }
@@ -370,10 +390,8 @@ BOOST_AUTO_TEST_CASE(relaypool_locks_reorg)
 BOOST_AUTO_TEST_CASE(witness_commitment_index)
 {
     LOCK(Assert(m_node.chainman)->GetMutex());
-    CScript pubKey;
-    pubKey << 1 << OP_TRUE;
     BlockAssembler::Options options;
-    options.coinbase_output_script = pubKey;
+    options.coinbase_output_script = m_spk; // witness v2 (D8, F-726)
     auto ptemplate = BlockAssembler{m_node.chainman->ActiveChainstate(), m_node.relaypool.get(), options}.CreateNewBlock();
     CBlock pblock = ptemplate->block;
 

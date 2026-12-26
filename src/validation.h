@@ -13,12 +13,10 @@
 #include <checkqueue.h>
 #include <consensus/amount.h>
 #include <cuckoocache.h>
-#include <deploymentstatus.h>
 #include <kernel/chainparams.h>
 #include <kernel/chainstatemanager_opts.h>
 #include <kernel/cs_main.h> // IWYU pragma: export
 #include <node/blockstorage.h>
-#include <policy/packages.h>
 #include <policy/policy.h>
 #include <script/script_error.h>
 #include <script/sigcache.h>
@@ -30,7 +28,6 @@
 #include <util/fs.h>
 #include <util/hasher.h>
 #include <util/translation.h>
-#include <versionbits.h>
 
 #include <atomic>
 #include <map>
@@ -101,32 +98,13 @@ bool FatalError(kernel::Notifications& notifications, BlockValidationState& stat
 void PruneBlockFilesManual(Chainstate& active_chainstate, int nManualPruneHeight);
 
 /**
-* Validation result for a transaction evaluated by RelayPoolAccept (single or package).
-* Here are the expected fields and properties of a result depending on its ResultType, applicable to
-* results returned from package evaluation:
-*+---------------------------+----------------+-------------------+------------------+----------------+-------------------+
-*| Field or property         |    VALID       |                 INVALID              |  RELAYPOOL_ENTRY | DIFFERENT_WITNESS |
-*|                           |                |--------------------------------------|                |                   |
-*|                           |                | TX_RECONSIDERABLE |     Other        |                |                   |
-*+---------------------------+----------------+-------------------+------------------+----------------+-------------------+
-*| txid in relaypool?          | yes            | no                | no*              | yes            | yes               |
-*| wtxid in relaypool?         | yes            | no                | no*              | yes            | no                |
-*| m_state                   | yes, IsValid() | yes, IsInvalid()  | yes, IsInvalid() | yes, IsValid() | yes, IsValid()    |
-*| m_vsize                   | yes            | no                | no               | yes            | no                |
-*| m_package_wtxids          | yes            | no                | no               | no             | no                |
-*| m_other_wtxid             | no             | no                | no               | no             | yes               |
-*+---------------------------+----------------+-------------------+------------------+----------------+-------------------+
-* (*) Individual transaction acceptance doesn't return RELAYPOOL_ENTRY and DIFFERENT_WITNESS. It returns
-* INVALID, with the errors txn-already-in-relaypool and txn-same-nonwitness-data-in-relaypool
-* respectively. In those cases, the txid or wtxid may be in the relaypool for a TX_CONFLICT.
+* Validation result for a transaction evaluated by RelayPoolAccept.
 */
 struct RelayPoolAcceptResult {
     /** Used to indicate the results of relaypool validation. */
     enum class ResultType {
         VALID, //!> Fully validated, valid.
         INVALID, //!> Invalid.
-        RELAYPOOL_ENTRY, //!> Valid, transaction was already in the relaypool.
-        DIFFERENT_WITNESS, //!> Not validated. A same-txid-different-witness tx (see m_other_wtxid) already exists in the relaypool and was not replaced.
     };
     /** Result type. Present in all RelayPoolAcceptResults. */
     const ResultType m_result_type;
@@ -136,34 +114,17 @@ struct RelayPoolAcceptResult {
 
     /** RelayPool transactions replaced by the tx. */
     const std::list<CTransactionRef> m_replaced_transactions;
-    /** Virtual size as used by the relaypool, calculated using serialized size and sigops. */
-    const std::optional<int64_t> m_vsize;
-    /** Contains the wtxids of the transactions used for package validation bookkeeping. Includes this
-     * transaction's wtxid and may include others if this transaction was validated as part of a
-     * package. This is not necessarily equivalent to the list of transactions passed to
-     * ProcessNewPackage().
+    /** Virtual size as used by the relaypool, calculated using serialized size and sigops.
      * Only present when m_result_type = ResultType::VALID. */
-    const std::optional<std::vector<Wtxid>> m_package_wtxids;
-
-    /** The wtxid of the transaction in the relaypool which has the same txid but different witness. */
-    const std::optional<Wtxid> m_other_wtxid;
+    const std::optional<int64_t> m_vsize;
 
     static RelayPoolAcceptResult Failure(TxValidationState state) {
         return RelayPoolAcceptResult(state);
     }
 
     static RelayPoolAcceptResult Success(std::list<CTransactionRef>&& replaced_txns,
-                                       int64_t vsize,
-                                       const std::vector<Wtxid>& package_wtxids) {
-        return RelayPoolAcceptResult(std::move(replaced_txns), vsize, package_wtxids);
-    }
-
-    static RelayPoolAcceptResult RelayPoolTx(int64_t vsize) {
-        return RelayPoolAcceptResult(vsize);
-    }
-
-    static RelayPoolAcceptResult RelayPoolTxDifferentWitness(const Wtxid& other_wtxid) {
-        return RelayPoolAcceptResult(other_wtxid);
+                                       int64_t vsize) {
+        return RelayPoolAcceptResult(std::move(replaced_txns), vsize);
     }
 
 // Private constructors. Use static methods RelayPoolAcceptResult::Success, etc. to construct.
@@ -176,43 +137,10 @@ private:
 
     /** Constructor for success case */
     explicit RelayPoolAcceptResult(std::list<CTransactionRef>&& replaced_txns,
-                                 int64_t vsize,
-                                 const std::vector<Wtxid>& package_wtxids)
+                                 int64_t vsize)
         : m_result_type(ResultType::VALID),
         m_replaced_transactions(std::move(replaced_txns)),
-        m_vsize{vsize},
-        m_package_wtxids(package_wtxids) {}
-
-    /** Constructor for already-in-relaypool case. It wouldn't replace any transactions. */
-    explicit RelayPoolAcceptResult(int64_t vsize)
-        : m_result_type(ResultType::RELAYPOOL_ENTRY), m_vsize{vsize} {}
-
-    /** Constructor for witness-swapped case. */
-    explicit RelayPoolAcceptResult(const Wtxid& other_wtxid)
-        : m_result_type(ResultType::DIFFERENT_WITNESS), m_other_wtxid(other_wtxid) {}
-};
-
-/**
-* Validation result for package relaypool acceptance.
-*/
-struct PackageRelayPoolAcceptResult
-{
-    PackageValidationState m_state;
-    /**
-    * Map from wtxid to finished RelayPoolAcceptResults. The client is responsible
-    * for keeping track of the transaction objects themselves. If a result is not
-    * present, it means validation was unfinished for that transaction. If there
-    * was a package-wide error (see result in m_state), m_tx_results will be empty.
-    */
-    std::map<Wtxid, RelayPoolAcceptResult> m_tx_results;
-
-    explicit PackageRelayPoolAcceptResult(PackageValidationState state,
-                                        std::map<Wtxid, RelayPoolAcceptResult>&& results)
-        : m_state{state}, m_tx_results(std::move(results)) {}
-
-    /** Constructor to create a PackageRelayPoolAcceptResult from a single RelayPoolAcceptResult */
-    explicit PackageRelayPoolAcceptResult(const Wtxid& wtxid, const RelayPoolAcceptResult& result)
-        : m_tx_results{ {wtxid, result} } {}
+        m_vsize{vsize} {}
 };
 
 /**
@@ -232,18 +160,6 @@ struct PackageRelayPoolAcceptResult
 RelayPoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTransactionRef& tx,
                                        int64_t accept_time, bool bypass_limits, bool test_accept)
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-
-/**
-* Validate (and maybe submit) a package to the relaypool. See doc/policy/packages.md for full details
-* on package validation rules.
-* @param[in]    test_accept         When true, run validation checks but don't submit to relaypool.
-* @returns a PackageRelayPoolAcceptResult which includes a RelayPoolAcceptResult for each transaction.
-* If a transaction fails, validation will exit early and some results may be missing. It is also
-* possible for the package to be partially submitted.
-*/
-PackageRelayPoolAcceptResult ProcessNewPackage(Chainstate& active_chainstate, CTxRelayPool& pool,
-                                                   const Package& txns, bool test_accept)
-                                                   EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 /* RelayPool validation helper functions */
 
@@ -653,8 +569,6 @@ public:
     /** Replay blocks that aren't fully applied to the database. */
     bool ReplayBlocks();
 
-    /** Whether the chain state needs to be redownloaded due to lack of witness data */
-    [[nodiscard]] bool NeedsRedownload() const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     /** Ensures we have a genesis block in the block tree, possibly writing one to disk. */
     bool LoadGenesisBlock();
 
@@ -712,20 +626,19 @@ private:
      * Passing fAddToRelayPool=false will skip trying to add the transactions back,
      * and instead just erase from the relaypool as needed.
      *
-     * old_tip_height is the tip height before the blocks were disconnected, and fork_height the
-     * lowest tip height reached since; they decide whether the reorg crossed an F-724 boundary.
+     * fork_height is the lowest tip height reached since the blocks were disconnected; it decides
+     * whether the reorg crossed an F-724 boundary on the way back up.
      */
     void MaybeUpdateRelayPoolForReorg(
         DisconnectedBlockTransactions& disconnectpool,
         bool fAddToRelayPool,
-        int old_tip_height,
         int fork_height) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_relaypool->cs);
 
     /** F-724: remove relay pool transactions (with their descendants) that the next block's rules no
      *  longer allow: scripts that fail the next block's policy script flags (the secp256k1 sunset
      *  tightens them at one height, and a transaction accepted before it would otherwise make every
-     *  block template invalid), and, while the witness v2 rules are not active for the next block
-     *  (a reorg back below the fork), outputs that are 32-byte witness v2 programs.
+     *  block template invalid), and, from the fork height, transactions that create outputs D8 does
+     *  not allow (IsPQActiveAt, OutputsAllowedFromPQFork).
      *  A script whose input is not available right now (mid-reorg) is left alone. */
     void RemoveRelayPoolTxsFailingNextBlockRules() EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_relaypool->cs);
 
@@ -786,8 +699,6 @@ private:
 
     /** Most recent headers presync progress update, for rate-limiting. */
     std::chrono::time_point<std::chrono::steady_clock> m_last_presync_update GUARDED_BY(::cs_main) {};
-
-    std::array<ThresholdConditionCache, VERSIONBITS_NUM_BITS> m_warningcache GUARDED_BY(::cs_main);
 
     //! A queue for script verifications that have to be performed by worker threads.
     CCheckQueue<CScriptCheck> m_script_check_queue;
@@ -945,11 +856,6 @@ public:
         return m_blockman.m_block_index;
     }
 
-    /**
-     * Track versionbit status
-     */
-    mutable VersionBitsCache m_versionbitscache;
-
     /** Check whether we are doing an initial block download (synchronizing from disk or network) */
     bool IsInitialBlockDownload() const;
 
@@ -1093,24 +999,5 @@ public:
 
     ~ChainstateManager();
 };
-
-/** Deployment* info via ChainstateManager */
-template<typename DEP>
-bool DeploymentActiveAfter(const CBlockIndex* pindexPrev, const ChainstateManager& chainman, DEP dep)
-{
-    return DeploymentActiveAfter(pindexPrev, chainman.GetConsensus(), dep, chainman.m_versionbitscache);
-}
-
-template<typename DEP>
-bool DeploymentActiveAt(const CBlockIndex& index, const ChainstateManager& chainman, DEP dep)
-{
-    return DeploymentActiveAt(index, chainman.GetConsensus(), dep, chainman.m_versionbitscache);
-}
-
-template<typename DEP>
-bool DeploymentEnabled(const ChainstateManager& chainman, DEP dep)
-{
-    return DeploymentEnabled(chainman.GetConsensus(), dep);
-}
 
 #endif // QUICKSILVER_VALIDATION_H

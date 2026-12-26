@@ -177,6 +177,8 @@ struct CoinFilterParams {
     bool include_immature_coinbase{false};
     // By default, skip locked UTXOs
     bool skip_locked{true};
+    // By default, skip coins no transaction can spend (secp256k1 coins, D8). listunspent lists them.
+    bool include_unspendable{false};
 };
 
 /**
@@ -240,11 +242,16 @@ util::Result<SelectionResult> AttemptSelection(const CAmount& nTargetValue, Outp
  */
 util::Result<SelectionResult> ChooseSelectionResult(const CAmount& nTargetValue, Groups& groups, const CoinSelectionParams& coin_selection_params);
 
+/** The input weight a transaction with no change output has room for: the caller's max_tx_weight
+ * (MAX_STANDARD_TX_WEIGHT unless set) less the transaction's weight without inputs. */
+int MaxSelectionWeightNoChange(const CoinSelectionParams& coin_selection_params);
+/** The input weight a transaction with a change output has room for. The largest-first fallback
+ * selects within it, and an avoid-partial-spends OutputGroup is closed before it is passed (F-735). */
+int MaxSelectionWeightWithChange(const CoinSelectionParams& coin_selection_params);
+
 // User manually selected inputs that must be part of the transaction
-/** F-724: whether a coin of this script can still be spent after the secp256k1 sunset (witness v2 only). */
-bool IsSpendableAfterSecpSunset(const CScript& script);
-/** F-724: the error for a spend that needs coins the secp256k1 sunset locked. */
-bilingual_str SecpSunsetError();
+/** D8: the error for a hand-picked input that is not an slhdsa coin. */
+bilingual_str OnlySLHDSACoinsError();
 
 struct PreSelectedInputs
 {

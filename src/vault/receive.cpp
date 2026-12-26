@@ -27,6 +27,12 @@ isminetype InputIsMine(const CVault& vault, const CTxIn& txin)
     return ISMINE_NO;
 }
 
+bool IsSpendableAfterSecpSunset(const CScript& script)
+{
+    std::vector<std::vector<unsigned char>> solutions;
+    return Solver(script, solutions) == TxoutType::WITNESS_V2_SLHDSA;
+}
+
 CAmount OutputGetCredit(const CVault& vault, const CTxOut& txout, const isminefilter& filter)
 {
     if (!MoneyRange(txout.nValue))
@@ -40,6 +46,19 @@ CAmount TxGetCredit(const CVault& vault, const CTransaction& tx, const isminefil
     CAmount nCredit = 0;
     for (const CTxOut& txout : tx.vout)
     {
+        nCredit += OutputGetCredit(vault, txout, filter);
+        if (!MoneyRange(nCredit))
+            throw std::runtime_error(std::string(__func__) + ": value out of range");
+    }
+    return nCredit;
+}
+
+//! The credit of the outputs a transaction can spend: a secp256k1 coin is in no balance (D8, F-726).
+static CAmount TxGetSpendableCredit(const CVault& vault, const CTransaction& tx, const isminefilter& filter)
+{
+    CAmount nCredit = 0;
+    for (const CTxOut& txout : tx.vout) {
+        if (!IsSpendableAfterSecpSunset(txout.scriptPubKey)) continue;
         nCredit += OutputGetCredit(vault, txout, filter);
         if (!MoneyRange(nCredit))
             throw std::runtime_error(std::string(__func__) + ": value out of range");
@@ -99,7 +118,9 @@ static CAmount GetCachableAmount(const CVault& vault, const CVaultTx& wtx, CVaul
 {
     auto& amount = wtx.m_amounts[type];
     if (!amount.m_cached[filter]) {
-        amount.Set(filter, type == CVaultTx::DEBIT ? vault.GetDebit(*wtx.tx, filter) : TxGetCredit(vault, *wtx.tx, filter));
+        amount.Set(filter, type == CVaultTx::DEBIT           ? vault.GetDebit(*wtx.tx, filter) :
+                           type == CVaultTx::IMMATURE_CREDIT ? TxGetSpendableCredit(vault, *wtx.tx, filter) :
+                                                               TxGetCredit(vault, *wtx.tx, filter));
         wtx.m_is_cache_empty = false;
     }
     return amount.m_value[filter];
@@ -177,6 +198,8 @@ CAmount CachedTxGetAvailableCredit(const CVault& vault, const CVaultTx& wtx, con
     Txid hashTx = wtx.GetHash();
     for (unsigned int i = 0; i < wtx.tx->vout.size(); i++) {
         const CTxOut& txout = wtx.tx->vout[i];
+        // D8: a secp256k1 coin can never be spent, so it is in no balance.
+        if (!IsSpendableAfterSecpSunset(txout.scriptPubKey)) continue;
         if (!vault.IsSpent(COutPoint(hashTx, i)) && (allow_used_addresses || !vault.IsSpentKey(txout.scriptPubKey))) {
             nCredit += OutputGetCredit(vault, txout, filter);
             if (!MoneyRange(nCredit))
@@ -316,6 +339,7 @@ static CAmount TxGetDelegatedCredit(const CVault& vault, const CVaultTx& wtx, co
     for (unsigned int i = 0; i < wtx.tx->vout.size(); ++i) {
         const CTxOut& txout = wtx.tx->vout[i];
         if (!funding_scripts.count(txout.scriptPubKey)) continue;
+        if (!IsSpendableAfterSecpSunset(txout.scriptPubKey)) continue;
         const COutPoint outpoint{hashTx, i};
         // The export locks what it hands over, so the lock is what distinguishes an output
         // the agent controls from one that merely sits at its funding address.

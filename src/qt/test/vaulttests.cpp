@@ -93,6 +93,7 @@
 #include <QTextLayout>
 #include <rpc/server.h>
 #include <script/solver.h>
+#include <test/util/pq.h>
 #include <test/util/setup_common.h>
 #include <util/fs.h>
 #include <util/readwritefile.h>
@@ -371,8 +372,6 @@ public:
     bool auto_selection_bound_uninitialized{false};
     //! The avoid_reuse vault flag; the transfer dialog reads it for each send (F-696).
     bool avoid_reuse{true};
-    //! Whether the next block is at the post-quantum fork height (D8).
-    bool pq_active{false};
     int selected_balance_calls{0};
     int try_list_coin_calls{0};
     int try_get_coin_calls{0};
@@ -447,7 +446,6 @@ public:
         if (label == "mining") ++new_mining_destination_calls;
         return CTxDestination{};
     }
-    SigningResult signMessage(const std::string&, const PKHash&, std::string&) override { return SigningResult::PRIVATE_KEY_NOT_AVAILABLE; }
     bool isSpendable(const CTxDestination&) override { return false; }
     bool setAddressBook(const CTxDestination& dest, const std::string&, const std::optional<vault::AddressPurpose>&) override
     {
@@ -520,7 +518,7 @@ public:
         num_blocks = 0;
         return true;
     }
-    std::optional<common::PSQTError> fillPSQT(int, bool, bool, size_t* could_sign, PartiallySignedQuicksilverTransaction&, bool&) override
+    std::optional<common::PSQTError> fillPSQT(int, bool, size_t* could_sign, PartiallySignedQuicksilverTransaction&, bool&) override
     {
         if (could_sign) *could_sign = 0;
         return fill_psqt_error;
@@ -583,8 +581,7 @@ public:
     bool privateKeysDisabled() override { return false; }
     bool avoidAddressReuse() override { return avoid_reuse; }
     bool hasActiveReceiveDescriptor(OutputType) override { return true; }
-    OutputType getDefaultAddressType() override { return OutputType::BECH32; }
-    bool isPQActive() override { return pq_active; }
+    OutputType getDefaultAddressType() override { return OutputType::SLHDSA; }
     bool remove(std::optional<bool> load_on_start = false) override { remove_load_on_start = load_on_start; return remove_result; }
 
     std::unique_ptr<interfaces::Handler> handleUnload(UnloadFn) override
@@ -821,6 +818,12 @@ void SyncUpVault(const std::shared_ptr<CVault>& vault, interfaces::Node& node)
     QVERIFY(result.last_failed_block.IsNull());
 }
 
+//! The witness v2 destination TestChain100Setup's coinbases pay from the post-quantum fork (D8).
+CTxDestination CoinbasePQDest(const TestChain100Setup& test)
+{
+    return WitnessV2SLHDSA{uint256{Span<const unsigned char>{test.coinbasePQKey.pk}}};
+}
+
 std::shared_ptr<CVault> SetupDescriptorsVault(interfaces::Node& node, TestChain100Setup& test)
 {
     std::shared_ptr<CVault> vault = std::make_shared<CVault>(node.context()->chain.get(), "", CreateMockableVaultDatabase());
@@ -832,7 +835,7 @@ std::shared_ptr<CVault> SetupDescriptorsVault(interfaces::Node& node, TestChain1
     // Add the coinbase key
     FlatSigningProvider provider;
     std::string error;
-    auto descs = Parse("combo(" + EncodeSecret(test.coinbaseKey) + ")", provider, error, /* require_checksum=*/false);
+    auto descs = Parse("wpkh(" + EncodeSecret(test.coinbaseKey) + ")", provider, error, /* require_checksum=*/false);
     // A failure returns null, which every caller checks (S0298-A-01).
     if (descs.size() != 1) {
         QTest::qFail(qPrintable(QStringLiteral("coinbase descriptor parsed to %1 descriptors: %2").arg(descs.size()).arg(QString::fromStdString(error))), __FILE__, __LINE__);
@@ -844,7 +847,20 @@ std::shared_ptr<CVault> SetupDescriptorsVault(interfaces::Node& node, TestChain1
         QTest::qFail("AddVaultDescriptor refused the coinbase descriptor", __FILE__, __LINE__);
         return nullptr;
     }
-    CTxDestination dest{WitnessV0KeyHash(test.coinbaseKey.GetPubKey())};
+    // And the coinbases' SLH-DSA key, which they pay from the post-quantum fork (D8): the private
+    // single-key slh() form is the key's 48-byte seed, the first bytes of its secret key.
+    FlatSigningProvider pq_provider;
+    auto pq_descs = Parse("slh(" + HexStr(std::span<const unsigned char>{test.coinbasePQKey.sk.data(), slhdsa::SEED_SIZE}) + ")", pq_provider, error, /*require_checksum=*/false);
+    if (pq_descs.size() != 1) {
+        QTest::qFail(qPrintable(QStringLiteral("coinbase slh() descriptor parsed to %1 descriptors: %2").arg(pq_descs.size()).arg(QString::fromStdString(error))), __FILE__, __LINE__);
+        return nullptr;
+    }
+    VaultDescriptor pq_desc(std::move(pq_descs.at(0)), 0, 0, 1, 1);
+    if (!vault->AddVaultDescriptor(pq_desc, pq_provider, "", false)) {
+        QTest::qFail("AddVaultDescriptor refused the coinbase slh() descriptor", __FILE__, __LINE__);
+        return nullptr;
+    }
+    CTxDestination dest{CoinbasePQDest(test)};
     vault->SetAddressBook(dest, "", vault::AddressPurpose::RECEIVE);
     vault->SetLastBlockProcessed(105, WITH_LOCK(node.context()->chainman->GetMutex(), return node.context()->chainman->ActiveChain().Tip()->GetBlockHash()));
     SyncUpVault(vault, node);
@@ -1683,12 +1699,11 @@ void TestGUI(interfaces::Node& node)
     // This is a GUI send-flow test, not a Cuckatoo solver test. Keep the live
     // transaction target check, but use the sandbox-only no-cycle path so proof
     // luck cannot put the asynchronous confirmation on the 30-second boundary.
-    // F-724 (D7): allotments are witness v2 (slh()) outputs, which the vault refuses to create before the post-quantum fork.
-    // The fork is the first block after this chain: from it a coinbase may not pay P2PK (D8), and the
-    // vault, whose next block is the fork, can create allotments.
-    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1", "-testactivationheight=pqfork@106"}}};
+    // The sandbox chain is post-quantum from block 1, so every coinbase pays witness v2 (D8): only
+    // such a coin can be spent, at every height (F-726).
+    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
     for (int i = 0; i < 5; ++i) {
-        test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+        test.CreateAndProcessBlock({}, pq_test::V2Script(test.coinbasePQKey));
     }
     auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
     test.m_node.vault_loader = vault_loader.get();
@@ -1723,7 +1738,7 @@ struct AgentPageFixture {
         record.id = "agent-ui";
         record.label = "UI agent";
         record.funding_limit = COIN;
-        record.funding_address = EncodeDestination(WitnessV1Taproot{XOnlyPubKey{chain.coinbaseKey.GetPubKey()}});
+        record.funding_address = EncodeDestination(WitnessV2SLHDSA{uint256::ZERO});
         // Only the descriptor's form matters to the page: slh(...) is a current allotment.
         record.funding_descriptor = "slh(" + std::string(64, '0') + ")";
         vault->agent_records.push_back(record);
@@ -1792,56 +1807,6 @@ void VaultTests::agentAllotmentRiskTextSaysTheAgentSpendsAlone()
     }
     QVERIFY(!page.findChild<QPushButton*>("agentAllotmentStopButton"));
     QVERIFY(!page.findChild<QPlainTextEdit*>("agentAllotmentCosignEdit"));
-}
-
-void VaultTests::agentAllotmentRetiredAllotmentOffersNoFunding()
-{
-    // F-724 (D7): an allotment made for the removed co-sign flow, tr(V,multi_a(2,A,C)), still loads.
-    // Its row offers no funding and no bundle, and says how to take its coins back.
-    AgentPageFixture f(m_node);
-    f.vault->agent_records[0].funding_descriptor = strprintf("tr(%s,multi_a(2,%s,%s))", std::string(64, '0'), std::string(64, '1'), std::string(64, '2'));
-    const CTxDestination dest = DecodeDestination(f.vault->agent_records[0].funding_address);
-    const QString retired_text = QStringLiteral("This allotment was made for the co-sign flow, which is gone. Take its coins back with a coin-control send.");
-    const auto check_row = [&](const QString& fund_text) {
-        f.page.refresh();
-        auto* fund = f.get<QPushButton>("agentAllotmentFundSetupButton");
-        QVERIFY(fund);
-        QCOMPARE(fund->text(), fund_text);
-        QVERIFY(!fund->isEnabled());
-        QCOMPARE(fund->toolTip(), retired_text);
-        QCOMPARE(f.get<QLabel>("agentAllotmentPolicyHandoffLabel")->text(), retired_text);
-        QVERIFY(!f.get<QPushButton>("agentAllotmentCopyPolicyButton")->isEnabled());
-        QCOMPARE(f.get<QPushButton>("agentAllotmentCopyPolicyButton")->toolTip(), retired_text);
-        // Saving receipts exports the bundle, which the vault refuses for an old allotment.
-        QVERIFY(!f.get<QPushButton>("agentAllotmentSaveFundingReceiptsButton")->isEnabled());
-        QCOMPARE(f.get<QPushButton>("agentAllotmentSaveFundingReceiptsButton")->toolTip(), retired_text);
-        QVERIFY(f.get<QPushButton>("agentAllotmentCopyRecoveryScanButton")->isEnabled());
-    };
-
-    check_row(QStringLiteral("Fund setup"));
-
-    interfaces::VaultTxOut partial;
-    partial.txout = CTxOut(COIN / 2, GetScriptForDestination(dest));
-    f.vault->coin_list[dest].emplace_back(COutPoint{Txid::FromUint256(ArithToUint256(7)), 0}, partial);
-    f.vault->coin_listing_available = true;
-    check_row(QStringLiteral("Fund remaining"));
-
-    // A fully funded retired allotment still offers no bundle.
-    interfaces::VaultTxOut rest;
-    rest.txout = CTxOut(COIN / 2, GetScriptForDestination(dest));
-    f.vault->coin_list[dest].emplace_back(COutPoint{Txid::FromUint256(ArithToUint256(8)), 0}, rest);
-    check_row(QStringLiteral("Funding complete"));
-
-    // The same partly funded row stays fundable, and its bundle is offered once funded, for a current slh() allotment.
-    f.vault->coin_list[dest].pop_back();
-    f.vault->agent_records[0].funding_descriptor = "slh(" + std::string(64, '0') + ")";
-    f.page.refresh();
-    QVERIFY(f.get<QPushButton>("agentAllotmentFundSetupButton")->isEnabled());
-    QCOMPARE(f.get<QLabel>("agentAllotmentPolicyHandoffLabel")->text(), QStringLiteral("Policy request export becomes available after the reserved address has the requested funding."));
-    f.vault->coin_list[dest].emplace_back(COutPoint{Txid::FromUint256(ArithToUint256(8)), 0}, rest);
-    f.page.refresh();
-    QVERIFY(f.get<QPushButton>("agentAllotmentCopyPolicyButton")->isEnabled());
-    QVERIFY(f.get<QPushButton>("agentAllotmentSaveFundingReceiptsButton")->isEnabled());
 }
 
 void VaultTests::agentAllotmentPageScrollsWithinLaptopViewport()
@@ -2327,8 +2292,8 @@ void VaultTests::receivePageSaysTheLedgerIsPublic()
 }
 
 namespace {
-//! The address types the receive page offers for this vault, in combo order.
-QList<int> OfferedReceiveTypes(interfaces::Node& node, OptionsModel& options_model, const PlatformStyle* platform_style, const std::shared_ptr<CVault>& vault)
+//! Whether the receive page lets this vault make a request.
+bool ReceiveButtonEnabled(interfaces::Node& node, OptionsModel& options_model, const PlatformStyle* platform_style, const std::shared_ptr<CVault>& vault)
 {
     VaultContext& vault_context = *node.vaultLoader().context();
     AddVault(vault_context, vault);
@@ -2336,40 +2301,16 @@ QList<int> OfferedReceiveTypes(interfaces::Node& node, OptionsModel& options_mod
     RemoveVault(vault_context, vault, /*load_on_start=*/std::nullopt);
     ReceiveCoinsDialog page;
     page.setModel(&model);
-    QList<int> types;
-    auto* combo = page.findChild<QComboBox*>(QStringLiteral("addressType"));
-    if (!combo) return {-1};
-    for (int i = 0; i < combo->count(); ++i) types.append(combo->itemData(i).toInt());
-    return types;
-}
-
-//! Import and activate a Taproot receiving descriptor. A new vault no longer gets
-//! one (D5), so a test that needs a Bech32m address adds it the way a user would.
-bool AddTaprootReceiveDescriptor(CVault& vault)
-{
-    LOCK(vault.cs_vault);
-    CExtKey master;
-    const std::vector<unsigned char> seed(32, 0x86);
-    master.SetSeed(MakeByteSpan(seed));
-    FlatSigningProvider provider;
-    std::string parse_error;
-    auto descs = Parse(strprintf("tr(%s/0/*)", EncodeExtKey(master)), provider, parse_error, /*require_checksum=*/false);
-    if (descs.size() != 1) return false;
-    VaultDescriptor w_desc(std::move(descs.at(0)), /*creation_time=*/1, /*range_start=*/0, /*range_end=*/1, /*next_index=*/0);
-    vault::ScriptPubKeyMan* spk_man = vault.AddVaultDescriptor(w_desc, provider, "", /*internal=*/false);
-    if (!spk_man) return false;
-    vault.AddActiveScriptPubKeyMan(spk_man->GetID(), OutputType::BECH32M, /*internal=*/false);
-    return true;
+    auto* button = page.findChild<QPushButton*>(QStringLiteral("receiveButton"));
+    return button && button->isEnabled();
 }
 } // namespace
 
 void VaultTests::receiveOffersOnlyTypesWithAnActiveDescriptor()
 {
-    // F-708 (S0240-A-03): the receive page offered Bech32 and Base58 to every
-    // vault, and gated only Bech32m. A blank vault holding one imported Bech32
-    // descriptor would then offer Base58, which it cannot hand out. Each type is
-    // offered only when the vault has an active receiving descriptor for it;
-    // Base58 stays offered wherever that descriptor exists (owner 2026-11-26).
+    // F-708 (S0240-A-03): a request is offered only when the vault has an active receiving
+    // descriptor for the type it hands out. F-726: that type is slhdsa, so a vault with only
+    // older descriptors (a blank vault holding one imported Bech32 descriptor) makes no request.
     QSettings().setValue(QStringLiteral("Desktop/ConsensusEnabled"), false);
     TestChain100Setup test;
     auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
@@ -2380,8 +2321,7 @@ void VaultTests::receiveOffersOnlyTypesWithAnActiveDescriptor()
     bilingual_str error;
     QVERIFY(options_model.Init(error));
 
-    // A new vault has Bech32 and Base58 receiving descriptors and no Taproot one (D5),
-    // so Bech32m is not offered; Bech32 is the default.
+    // A new vault has slh() receiving descriptors.
     auto normal = std::make_shared<CVault>(m_node.context()->chain.get(), "", CreateMockableVaultDatabase());
     QVERIFY(normal->LoadVault() == vault::DBErrors::LOAD_OK);
     {
@@ -2389,16 +2329,9 @@ void VaultTests::receiveOffersOnlyTypesWithAnActiveDescriptor()
         normal->SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
         normal->SetupDescriptorScriptPubKeyMans();
     }
-    const QList<int> fresh{OfferedReceiveTypes(m_node, options_model, platform_style.get(), normal)};
-    QCOMPARE(fresh, (QList<int>{int(OutputType::BECH32), int(OutputType::BASE58)}));
+    QVERIFY(ReceiveButtonEnabled(m_node, options_model, platform_style.get(), normal));
 
-    // F-677: the vault makes no Taproot address, so Bech32m is not offered even when the vault
-    // holds an active Taproot receiving descriptor (one made by an earlier release still loads).
-    QVERIFY(AddTaprootReceiveDescriptor(*normal));
-    const QList<int> all{OfferedReceiveTypes(m_node, options_model, platform_style.get(), normal)};
-    QCOMPARE(all, (QList<int>{int(OutputType::BECH32), int(OutputType::BASE58)}));
-
-    // A blank vault with only a Bech32 receiving descriptor imported offers only Bech32.
+    // A blank vault with only a Bech32 receiving descriptor imported.
     auto blank = std::make_shared<CVault>(m_node.context()->chain.get(), "", CreateMockableVaultDatabase());
     QVERIFY(blank->LoadVault() == vault::DBErrors::LOAD_OK);
     {
@@ -2417,15 +2350,14 @@ void VaultTests::receiveOffersOnlyTypesWithAnActiveDescriptor()
         QVERIFY(spk_man);
         blank->AddActiveScriptPubKeyMan(spk_man->GetID(), OutputType::BECH32, /*internal=*/false);
     }
-    QCOMPARE(OfferedReceiveTypes(m_node, options_model, platform_style.get(), blank), QList<int>{int(OutputType::BECH32)});
+    QVERIFY(!ReceiveButtonEnabled(m_node, options_model, platform_style.get(), blank));
 }
 
 void VaultTests::receiveRebuildsTypesWhenDescriptorsChange()
 {
-    // F-708 review: the combo was built once in setModel, and only the button
-    // followed canGetAddressesChanged. A page opened on a blank vault kept an
-    // empty combo after a descriptor was activated, and an empty combo read as
-    // OutputType 0 (Base58). The combo and the button now follow the signal.
+    // F-708 review: the request button follows canGetAddressesChanged, so a page opened on a
+    // blank vault offers a request once an slh() receiving descriptor is activated, and stops
+    // offering one when it is deactivated.
     QSettings().setValue(QStringLiteral("Desktop/ConsensusEnabled"), false);
     TestChain100Setup test;
     auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
@@ -2436,7 +2368,7 @@ void VaultTests::receiveRebuildsTypesWhenDescriptorsChange()
     bilingual_str error;
     QVERIFY(options_model.Init(error));
 
-    // A blank vault holding a Bech32 receiving descriptor that is not yet active.
+    // A blank vault holding an slh() receiving descriptor that is not yet active.
     auto blank = std::make_shared<CVault>(m_node.context()->chain.get(), "", CreateMockableVaultDatabase());
     QVERIFY(blank->LoadVault() == vault::DBErrors::LOAD_OK);
     uint256 spk_id;
@@ -2449,7 +2381,7 @@ void VaultTests::receiveRebuildsTypesWhenDescriptorsChange()
         master.SetSeed(MakeByteSpan(seed));
         FlatSigningProvider provider;
         std::string parse_error;
-        auto descs = Parse("wpkh(" + EncodeExtKey(master) + "/0/*)", provider, parse_error, /*require_checksum=*/false);
+        auto descs = Parse("slh(" + EncodeExtKey(master) + "/360h/1h/0h/0h/*h)", provider, parse_error, /*require_checksum=*/false);
         QCOMPARE(descs.size(), size_t{1});
         VaultDescriptor w_desc(std::move(descs.at(0)), /*creation_time=*/1, /*range_start=*/0, /*range_end=*/1, /*next_index=*/0);
         vault::ScriptPubKeyMan* spk_man = blank->AddVaultDescriptor(w_desc, provider, "", /*internal=*/false);
@@ -2463,35 +2395,24 @@ void VaultTests::receiveRebuildsTypesWhenDescriptorsChange()
     RemoveVault(vault_context, blank, /*load_on_start=*/std::nullopt);
     ReceiveCoinsDialog page;
     page.setModel(&model);
-    auto* combo = page.findChild<QComboBox*>(QStringLiteral("addressType"));
     auto* button = page.findChild<QPushButton*>(QStringLiteral("receiveButton"));
-    QVERIFY(combo);
     QVERIFY(button);
-    auto offered = [&] {
-        QList<int> types;
-        for (int i = 0; i < combo->count(); ++i) types.append(combo->itemData(i).toInt());
-        return types;
-    };
 
-    // Nothing is active: no type is offered and no request can be made.
-    QCOMPARE(offered(), QList<int>{});
+    // Nothing is active: no request can be made.
     QVERIFY(!button->isEnabled());
 
-    // Activating the descriptor fires canGetAddressesChanged; the combo now offers it.
+    // Activating the descriptor fires canGetAddressesChanged; the button follows.
     {
         LOCK(blank->cs_vault);
-        blank->AddActiveScriptPubKeyMan(spk_id, OutputType::BECH32, /*internal=*/false);
+        blank->AddActiveScriptPubKeyMan(spk_id, OutputType::SLHDSA, /*internal=*/false);
     }
-    QCOMPARE(offered(), QList<int>{int(OutputType::BECH32)});
-    QCOMPARE(combo->currentData().toInt(), int(OutputType::BECH32));
     QVERIFY(button->isEnabled());
 
-    // Deactivating it fires the signal again; the type disappears and the button follows.
+    // Deactivating it fires the signal again.
     {
         LOCK(blank->cs_vault);
-        blank->DeactivateScriptPubKeyMan(spk_id, OutputType::BECH32, /*internal=*/false);
+        blank->DeactivateScriptPubKeyMan(spk_id, OutputType::SLHDSA, /*internal=*/false);
     }
-    QCOMPARE(offered(), QList<int>{});
     QVERIFY(!button->isEnabled());
 }
 
@@ -3043,7 +2964,7 @@ void VaultTests::rpcChangesMakeHomeBackupNeeded()
         LOCK(vault->cs_vault);
         FlatSigningProvider provider;
         std::string parse_error;
-        auto descs = Parse("combo(" + EncodeSecret(GenerateRandomKey()) + ")", provider, parse_error, /*require_checksum=*/false);
+        auto descs = Parse("wpkh(" + EncodeSecret(GenerateRandomKey()) + ")", provider, parse_error, /*require_checksum=*/false);
         QCOMPARE(descs.size(), size_t{1});
         VaultDescriptor w_desc(std::move(descs.at(0)), 0, 0, 1, 1);
         QVERIFY(vault->AddVaultDescriptor(w_desc, provider, "", false));
@@ -3058,9 +2979,9 @@ void VaultTests::rpcChangesMakeHomeBackupNeeded()
     QCOMPARE(row->text(), QStringLiteral("Done"));
     {
         LOCK(vault->cs_vault);
-        vault::ScriptPubKeyMan* active{vault->GetScriptPubKeyMan(OutputType::BECH32, /*internal=*/true)};
+        vault::ScriptPubKeyMan* active{vault->GetScriptPubKeyMan(OutputType::SLHDSA, /*internal=*/true)};
         QVERIFY(active);
-        vault->DeactivateScriptPubKeyMan(active->GetID(), OutputType::BECH32, /*internal=*/true);
+        vault->DeactivateScriptPubKeyMan(active->GetID(), OutputType::SLHDSA, /*internal=*/true);
     }
     QCOMPARE(vault->GetBackupState(), vault::BackupState::NEEDED);
     QTRY_COMPARE(row->text(), QStringLiteral("Needed"));
@@ -3518,7 +3439,7 @@ void VaultTests::homeLedgerListsVaultTransactions()
     // checked here, on the same chain the transfer tests already use.
     TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
     for (int i = 0; i < 5; ++i) {
-        test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+        test.CreateAndProcessBlock({}, pq_test::V2Script(test.coinbasePQKey));
     }
     auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
     test.m_node.vault_loader = vault_loader.get();
@@ -3532,7 +3453,7 @@ void VaultTests::homeLedgerListsVaultTransactions()
     MiniGUI mini_gui(m_node, platform_style.get());
     mini_gui.initModelForVault(m_node, vault, platform_style.get());
     // One transfer still waiting for a block, beside mature and maturing rewards.
-    const Txid pending_txid = SendCoins(*vault, mini_gui.sendCoinsDialog, PKHash(), COIN);
+    const Txid pending_txid = SendCoins(*vault, mini_gui.sendCoinsDialog, WitnessV2SLHDSA{}, COIN);
     if (QTest::currentTestFailed()) return;
     QVERIFY(!pending_txid.IsNull());
     qApp->processEvents();
@@ -3688,7 +3609,7 @@ void VaultTests::homeLedgerListsVaultTransactions()
         // A new transaction joins the snapshot and the oldest shown row leaves
         // it; the count in the head follows. Both transfers are pending at the
         // same mock time, so either may sort first.
-        const Txid second_txid = SendCoins(*vault, mini_gui.sendCoinsDialog, PKHash(), COIN);
+        const Txid second_txid = SendCoins(*vault, mini_gui.sendCoinsDialog, WitnessV2SLHDSA{}, COIN);
         if (QTest::currentTestFailed()) return;
         QVERIFY(!second_txid.IsNull());
         QTRY_COMPARE(source->rowCount({}), all_rows + 1);
@@ -4067,13 +3988,13 @@ void VaultTests::homeAndLedgerReadTransactionsAlike()
     ScopedNodeContext scoped_context(m_node, test.m_node);
     // TestChain100Setup's rewards pay a bare pubkey, which has no address and
     // so no label. One reward to the key's P2WPKH address gives a labelled row.
-    test.CreateAndProcessBlock({}, GetScriptForDestination(WitnessV0KeyHash(test.coinbaseKey.GetPubKey())));
+    test.CreateAndProcessBlock({}, pq_test::V2Script(test.coinbasePQKey));
     std::shared_ptr<CVault> vault = SetupDescriptorsVault(m_node, test);
     QVERIFY(vault);
     const QString known_label = QStringLiteral("household-budget-02");
     {
         LOCK(vault->cs_vault);
-        vault->SetAddressBook(CTxDestination{WitnessV0KeyHash(test.coinbaseKey.GetPubKey())}, known_label.toStdString(), vault::AddressPurpose::RECEIVE);
+        vault->SetAddressBook(CTxDestination{CoinbasePQDest(test)}, known_label.toStdString(), vault::AddressPurpose::RECEIVE);
     }
 
     QSettings().setValue(QStringLiteral("Desktop/ConsensusEnabled"), false);
@@ -4253,7 +4174,7 @@ void VaultTests::sendConfirmationNamesUnconfirmedChange()
     // sandbox no-cycle proof so preparation finishes inside the helper's wait.
     TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
     for (int i = 0; i < 5; ++i) {
-        test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+        test.CreateAndProcessBlock({}, pq_test::V2Script(test.coinbasePQKey));
     }
     auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
     test.m_node.vault_loader = vault_loader.get();
@@ -4272,7 +4193,7 @@ void VaultTests::sendConfirmationNamesUnconfirmedChange()
         "To avoid this, wait for the earlier transfer to confirm.");
 
     QString confirmed_text;
-    const Txid confirmed_txid = SendCoins(*vault, sendCoinsDialog, PKHash(), COIN, QMessageBox::Cancel, &confirmed_text);
+    const Txid confirmed_txid = SendCoins(*vault, sendCoinsDialog, WitnessV2SLHDSA{}, COIN, QMessageBox::Cancel, &confirmed_text);
     if (QTest::currentTestFailed()) return;
     QVERIFY(confirmed_txid.IsNull());
     QVERIFY(confirmed_text.contains(QStringLiteral("Sending uses proof-of-work")));
@@ -4295,7 +4216,7 @@ void VaultTests::sendConfirmationNamesUnconfirmedChange()
     }
 
     QString parent_text;
-    const Txid parent_txid = SendCoins(*vault, sendCoinsDialog, PKHash(), COIN, QMessageBox::Yes, &parent_text);
+    const Txid parent_txid = SendCoins(*vault, sendCoinsDialog, WitnessV2SLHDSA{}, COIN, QMessageBox::Yes, &parent_text);
     if (QTest::currentTestFailed()) return;
     QVERIFY(!parent_txid.IsNull());
     QVERIFY(!parent_text.contains(warning));
@@ -4310,7 +4231,7 @@ void VaultTests::sendConfirmationNamesUnconfirmedChange()
     }
 
     QString unconfirmed_text;
-    const Txid unconfirmed_txid = SendCoins(*vault, sendCoinsDialog, PKHash(), COIN, QMessageBox::Cancel, &unconfirmed_text);
+    const Txid unconfirmed_txid = SendCoins(*vault, sendCoinsDialog, WitnessV2SLHDSA{}, COIN, QMessageBox::Cancel, &unconfirmed_text);
     if (QTest::currentTestFailed()) return;
     QVERIFY(unconfirmed_txid.IsNull());
     QVERIFY(unconfirmed_text.contains(QStringLiteral("Sending uses proof-of-work")));
@@ -4323,7 +4244,7 @@ void VaultTests::coinControlMarksUnconfirmedChange()
     // proof, so one real transfer leaves this vault holding depth-0 change.
     TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
     for (int i = 0; i < 5; ++i) {
-        test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+        test.CreateAndProcessBlock({}, pq_test::V2Script(test.coinbasePQKey));
     }
     auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
     test.m_node.vault_loader = vault_loader.get();
@@ -4335,7 +4256,7 @@ void VaultTests::coinControlMarksUnconfirmedChange()
     MiniGUI mini_gui(m_node, platformStyle.get());
     mini_gui.initModelForVault(m_node, vault, platformStyle.get());
 
-    const Txid parent_txid = SendCoins(*vault, mini_gui.sendCoinsDialog, PKHash(), COIN);
+    const Txid parent_txid = SendCoins(*vault, mini_gui.sendCoinsDialog, WitnessV2SLHDSA{}, COIN);
     if (QTest::currentTestFailed()) return;
     QVERIFY(!parent_txid.IsNull());
 
@@ -4410,7 +4331,7 @@ void VaultTests::transferFollowsTheAvoidReuseFlag()
     // paid to one address, and the sandbox no-cycle proof.
     TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
     for (int i = 0; i < 5; ++i) {
-        test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+        test.CreateAndProcessBlock({}, pq_test::V2Script(test.coinbasePQKey));
     }
     auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
     test.m_node.vault_loader = vault_loader.get();
@@ -4424,7 +4345,7 @@ void VaultTests::transferFollowsTheAvoidReuseFlag()
     {
         LOCK(vault->cs_vault);
         vault->SetVaultFlag(vault::VAULT_FLAG_AVOID_REUSE);
-        auto dest = vault->GetNewDestination(OutputType::BECH32, "");
+        auto dest = vault->GetNewDestination(OutputType::SLHDSA, "");
         QVERIFY(dest);
         reused_dest = *dest;
         const std::vector<vault::COutput> coins{vault::AvailableCoins(*vault).All()};
@@ -4468,20 +4389,31 @@ void VaultTests::transferFollowsTheAvoidReuseFlag()
     if (QTest::currentTestFailed()) return;
     const COutPoint dirty_coin{output_of(tx2, true)};
     QVERIFY(!dirty_coin.IsNull());
-    send_picked(output_of(tx1, true), PKHash(), COIN);
+    send_picked(output_of(tx1, true), WitnessV2SLHDSA{}, COIN);
     if (QTest::currentTestFailed()) return;
 
+    // The dirty coins: `dirty_coin`, and the held coinbases, which share the
+    // address tx1 spent `first_coin` from. Listed with reuse allowed, since a
+    // plain AvailableCoins on this vault already leaves dirty coins out.
     CAmount clean_total{0};
+    std::set<COutPoint> clean_coins;
     {
         LOCK(vault->cs_vault);
         for (const COutPoint& outpoint : held) QVERIFY(vault->UnlockCoin(outpoint));
-        for (const vault::COutput& coin : vault::AvailableCoins(*vault).All()) {
+        vault::CCoinControl list_all;
+        list_all.m_avoid_address_reuse = false;
+        std::set<COutPoint> dirty_coins;
+        for (const vault::COutput& coin : vault::AvailableCoins(*vault, &list_all).All()) {
             if (vault->IsSpentKey(coin.txout.scriptPubKey)) {
-                QCOMPARE(coin.outpoint, dirty_coin);
+                dirty_coins.insert(coin.outpoint);
             } else {
                 clean_total += coin.txout.nValue;
+                clean_coins.insert(coin.outpoint);
             }
         }
+        std::set<COutPoint> expected_dirty{held.begin(), held.end()};
+        expected_dirty.insert(dirty_coin);
+        QVERIFY(dirty_coins == expected_dirty);
         QVERIFY(vault->IsSpentKey(reused_script));
     }
     QVERIFY(clean_total > COIN);
@@ -4503,7 +4435,7 @@ void VaultTests::transferFollowsTheAvoidReuseFlag()
         QObject::connect(&dialog, &SendCoinsDialog::prepareSendConfirmationReadyForTesting, &scope, [&]() {
             QTimer::singleShot(0, &scope, [] { ConfirmOpenSendDialog(nullptr, QMessageBox::Cancel); });
         });
-        entry->findChild<QValidatedLineEdit*>("payTo")->setText(QString::fromStdString(EncodeDestination(PKHash())));
+        entry->findChild<QValidatedLineEdit*>("payTo")->setText(QString::fromStdString(EncodeDestination(WitnessV2SLHDSA{})));
         entry->findChild<QuicksilverAmountField*>("payAmount")->setValue(clean_total + COIN);
         QSignalSpy finished(&dialog, &SendCoinsDialog::sendPreparationFinishedForTesting);
         QVERIFY(QMetaObject::invokeMethod(&dialog, "sendButtonClicked", Q_ARG(bool, false)));
@@ -4516,23 +4448,23 @@ void VaultTests::transferFollowsTheAvoidReuseFlag()
     }
 
     // A transfer the clean coins can cover spends no dirty coin.
-    const Txid auto_txid = SendCoins(*vault, dialog, PKHash(), COIN);
+    const Txid auto_txid = SendCoins(*vault, dialog, WitnessV2SLHDSA{}, COIN);
     if (QTest::currentTestFailed()) return;
     QVERIFY(!auto_txid.IsNull());
     {
         LOCK(vault->cs_vault);
         const vault::CVaultTx* wtx = vault->GetVaultTx(auto_txid);
         QVERIFY(wtx);
+        // Each input was clean when it was selected. Spending it marks its
+        // address used, so asking IsSpentKey now would read this spend.
         for (const CTxIn& txin : wtx->tx->vin) {
-            const vault::CVaultTx* prev = vault->GetVaultTx(txin.prevout.hash);
-            QVERIFY(prev);
-            QVERIFY(!vault->IsSpentKey(prev->tx->vout[txin.prevout.n].scriptPubKey));
+            QVERIFY(clean_coins.count(txin.prevout));
         }
     }
 
     // A dirty coin picked by hand is spent as picked.
     dialog.getCoinControl()->Select(dirty_coin);
-    const Txid picked_txid = SendCoins(*vault, dialog, PKHash(), COIN);
+    const Txid picked_txid = SendCoins(*vault, dialog, WitnessV2SLHDSA{}, COIN);
     if (QTest::currentTestFailed()) return;
     QVERIFY(!picked_txid.IsNull());
     {
@@ -5786,9 +5718,7 @@ void VaultTests::menuDialogsUseTheBenchGrammar()
     {
         SignVerifyMessageDialog dialog(platform_style.data(), nullptr);
         check(dialog, "signaturesPanel", QStringLiteral("Signatures"), dialog.findChild<QTabWidget*>(QStringLiteral("tabWidget")), nullptr);
-        for (const char* note : {"infoLabel_SM", "infoLabel_VM"}) {
-            QCOMPARE(dialog.findChild<QLabel*>(QString::fromLatin1(note))->property("class").toString(), QStringLiteral("benchNote"));
-        }
+        QCOMPARE(dialog.findChild<QLabel*>(QStringLiteral("infoLabel_VM"))->property("class").toString(), QStringLiteral("benchNote"));
     }
 
     // F-487: the pages follow the same rule as the dialogs, with images on
@@ -6558,11 +6488,10 @@ void VaultTests::vaultModelReportsProofOfWorkInFlightWhilePreparing()
     VaultModel vault_model(std::move(vault), m_node, &options_model, platformStyle.get());
     vault_ptr->vault_model_under_test = &vault_model;
 
-    CKey key;
-    key.MakeNewKey(true);
+    // A payment goes only to an slhdsa address (D8, at every height).
     QList<SendCoinsRecipient> recipients;
     recipients.append(SendCoinsRecipient(
-        QString::fromStdString(EncodeDestination(WitnessV0KeyHash(key.GetPubKey()))),
+        QString::fromStdString(EncodeDestination(WitnessV2SLHDSA{uint256::ONE})),
         QString{},
         COIN,
         QString{}));
@@ -6610,11 +6539,10 @@ void VaultTests::vaultModelReturnsSendFailureReasonWithoutShowingIt()
         ++messages_shown;
     });
 
-    CKey key;
-    key.MakeNewKey(true);
+    // A payment goes only to an slhdsa address (D8, at every height).
     QList<SendCoinsRecipient> recipients;
     recipients.append(SendCoinsRecipient(
-        QString::fromStdString(EncodeDestination(WitnessV0KeyHash(key.GetPubKey()))),
+        QString::fromStdString(EncodeDestination(WitnessV2SLHDSA{uint256::ONE})),
         QString{},
         COIN,
         QString{}));
@@ -6677,17 +6605,16 @@ void VaultTests::vaultModelReturnsCommitFailureWithoutEmittingSendSuccess()
     QVERIFY(options_model.Init(error));
     VaultModel vault_model(std::move(vault), m_node, &options_model, platformStyle.get());
 
-    CKey key;
-    key.MakeNewKey(true);
+    // A payment goes only to an slhdsa address (D8, at every height).
     QList<SendCoinsRecipient> recipients;
     recipients.append(SendCoinsRecipient(
-        QString::fromStdString(EncodeDestination(WitnessV0KeyHash(key.GetPubKey()))),
+        QString::fromStdString(EncodeDestination(WitnessV2SLHDSA{uint256::ONE})),
         QStringLiteral("rejected recipient"),
         COIN,
         QStringLiteral("URI message")));
     VaultModelTransaction transaction(recipients);
     CMutableTransaction mutable_tx;
-    mutable_tx.vout.emplace_back(COIN, GetScriptForDestination(WitnessV0KeyHash(key.GetPubKey())));
+    mutable_tx.vout.emplace_back(COIN, GetScriptForDestination(WitnessV2SLHDSA{uint256::ONE}));
     transaction.setWtx(MakeTransactionRef(std::move(mutable_tx)));
 
     std::vector<QByteArray> broadcast_bytes;
@@ -6773,11 +6700,10 @@ void VaultTests::vaultModelPassesCancelRequestIntoTheGrind()
     VaultModel vault_model(std::move(vault), m_node, &options_model, platformStyle.get());
     vault_ptr->vault_model_under_test = &vault_model;
 
-    CKey key;
-    key.MakeNewKey(true);
+    // A payment goes only to an slhdsa address (D8, at every height).
     QList<SendCoinsRecipient> recipients;
     recipients.append(SendCoinsRecipient(
-        QString::fromStdString(EncodeDestination(WitnessV0KeyHash(key.GetPubKey()))),
+        QString::fromStdString(EncodeDestination(WitnessV2SLHDSA{uint256::ONE})),
         QString{},
         COIN,
         QString{}));
@@ -6824,11 +6750,10 @@ void VaultTests::vaultModelRejectsSendBeforeConsensusClientModel()
     QVERIFY(options_model.Init(error));
     VaultModel vault_model(std::move(vault), m_node, &options_model, platformStyle.get());
 
-    CKey key;
-    key.MakeNewKey(true);
+    // A payment goes only to an slhdsa address (D8, at every height).
     QList<SendCoinsRecipient> recipients;
     recipients.append(SendCoinsRecipient(
-        QString::fromStdString(EncodeDestination(WitnessV0KeyHash(key.GetPubKey()))),
+        QString::fromStdString(EncodeDestination(WitnessV2SLHDSA{uint256::ONE})),
         QString{},
         COIN,
         QString{}));
@@ -7265,7 +7190,7 @@ void VaultTests::captureBenchPageScreenshots()
     // rewards, and two transfers still waiting for a block.
     TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
     for (int i = 0; i < 5; ++i) {
-        test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+        test.CreateAndProcessBlock({}, pq_test::V2Script(test.coinbasePQKey));
     }
     auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
     test.m_node.vault_loader = vault_loader.get();
@@ -7274,8 +7199,8 @@ void VaultTests::captureBenchPageScreenshots()
     QVERIFY(vault);
     MiniGUI mini_gui(m_node, platform_style.get());
     mini_gui.initModelForVault(m_node, vault, platform_style.get());
-    QVERIFY(!SendCoins(*vault, mini_gui.sendCoinsDialog, PKHash(), 3 * COIN).IsNull());
-    QVERIFY(!SendCoins(*vault, mini_gui.sendCoinsDialog, PKHash(), COIN / 4).IsNull());
+    QVERIFY(!SendCoins(*vault, mini_gui.sendCoinsDialog, WitnessV2SLHDSA{}, 3 * COIN).IsNull());
+    QVERIFY(!SendCoins(*vault, mini_gui.sendCoinsDialog, WitnessV2SLHDSA{}, COIN / 4).IsNull());
     qApp->processEvents();
     // Consensus on, so Mine / Mint and Network show their own pages rather than
     // the consensus review.
@@ -8410,7 +8335,8 @@ public:
         model = std::make_unique<VaultModel>(std::move(mock), node, &options, style.get());
         dialog = std::make_unique<SendCoinsDialog>(style.get());
         dialog->setModel(model.get());
-        address = QString::fromStdString(EncodeDestination(PKHash(chain.coinbaseKey.GetPubKey().GetID())));
+        // A payment goes only to an slhdsa address (D8, at every height).
+        address = QString::fromStdString(EncodeDestination(WitnessV2SLHDSA{uint256::ONE}));
     }
 
     void recipient(CAmount amount)
@@ -8519,10 +8445,8 @@ void VaultTests::quitDuringTransferGrindCancelsAndWaits()
     VaultModel* model = controller->getOrCreateVault(std::move(vault));
     auto attempt = model->beginProofOfWorkAttempt();
     observed->create_gate_open = false;
-    CKey key;
-    key.MakeNewKey(true);
     QList<SendCoinsRecipient> recipients;
-    recipients.append(SendCoinsRecipient(QString::fromStdString(EncodeDestination(WitnessV0KeyHash(key.GetPubKey()))), QString{}, COIN, QString{}));
+    recipients.append(SendCoinsRecipient(QString::fromStdString(EncodeDestination(WitnessV2SLHDSA{uint256::ONE})), QString{}, COIN, QString{}));
     std::thread worker([model, recipients, attempt = std::move(attempt)]() mutable {
         VaultModelTransaction transaction(recipients);
         vault::CCoinControl coin_control;
@@ -8561,10 +8485,8 @@ void VaultTests::unloadDuringTransferGrindDefersDeletion()
     QPointer<VaultModel> live(model);
     auto attempt = model->beginProofOfWorkAttempt();
     observed->create_gate_open = false;
-    CKey key;
-    key.MakeNewKey(true);
     QList<SendCoinsRecipient> recipients;
-    recipients.append(SendCoinsRecipient(QString::fromStdString(EncodeDestination(WitnessV0KeyHash(key.GetPubKey()))), QString{}, COIN, QString{}));
+    recipients.append(SendCoinsRecipient(QString::fromStdString(EncodeDestination(WitnessV2SLHDSA{uint256::ONE})), QString{}, COIN, QString{}));
     std::thread worker([model, recipients, attempt = std::move(attempt)]() mutable {
         VaultModelTransaction transaction(recipients);
         vault::CCoinControl coin_control;
@@ -8905,7 +8827,7 @@ void VaultTests::transferRefusesNonPostQuantumAddressFromFork()
     TransferPrecheckFixture fixture(m_node);
     fixture.vault->balance = 2 * COIN;
     fixture.vault->locked = false;
-    fixture.vault->pq_active = true;
+    fixture.address = QString::fromStdString(EncodeDestination(PKHash(GenerateRandomKey().GetPubKey())));
     fixture.recipient(COIN); // a P2PKH address
     QSignalSpy messages(fixture.dialog.get(), &SendCoinsDialog::message);
     fixture.transmit();
@@ -8923,14 +8845,13 @@ void VaultTests::transferRefusesNonPostQuantumAddressFromFork()
     QCOMPARE(fixture.model->prepareTransaction(transaction, *fixture.dialog->getCoinControl()).status, VaultModel::AddressNotPostQuantum);
     // An slhdsa address passes the check.
     QVERIFY(!fixture.model->addressRefusedFromFork(QString::fromStdString(EncodeDestination(WitnessV2SLHDSA{uint256::ONE}))));
-    // Before the fork nothing changes.
-    fixture.vault->pq_active = false;
-    QVERIFY(!fixture.model->addressRefusedFromFork(fixture.address));
 }
 
-void VaultTests::receivePageOffersOnlySlhdsaFromFork()
+void VaultTests::receivePageHasNoAddressTypeChoice()
 {
-    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-testactivationheight=pqfork@101"}}};
+    // F-726: slhdsa is the only address type, so the receive page offers no choice of type or
+    // format, and a request makes an slhdsa address.
+    TestChain100Setup test;
     auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
     test.m_node.vault_loader = vault_loader.get();
     ScopedNodeContext scoped_context(m_node, test.m_node);
@@ -8939,29 +8860,27 @@ void VaultTests::receivePageOffersOnlySlhdsaFromFork()
     MiniGUI mini_gui(m_node, platformStyle.get());
     const std::shared_ptr<CVault> setup_vault = SetupDescriptorsVault(m_node, test);
     QVERIFY(setup_vault);
-    QVERIFY(setup_vault->IsPQActive());
     mini_gui.initModelForVault(m_node, setup_vault, platformStyle.get());
 
     ReceiveCoinsDialog receive;
     receive.setModel(mini_gui.vaultModel.get());
     receive.show();
     QVERIFY(QTest::qWaitForWindowExposed(&receive));
-    auto* types = receive.findChild<QComboBox*>(QStringLiteral("addressType"));
-    auto* format_label = receive.findChild<QLabel*>(QStringLiteral("addressFormatLabel"));
-    auto* advice = receive.findChild<QLabel*>(QStringLiteral("addressFormatAdvice"));
-    QVERIFY(types && format_label && advice);
-    // slhdsa is the only type, so there is no choice to show.
-    QCOMPARE(types->count(), 1);
-    QCOMPARE(types->itemData(0).toInt(), static_cast<int>(OutputType::SLHDSA));
-    QVERIFY(!types->isVisible());
-    QVERIFY(!format_label->isVisible());
-    QVERIFY(!advice->isVisible());
+    QVERIFY(!receive.findChild<QComboBox*>(QStringLiteral("addressType")));
+    QVERIFY(!receive.findChild<QLabel*>(QStringLiteral("addressFormatLabel")));
+    QVERIFY(!receive.findChild<QLabel*>(QStringLiteral("addressFormatAdvice")));
     auto* button = receive.findChild<QPushButton*>(QStringLiteral("receiveButton"));
     QVERIFY(button);
     QVERIFY(button->isEnabled());
+    button->click();
+    auto dialogs = receive.findChildren<ReceiveRequestDialog*>();
+    QVERIFY(!dialogs.isEmpty());
+    auto* address = dialogs.last()->findChild<QLabel*>(QStringLiteral("address_content"));
+    QVERIFY(address);
+    QCOMPARE(OutputTypeFromDestination(DecodeDestination(address->text().toStdString())).value(), OutputType::SLHDSA);
 }
 
-void VaultTests::requestPageNamesFormatsAndShowsGeneratedFormat()
+void VaultTests::requestPageShowsGeneratedFormat()
 {
     TestChain100Setup test;
     auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
@@ -8972,28 +8891,15 @@ void VaultTests::requestPageNamesFormatsAndShowsGeneratedFormat()
     MiniGUI mini_gui(m_node, platformStyle.get());
     const std::shared_ptr<CVault> setup_vault = SetupDescriptorsVault(m_node, test);
     QVERIFY(setup_vault);
-    // Every offered format's name is checked below. A Taproot descriptor is not offered (F-677).
-    QVERIFY(AddTaprootReceiveDescriptor(*setup_vault));
+    // F-726: a request is always slhdsa.
     mini_gui.initModelForVault(m_node, setup_vault, platformStyle.get());
 
     ReceiveCoinsDialog receive;
     receive.setModel(mini_gui.vaultModel.get());
 
-    auto* types = receive.findChild<QComboBox*>(QStringLiteral("addressType"));
-    auto* format_label = receive.findChild<QLabel*>(QStringLiteral("addressFormatLabel"));
-    auto* advice = receive.findChild<QLabel*>(QStringLiteral("addressFormatAdvice"));
-    QVERIFY(types && format_label && advice);
-    QCOMPARE(format_label->text(), QStringLiteral("Address &format"));
-    QCOMPARE(format_label->buddy(), types);
-    QCOMPARE(types->count(), 2);
-    QCOMPARE(types->findData(static_cast<int>(OutputType::BECH32M)), -1);
-    QCOMPARE(types->itemText(types->findData(static_cast<int>(OutputType::BECH32))), QStringLiteral("Bech32 (recommended)"));
     receive.resize(980, 600);
     receive.show();
     QVERIFY(QTest::qWaitForWindowExposed(&receive));
-    auto* amount = receive.findChild<QuicksilverAmountField*>(QStringLiteral("reqAmount"));
-    QVERIFY(amount);
-    QVERIFY(types->mapTo(&receive, QPoint(0, 0)).y() >= amount->mapTo(&receive, QPoint(0, amount->height())).y());
     for (const char* name : {"label", "label_2", "label_3"}) {
         auto* label = receive.findChild<QLabel*>(QString::fromLatin1(name));
         QVERIFY(label);
@@ -9010,27 +8916,18 @@ void VaultTests::requestPageNamesFormatsAndShowsGeneratedFormat()
     }
     auto* generate = receive.findChild<QPushButton*>(QStringLiteral("receiveButton"));
     QVERIFY(generate);
-    for (const auto type : {OutputType::BECH32, OutputType::BASE58}) {
-        types->setCurrentIndex(types->findData(static_cast<int>(type)));
-        QVERIFY(advice->isVisible());
-        QVERIFY(!advice->text().isEmpty());
-        if (type == OutputType::BASE58) {
-            QVERIFY(advice->text().startsWith(QStringLiteral("Not recommended:")));
-        }
-        const int count = table->model()->rowCount();
-        generate->click();
-        QCOMPARE(table->model()->rowCount(), count + 1);
-        auto dialogs = receive.findChildren<ReceiveRequestDialog*>();
-        QVERIFY(!dialogs.isEmpty());
-        auto* generated = dialogs.last();
-        auto* address = generated->findChild<QLabel*>(QStringLiteral("address_content"));
-        auto* format = generated->findChild<QLabel*>(QStringLiteral("address_format_content"));
-        QVERIFY(address && format);
-        QCOMPARE(OutputTypeFromDestination(DecodeDestination(address->text().toStdString())).value(), type);
-        const QString expected = type == OutputType::BASE58 ? QStringLiteral("Base58") : QStringLiteral("Bech32");
-        QCOMPARE(format->text(), expected);
-        generated->close();
-    }
+    const int count = table->model()->rowCount();
+    generate->click();
+    QCOMPARE(table->model()->rowCount(), count + 1);
+    auto dialogs = receive.findChildren<ReceiveRequestDialog*>();
+    QVERIFY(!dialogs.isEmpty());
+    auto* generated = dialogs.last();
+    auto* address = generated->findChild<QLabel*>(QStringLiteral("address_content"));
+    auto* format = generated->findChild<QLabel*>(QStringLiteral("address_format_content"));
+    QVERIFY(address && format);
+    QCOMPARE(OutputTypeFromDestination(DecodeDestination(address->text().toStdString())).value(), OutputType::SLHDSA);
+    QCOMPARE(format->text(), QStringLiteral("SLH-DSA"));
+    generated->close();
 }
 
 void VaultTests::signVerifyMessageRejectsNonBase58WithoutBitcoinVocabulary()
@@ -9049,24 +8946,21 @@ void VaultTests::signVerifyMessageRejectsNonBase58WithoutBitcoinVocabulary()
     SignVerifyMessageDialog dialog(platformStyle.get(), nullptr);
     dialog.setModel(mini_gui.vaultModel.get());
 
-    QCOMPARE(dialog.findChild<QLabel*>(QStringLiteral("infoLabel_SM"))->text(),
-             QStringLiteral("You can sign messages/agreements with your Base58 addresses to prove you can receive Hg sent to them. Be careful not to sign anything vague or random, as phishing attacks may try to trick you into signing your identity over to them. Only sign fully-detailed statements you agree to."));
-
     CKey key = GenerateRandomKey();
     const QString bech32 = QString::fromStdString(EncodeDestination(WitnessV0KeyHash(key.GetPubKey())));
-    const QString script_hash = QString::fromStdString(EncodeDestination(ScriptHash(CScript() << OP_TRUE)));
+    // F-726: P2SH has no address form any more; a witness v2 address is the other non-Base58 form.
+    const QString script_hash = QString::fromStdString(EncodeDestination(WitnessV2SLHDSA{uint256::ONE}));
     // G1 7a/7b (signed spec change): the errors name the letter a key-hash address
     // starts with, which is what a real one on this chain starts with.
     const QString lead = QString::fromStdString(EncodeDestination(PKHash(key.GetPubKey()))).left(1);
     QVERIFY(!script_hash.startsWith(lead));
-    const QString expected_sign = QStringLiteral("Message signing works only with Base58 addresses that start with %1. To get one, open Request and choose Base58 as the address type.").arg(lead);
     const QString expected_verify = QStringLiteral("Message signatures can only be checked against Base58 addresses that start with %1, and this address does not.").arg(lead);
 
-    // Signing needs a Base58 address, so the example in both address fields is one:
+    // A message signature is checked against a Base58 address, so the example in the address field is one:
     // this chain's key-hash prefix and a key-hash length, with a checksum that fails.
     const std::vector<unsigned char>& prefix = Params().Base58Prefix(CChainParams::PUBKEY_ADDRESS);
-    for (const char* field : {"addressIn_SM", "addressIn_VM"}) {
-        const QString placeholder = dialog.findChild<QValidatedLineEdit*>(QString::fromLatin1(field))->placeholderText();
+    {
+        const QString placeholder = dialog.findChild<QValidatedLineEdit*>(QStringLiteral("addressIn_VM"))->placeholderText();
         const QRegularExpressionMatch example = QRegularExpression(QStringLiteral("\\(e\\.g\\. (\\S+)\\)")).match(placeholder);
         QVERIFY2(example.hasMatch(), qPrintable(placeholder));
         const std::string address = example.captured(1).toStdString();
@@ -9078,10 +8972,6 @@ void VaultTests::signVerifyMessageRejectsNonBase58WithoutBitcoinVocabulary()
     }
 
     for (const QString& address : {bech32, script_hash}) {
-        dialog.findChild<QValidatedLineEdit*>(QStringLiteral("addressIn_SM"))->setText(address);
-        dialog.findChild<QPushButton*>(QStringLiteral("signMessageButton_SM"))->click();
-        QCOMPARE(dialog.findChild<QLabel*>(QStringLiteral("statusLabel_SM"))->text(), expected_sign);
-
         dialog.findChild<QValidatedLineEdit*>(QStringLiteral("addressIn_VM"))->setText(address);
         dialog.findChild<QPushButton*>(QStringLiteral("verifyMessageButton_VM"))->click();
         QCOMPARE(dialog.findChild<QLabel*>(QStringLiteral("statusLabel_VM"))->text(), expected_verify);
@@ -9168,16 +9058,13 @@ void VaultTests::signVerifyAddressBookDoesNotNestEventLoop()
     SignVerifyMessageDialog dialog(platformStyle.get(), nullptr);
     dialog.setModel(mini_gui.vaultModel.get());
     ExpectModalWithoutNestedEventLoop("AddressBookPage", [&] {
-        dialog.findChild<QPushButton*>(QStringLiteral("addressBookButton_SM"))->click();
-    });
-    ExpectModalWithoutNestedEventLoop("AddressBookPage", [&] {
         dialog.findChild<QPushButton*>(QStringLiteral("addressBookButton_VM"))->click();
     });
 }
 
 void VaultTests::signVerifyAltAOpensAddressBook()
 {
-    // F-719: on both tabs of the sign/verify dialog the address-book button
+    // F-719: on the verify tab (then one of two) the address-book button
     // carried Alt+A and "Clear &All" registered Alt+A as a mnemonic, so Qt saw
     // the key as ambiguous and neither fired. Owner ruling (as on the Transfer
     // page, F-689): the address-book button keeps Alt+A, Clear All has no
@@ -9201,8 +9088,7 @@ void VaultTests::signVerifyAltAOpensAddressBook()
         const char* focus;
     };
     const Tab tab_list[] = {
-        {0, "addressBookButton_SM", "clearButton_SM", "messageIn_SM"},
-        {1, "addressBookButton_VM", "clearButton_VM", "messageIn_VM"},
+        {0, "addressBookButton_VM", "clearButton_VM", "messageIn_VM"},
     };
     for (const Tab& tab : tab_list) {
         tabs->setCurrentIndex(tab.index);
@@ -9972,7 +9858,7 @@ void VaultTests::ledgerOffersNoAbandonButStillShowsAbandoned()
 
     CMutableTransaction mtx;
     mtx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
-    mtx.vout.emplace_back(COIN, GetScriptForDestination(WitnessV0KeyHash(test.coinbaseKey.GetPubKey())));
+    mtx.vout.emplace_back(COIN, pq_test::V2Script(test.coinbasePQKey));
     const CTransactionRef abandoned = MakeTransactionRef(mtx);
     {
         LOCK(vault->cs_vault);
@@ -10037,10 +9923,10 @@ void VaultTests::debugInputsNameOnlyOwnedAddresses()
     QVERIFY(vault);
     DebugCategoryOn debug;
 
-    const CKey stranger = GenerateRandomKey();
-    const CTxDestination stranger_dest{WitnessV0KeyHash(stranger.GetPubKey())};
+    // Outputs are witness v2 or OP_RETURN from the post-quantum fork (D8): the stranger's reward is too.
+    const CTxDestination stranger_dest{WitnessV2SLHDSA{GetRandHash()}};
     const COutPoint unowned_prevout = MineRewardTo(test, GetScriptForDestination(stranger_dest));
-    const CTxDestination mine{WitnessV0KeyHash(test.coinbaseKey.GetPubKey())};
+    const CTxDestination mine{CoinbasePQDest(test)};
     const COutPoint owned_prevout = MineRewardTo(test, GetScriptForDestination(mine));
 
     auto wrapped = interfaces::MakeVault(*m_node.vaultLoader().context(), vault);
@@ -10074,14 +9960,14 @@ void VaultTests::incomingTransferIsNotNamedByReceivingLabel()
     std::shared_ptr<CVault> vault = SetupDescriptorsVault(m_node, test);
     QVERIFY(vault);
 
-    const CTxDestination labelled{WitnessV0KeyHash(test.coinbaseKey.GetPubKey())};
+    const CTxDestination labelled{CoinbasePQDest(test)};
     const QString label = QStringLiteral("from-funder");
     {
         LOCK(vault->cs_vault);
         vault->SetAddressBook(labelled, label.toStdString(), vault::AddressPurpose::RECEIVE);
     }
-    const CKey stranger = GenerateRandomKey();
-    const COutPoint prevout = MineRewardTo(test, GetScriptForDestination(WitnessV0KeyHash(stranger.GetPubKey())));
+    // Outputs are witness v2 or OP_RETURN from the post-quantum fork (D8): the stranger's reward is too.
+    const COutPoint prevout = MineRewardTo(test, GetScriptForDestination(WitnessV2SLHDSA{GetRandHash()}));
     const CTransactionRef tx = AddPendingTransfer(*vault, prevout, GetScriptForDestination(labelled));
 
     std::unique_ptr<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
@@ -10141,14 +10027,14 @@ void VaultTests::hiddenLedgerMasksSignAndType()
     std::shared_ptr<CVault> vault = SetupDescriptorsVault(m_node, test);
     QVERIFY(vault);
 
-    const CTxDestination labelled{WitnessV0KeyHash(test.coinbaseKey.GetPubKey())};
+    const CTxDestination labelled{CoinbasePQDest(test)};
     const QString label = QStringLiteral("from-funder");
     {
         LOCK(vault->cs_vault);
         vault->SetAddressBook(labelled, label.toStdString(), vault::AddressPurpose::RECEIVE);
     }
-    const CKey stranger = GenerateRandomKey();
-    const COutPoint prevout = MineRewardTo(test, GetScriptForDestination(WitnessV0KeyHash(stranger.GetPubKey())));
+    // Outputs are witness v2 or OP_RETURN from the post-quantum fork (D8): the stranger's reward is too.
+    const COutPoint prevout = MineRewardTo(test, GetScriptForDestination(WitnessV2SLHDSA{GetRandHash()}));
     const CTransactionRef tx = AddPendingTransfer(*vault, prevout, GetScriptForDestination(labelled));
 
     std::unique_ptr<const PlatformStyle> platform_style(PlatformStyle::instantiate("other"));
@@ -10201,14 +10087,14 @@ void VaultTests::homeLedgerKeepsALabelAtFloor()
     ScopedNodeContext scoped_context(m_node, test.m_node);
     // Start with the same labelled reward as homeAndLedgerReadTransactionsAlike.
     // The longer label is chosen after Home has its actual font and width.
-    test.CreateAndProcessBlock({}, GetScriptForDestination(WitnessV0KeyHash(test.coinbaseKey.GetPubKey())));
+    test.CreateAndProcessBlock({}, pq_test::V2Script(test.coinbasePQKey));
     std::shared_ptr<CVault> vault = SetupDescriptorsVault(m_node, test);
     QVERIFY(vault);
     const QString reference = QStringLiteral("household-budget-02");
     QString long_label = reference;
     {
         LOCK(vault->cs_vault);
-        vault->SetAddressBook(CTxDestination{WitnessV0KeyHash(test.coinbaseKey.GetPubKey())}, long_label.toStdString(), vault::AddressPurpose::RECEIVE);
+        vault->SetAddressBook(CTxDestination{CoinbasePQDest(test)}, long_label.toStdString(), vault::AddressPurpose::RECEIVE);
     }
 
     QSettings().setValue(QStringLiteral("Desktop/ConsensusEnabled"), false);
@@ -10279,7 +10165,7 @@ void VaultTests::homeLedgerKeepsALabelAtFloor()
     }
     {
         LOCK(vault->cs_vault);
-        QVERIFY(vault->SetAddressBook(CTxDestination{WitnessV0KeyHash(test.coinbaseKey.GetPubKey())}, long_label.toStdString(), vault::AddressPurpose::RECEIVE));
+        QVERIFY(vault->SetAddressBook(CTxDestination{CoinbasePQDest(test)}, long_label.toStdString(), vault::AddressPurpose::RECEIVE));
     }
     QTRY_COMPARE(label_index.data(Qt::DisplayRole).toString(), long_label);
     QVERIFY2(settle(), "Home's layout did not settle after the label changed");
@@ -10507,7 +10393,7 @@ void VaultTests::transactionBurstPostsOneImmediateNotification()
 {
     TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
     for (int i = 0; i < 5; ++i) {
-        test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+        test.CreateAndProcessBlock({}, pq_test::V2Script(test.coinbasePQKey));
         SetMockTime(Now<NodeSeconds>().time_since_epoch() + std::chrono::seconds{1});
     }
     auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
@@ -10546,7 +10432,7 @@ void VaultTests::transactionBurstPostsOneImmediateNotification()
     int64_t now_millis{0};
     window.setNotificationClockForTesting([&now_millis] { return now_millis; });
     const auto connect_block = [&](int height) {
-        const CBlock block = test.CreateAndProcessBlock({}, GetScriptForDestination(WitnessV0KeyHash(test.coinbaseKey.GetPubKey())));
+        const CBlock block = test.CreateAndProcessBlock({}, pq_test::V2Script(test.coinbasePQKey));
         const uint256 block_hash{block.GetHash()};
         interfaces::BlockInfo block_info{block_hash};
         block_info.height = height;
@@ -10623,7 +10509,7 @@ void VaultTests::homeLedgerBurstCoalescesColumnFits()
 {
     TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
     for (int i = 0; i < 5; ++i) {
-        test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+        test.CreateAndProcessBlock({}, pq_test::V2Script(test.coinbasePQKey));
         SetMockTime(Now<NodeSeconds>().time_since_epoch() + std::chrono::seconds{1});
     }
     auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
@@ -10698,7 +10584,7 @@ void VaultTests::homeLedgerBurstCoalescesColumnFits()
         vault->blockConnected(block_info);
     };
     for (int i = 0; i < BLOCKS; ++i) {
-        blocks.push_back(test.CreateAndProcessBlock({}, GetScriptForDestination(WitnessV0KeyHash(test.coinbaseKey.GetPubKey()))));
+        blocks.push_back(test.CreateAndProcessBlock({}, pq_test::V2Script(test.coinbasePQKey)));
         SetMockTime(Now<NodeSeconds>().time_since_epoch() + std::chrono::seconds{1});
         feed(vault_settled, i);
         settled_now += 1;
@@ -10794,9 +10680,8 @@ static void SendTransferTheNodeRefused(interfaces::Node& node, const std::string
     vault_ptr->transaction_creation_available = true;
     vault_ptr->commit_not_accepted_reason = refusal;
 
-    CKey key;
-    key.MakeNewKey(true);
-    const CTxDestination destination{WitnessV0KeyHash(key.GetPubKey())};
+    // A payment goes only to an slhdsa address (D8, at every height).
+    const CTxDestination destination{WitnessV2SLHDSA{uint256::ONE}};
     CMutableTransaction created;
     created.vout.emplace_back(COIN, GetScriptForDestination(destination));
     vault_ptr->create_result = MakeTransactionRef(std::move(created));
@@ -10855,9 +10740,8 @@ static void SendTransferWhoseCommitFails(interfaces::Node& node, const QString& 
     vault_ptr->transaction_creation_available = true;
     vault_ptr->commit_error = Untranslated("Transaction is invalid by consensus rules: tx-pow-invalid");
 
-    CKey key;
-    key.MakeNewKey(true);
-    const CTxDestination destination{WitnessV0KeyHash(key.GetPubKey())};
+    // A payment goes only to an slhdsa address (D8, at every height).
+    const CTxDestination destination{WitnessV2SLHDSA{uint256::ONE}};
     CMutableTransaction created;
     created.vout.emplace_back(COIN, GetScriptForDestination(destination));
     vault_ptr->create_result = MakeTransactionRef(std::move(created));
@@ -10959,12 +10843,11 @@ void VaultTests::transferThroughARefusingNodeSaysSavedNotSent()
 {
     // A real node and a real vault. Each transfer can only spend the previous
     // one's unconfirmed change. An ancestor limit of two takes the first two
-    // and refuses the third (the pool's one-parent carve-out admits a second
-    // transaction at any limit, so it takes a third to be refused). That is a
-    // retryable refusal, so the vault keeps the transfer.
+    // and refuses the third. That is a retryable refusal, so the vault keeps
+    // the transfer.
     TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1", "-limitancestorcount=2", "-vaultrejectlongchains=0"}}};
     for (int i = 0; i < 5; ++i) {
-        test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+        test.CreateAndProcessBlock({}, pq_test::V2Script(test.coinbasePQKey));
     }
     auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
     test.m_node.vault_loader = vault_loader.get();
@@ -10993,20 +10876,20 @@ void VaultTests::transferThroughARefusingNodeSaysSavedNotSent()
     QObject scope;
     QObject::connect(&sendCoinsDialog, &SendCoinsDialog::coinsSent, &scope, [&](const Txid&) { ++coins_sent; });
 
-    const Txid parent_txid = SendCoins(*vault, sendCoinsDialog, PKHash(), COIN);
+    const Txid parent_txid = SendCoins(*vault, sendCoinsDialog, WitnessV2SLHDSA{}, COIN);
     if (QTest::currentTestFailed()) return;
     QVERIFY(!parent_txid.IsNull());
     QVERIFY(m_node.context()->chain->isInRelayPool(parent_txid));
     QCOMPARE(coins_sent, 1);
     QCOMPARE(messages.count(), 0);
 
-    const Txid child_txid = SendCoins(*vault, sendCoinsDialog, PKHash(), COIN);
+    const Txid child_txid = SendCoins(*vault, sendCoinsDialog, WitnessV2SLHDSA{}, COIN);
     if (QTest::currentTestFailed()) return;
     QVERIFY(m_node.context()->chain->isInRelayPool(child_txid));
     QCOMPARE(coins_sent, 2);
     QCOMPARE(messages.count(), 0);
 
-    const Txid grandchild_txid = SendCoins(*vault, sendCoinsDialog, PKHash(), COIN);
+    const Txid grandchild_txid = SendCoins(*vault, sendCoinsDialog, WitnessV2SLHDSA{}, COIN);
     if (QTest::currentTestFailed()) return;
     QVERIFY(!grandchild_txid.IsNull());
     QVERIFY(!m_node.context()->chain->isInRelayPool(grandchild_txid));
@@ -11029,7 +10912,7 @@ CTransactionRef KeepATransferAndLetItExpire(TestChain100Setup& test, CVault& vau
     CTransactionRef tx;
     {
         vault::CCoinControl coin_control;
-        auto created{vault::CreateTransaction(vault, {vault::CRecipient{PKHash(GenerateRandomKey().GetPubKey()), COIN}},
+        auto created{vault::CreateTransaction(vault, {vault::CRecipient{WitnessV2SLHDSA{GetRandHash()}, COIN}},
                                               /*change_pos=*/std::nullopt, coin_control)};
         if (!created) return nullptr;
         tx = created->tx;
@@ -11037,7 +10920,7 @@ CTransactionRef KeepATransferAndLetItExpire(TestChain100Setup& test, CVault& vau
     if (!vault.CommitTransaction(tx, {}, {})) return nullptr;
     const int expired_at{static_cast<int>(tx->nAnchorHeight) + Params().GetConsensus().nMaxAnchorAge + 1};
     while (WITH_LOCK(::cs_main, return test.m_node.chainman->ActiveChain().Height()) < expired_at) {
-        test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+        test.CreateAndProcessBlock({}, pq_test::V2Script(test.coinbasePQKey));
     }
     LOCK2(vault.cs_vault, ::cs_main);
     const CBlockIndex* tip{test.m_node.chainman->ActiveChain().Tip()};
@@ -11053,7 +10936,7 @@ void VaultTests::expiredTransferNoticeSaysItFailed()
 {
     TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
     for (int i = 0; i < 5; ++i) {
-        test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+        test.CreateAndProcessBlock({}, pq_test::V2Script(test.coinbasePQKey));
     }
     auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
     test.m_node.vault_loader = vault_loader.get();
@@ -11092,7 +10975,7 @@ void VaultTests::expiredTransferNoticeWaitsForTheVaultToOpen()
     // notice is held until the model opens, then shown once.
     TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
     for (int i = 0; i < 5; ++i) {
-        test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+        test.CreateAndProcessBlock({}, pq_test::V2Script(test.coinbasePQKey));
     }
     auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
     test.m_node.vault_loader = vault_loader.get();
@@ -11400,34 +11283,24 @@ void VaultTests::mineScriptNoteNamesTheScript()
     MineMintPage page;
     auto* script = page.findChild<QValidatedLineEdit*>(QStringLiteral("payoutScriptEdit"));
     auto* note = page.findChild<QLabel*>(QStringLiteral("payoutScriptNote"));
-    auto* warning = page.findChild<QLabel*>(QStringLiteral("payoutScriptWarning"));
-    QVERIFY(script && note && warning);
+    QVERIFY(script && note);
     QVERIFY(note->isHidden());
-    QVERIFY(warning->isHidden());
 
     script->setText(QStringLiteral("6a"));
     QCOMPARE(note->text(), QStringLiteral("Raw script (provably unspendable)"));
     QVERIFY(!note->isHidden());
-    QVERIFY(warning->isHidden());
 
     script->setText(QStringLiteral("6a0d666f756e64696e67206275726e"));
     QCOMPARE(note->text(), QStringLiteral("Raw script (provably unspendable)"));
-    QVERIFY(warning->isHidden());
 
     script->setText(QStringLiteral("51"));
     QCOMPARE(note->text(), QStringLiteral("Raw script"));
-    QVERIFY(!warning->isHidden());
-    QCOMPARE(warning->text(), QStringLiteral("Anyone can spend coins mined to this script."));
-    // F-580: it is a warning, so it takes the warning tone, not the grey of the note above it.
-    QCOMPARE(warning->property("class").toString(), QStringLiteral("benchNote"));
-    QCOMPARE(warning->property("benchTone").toString(), QStringLiteral("warn"));
     QVERIFY(note->property("benchTone").toString().isEmpty());
 
     // P2PK pays a key, not an address: it stays a script, and nobody else can spend it.
     script->setText(QStringLiteral("210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac"));
     Q_EMIT script->editingFinished();
     QCOMPARE(note->text(), QStringLiteral("Raw script"));
-    QVERIFY(warning->isHidden());
     QCOMPARE(page.payoutAddress(), QString());
 }
 
@@ -11475,32 +11348,6 @@ void VaultTests::mineAddressScriptMovesToThePayoutField()
     QTest::keyClick(page.findChild<QLineEdit*>(QStringLiteral("payoutEdit")), Qt::Key_Backspace);
     QVERIFY(note->isHidden());
     QSettings().remove(key);
-}
-
-void VaultTests::mineAnyoneCanSpendAddressScriptStaysAScript()
-{
-    MineMintPage page;
-    auto* script = page.findChild<QValidatedLineEdit*>(QStringLiteral("payoutScriptEdit"));
-    auto* note = page.findChild<QLabel*>(QStringLiteral("payoutScriptNote"));
-    auto* warning = page.findChild<QLabel*>(QStringLiteral("payoutScriptWarning"));
-    QVERIFY(script && note && warning);
-
-    // These decode to an address, but anyone can spend them: converting would hide 5j.
-    for (const QString& hex : {QStringLiteral("51024e73"),     // pay to anchor
-                               QStringLiteral("5202abcd")}) {  // unknown witness version
-        CTxDestination dest;
-        const std::vector<unsigned char> bytes{ParseHex(hex.toStdString())};
-        QVERIFY(ExtractDestination(CScript(bytes.begin(), bytes.end()), dest));
-        script->clear();
-        QTest::keyClicks(script, hex);
-        QTest::keyClick(script, Qt::Key_Return);
-        QCOMPARE(script->text(), hex);
-        QCOMPARE(page.payoutAddress(), QString());
-        QCOMPARE(page.payoutScript(), hex);
-        QCOMPARE(note->text(), QStringLiteral("Raw script"));
-        QVERIFY(!warning->isHidden());
-        QCOMPARE(warning->text(), QStringLiteral("Anyone can spend coins mined to this script."));
-    }
 }
 
 void VaultTests::mineSavedScriptNeedsConfiguredMinescript()
@@ -11632,7 +11479,7 @@ void VaultTests::peerAndBanTablesPassTheModelTester()
     bans.refresh();
 }
 
-void VaultTests::signChooserLeavesTheSharedAddressTableWhole()
+void VaultTests::verifyChooserLeavesTheSharedAddressTableWhole()
 {
     TestChain100Setup test;
     auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
@@ -11644,24 +11491,24 @@ void VaultTests::signChooserLeavesTheSharedAddressTableWhole()
     const QString bech32_address = QString::fromStdString(EncodeDestination(bech32));
     {
         LOCK(vault->cs_vault);
-        vault->SetAddressBook(bech32, "bech32", vault::AddressPurpose::RECEIVE);
+        vault->SetAddressBook(bech32, "bech32", vault::AddressPurpose::SEND);
     }
     std::unique_ptr<const PlatformStyle> style(PlatformStyle::instantiate("other"));
     MiniGUI gui(m_node, style.get());
     gui.initModelForVault(m_node, vault, style.get());
     auto* table = gui.vaultModel->getAddressTableModel();
-    AddressBookPage book(style.get(), AddressBookPage::ForEditing, AddressBookPage::ReceivingTab);
+    AddressBookPage book(style.get(), AddressBookPage::ForEditing, AddressBookPage::SendingTab);
     book.setModel(table);
     SignVerifyMessageDialog dialog(style.get(), nullptr);
     dialog.setModel(gui.vaultModel.get());
-    dialog.findChild<QPushButton*>(QStringLiteral("addressBookButton_SM"))->click();
+    dialog.findChild<QPushButton*>(QStringLiteral("addressBookButton_VM"))->click();
     QCOMPARE(gui.vaultModel->getAddressTableModel(), table);
     QVERIFY(table->lookupAddress(bech32_address) >= 0);
     const auto later = CTxDestination{WitnessV0KeyHash(GenerateRandomKey().GetPubKey())};
     const QString later_address = QString::fromStdString(EncodeDestination(later));
     {
         LOCK(vault->cs_vault);
-        vault->SetAddressBook(later, "later", vault::AddressPurpose::RECEIVE);
+        vault->SetAddressBook(later, "later", vault::AddressPurpose::SEND);
     }
     QTRY_VERIFY(table->lookupAddress(later_address) >= 0);
     auto* view = book.findChild<QTableView*>(QStringLiteral("tableView"));
@@ -11695,14 +11542,14 @@ void VaultTests::messageChoosersListOnlyKeyHashAddresses()
     gui.initModelForVault(m_node, vault, style.get());
     SignVerifyMessageDialog dialog(style.get(), nullptr);
     dialog.setModel(gui.vaultModel.get());
-    for (const auto* button_name : {"addressBookButton_VM", "addressBookButton_SM"}) {
+    for (const auto* button_name : {"addressBookButton_VM"}) {
         dialog.findChild<QPushButton*>(QString::fromLatin1(button_name))->click();
         auto pages = dialog.findChildren<AddressBookPage*>();
         QVERIFY(!pages.isEmpty());
         auto* page = pages.last();
         auto* view = page->findChild<QTableView*>(QStringLiteral("tableView"));
         QVERIFY(view);
-        const auto expected = QString::fromStdString(EncodeDestination(QString::fromLatin1(button_name).endsWith("SM") ? receive_legacy : send_legacy));
+        const auto expected = QString::fromStdString(EncodeDestination(send_legacy));
         QStringList listed;
         for (int row = 0; row < view->model()->rowCount(); ++row) {
             const QString address = view->model()->index(row, AddressTableModel::Address).data().toString();
@@ -11716,10 +11563,10 @@ void VaultTests::messageChoosersListOnlyKeyHashAddresses()
 
 void VaultTests::agentSaveReceiptsAsksToUnlock()
 {
-    // F-724 (D7): allotments are witness v2 (slh()) outputs, which the vault refuses to create before the post-quantum fork.
-    // The fork is the first block after these five: from it a coinbase may not pay P2PK (D8).
-    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1", "-testactivationheight=pqfork@106"}}};
-    for (int i = 0; i < 5; ++i) test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+    // The sandbox chain is post-quantum from block 1, so every coinbase pays witness v2 (D8): only
+    // such a coin can fund the allotment (F-726).
+    TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
+    for (int i = 0; i < 5; ++i) test.CreateAndProcessBlock({}, pq_test::V2Script(test.coinbasePQKey));
     auto loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
     test.m_node.vault_loader = loader.get();
     ScopedNodeContext context(m_node, test.m_node);
@@ -12846,9 +12693,8 @@ void VaultTests::measureLedgerWorkWithSeveralVaults()
     QVERIFY(options.Init(error));
     ClientModel client(m_node, &options);
 
-    CKey key;
-    key.MakeNewKey(true);
-    const CTxDestination destination{WitnessV0KeyHash(key.GetPubKey())};
+    // A payment goes only to an slhdsa address (D8, at every height).
+    const CTxDestination destination{WitnessV2SLHDSA{uint256::ONE}};
     const CScript script = GetScriptForDestination(destination);
     std::vector<std::unique_ptr<VaultModel>> models;
     VaultFrame frame(style.get(), nullptr);
@@ -12960,7 +12806,7 @@ void VaultTests::sentTransferIsInHistoryWhenCoinsSentFires()
     // finds no row and only clears the selection.
     TestChain100Setup test{ChainType::SANDBOX, {.extra_args = {"-txpownocycle=1"}}};
     for (int i = 0; i < 5; ++i) {
-        test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+        test.CreateAndProcessBlock({}, pq_test::V2Script(test.coinbasePQKey));
     }
     auto vault_loader = interfaces::MakeVaultLoader(*test.m_node.chain, *Assert(test.m_node.args));
     test.m_node.vault_loader = vault_loader.get();
@@ -12986,7 +12832,7 @@ void VaultTests::sentTransferIsInHistoryWhenCoinsSentFires()
         row_present_at_signal = FindTx(*history, txid).isValid();
     });
 
-    const Txid txid = SendCoins(*vault, mini_gui.sendCoinsDialog, PKHash(), COIN);
+    const Txid txid = SendCoins(*vault, mini_gui.sendCoinsDialog, WitnessV2SLHDSA{}, COIN);
     if (QTest::currentTestFailed()) return;
     QVERIFY(!txid.IsNull());
     QTRY_COMPARE(coins_sent, 1);
@@ -13043,9 +12889,8 @@ void VaultTests::pasteWhileATransferIsPreparedSaysSo()
     PollMarkerVault& vault = *page.vault;
     vault.balance = 2 * COIN;
     vault.transaction_creation_available = true;
-    CKey key;
-    key.MakeNewKey(true);
-    const CTxDestination destination{WitnessV0KeyHash(key.GetPubKey())};
+    // A payment goes only to an slhdsa address (D8, at every height).
+    const CTxDestination destination{WitnessV2SLHDSA{uint256::ONE}};
     CMutableTransaction created;
     created.vout.emplace_back(COIN, GetScriptForDestination(destination));
     vault.create_result = MakeTransactionRef(std::move(created));
@@ -13056,9 +12901,7 @@ void VaultTests::pasteWhileATransferIsPreparedSaysSo()
     entry->findChild<QValidatedLineEdit*>(QStringLiteral("payTo"))->setText(address);
     entry->findChild<QuicksilverAmountField*>(QStringLiteral("payAmount"))->setValue(COIN);
 
-    CKey other_key;
-    other_key.MakeNewKey(true);
-    const QString other = QString::fromStdString(EncodeDestination(WitnessV0KeyHash(other_key.GetPubKey())));
+    const QString other = QString::fromStdString(EncodeDestination(WitnessV2SLHDSA{uint256{2}}));
     QSignalSpy messages(page.dialog.get(), &SendCoinsDialog::message);
     QSignalSpy finished(page.dialog.get(), &SendCoinsDialog::sendPreparationFinishedForTesting);
     int pasted_messages{-1};

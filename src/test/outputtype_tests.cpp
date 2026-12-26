@@ -25,7 +25,9 @@ BOOST_AUTO_TEST_CASE(output_type_values_are_a_stored_format)
 {
     BOOST_CHECK_EQUAL(static_cast<uint8_t>(OutputType::BASE58), 0);
     BOOST_CHECK_EQUAL(static_cast<uint8_t>(OutputType::BECH32), 1);
-    BOOST_CHECK_EQUAL(static_cast<uint8_t>(OutputType::BECH32M), 2);
+    // F-726: 2 was BECH32M and is not reused; a stored 2 is no address type.
+    BOOST_CHECK(!OutputTypeFromStored(2));
+    BOOST_CHECK(!ParseOutputType("bech32m"));
     BOOST_CHECK_EQUAL(static_cast<uint8_t>(OutputType::UNKNOWN), 3);
     BOOST_CHECK_EQUAL(static_cast<uint8_t>(OutputType::SLHDSA), 4);
     BOOST_CHECK(OutputTypeFromStored(4) == OutputType::SLHDSA);

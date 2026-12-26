@@ -26,6 +26,7 @@
 #include <rpc/server.h>
 #include <script/script.h>
 #include <test/util/logging.h>
+#include <test/util/pq.h>
 #include <test/util/gpucardtables.h>
 #include <test/util/setup_common.h>
 #include <test/util/txrelaypool.h>
@@ -254,7 +255,7 @@ BOOST_AUTO_TEST_CASE(mines_and_reports_session_subsidy)
     auto mining = interfaces::MakeMining(m_node);
     BOOST_REQUIRE(mining);
 
-    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    const CScript payout = pq_test::V2Script(coinbasePQKey); // witness v2 from the fork (D5/D8)
     MiningService svc(*m_node.chainman, *mining);
 
     const int start_height = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Height());
@@ -374,7 +375,7 @@ BOOST_AUTO_TEST_CASE(no_usable_card_waits_for_tip_and_resumes_on_change)
     SetEnvVar("QS_SOLVER_STUB_LISTING", listing);
     cuckatoo::ResetGpuDiscoveryForTesting();
 
-    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    const CScript payout = pq_test::V2Script(coinbasePQKey); // witness v2 from the fork (D5/D8)
     MiningService svc(*m_node.chainman, mining);
     std::atomic<unsigned int> stalled_windows{0};
     const auto log_connection = LogInstance().PushBackCallback([&](const std::string& line) {
@@ -481,7 +482,7 @@ BOOST_AUTO_TEST_CASE(no_solver_waits_for_tip_and_resumes_on_change)
     SetEnvVar("QS_SOLVER_STUB_LISTING", listing);
     cuckatoo::ResetGpuDiscoveryForTesting();
 
-    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    const CScript payout = pq_test::V2Script(coinbasePQKey); // witness v2 from the fork (D5/D8)
     MiningService svc(*m_node.chainman, mining);
     BOOST_REQUIRE(svc.Start(payout, "test-payout"));
     const bool waiting = mining.WaitFor(1, 1, std::chrono::seconds{3});
@@ -581,7 +582,7 @@ BOOST_AUTO_TEST_CASE(all_benched_cards_wait_for_tip_and_resume)
     SetEnvVar("QS_SOLVER_STUB_LISTING", listing);
     cuckatoo::ResetGpuDiscoveryForTesting();
 
-    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    const CScript payout = pq_test::V2Script(coinbasePQKey); // witness v2 from the fork (D5/D8)
     MiningService svc(*m_node.chainman, mining);
     BOOST_REQUIRE(svc.Start(payout, "test-payout"));
     const bool waiting = mining.WaitFor(1, 1, std::chrono::seconds{3});
@@ -917,7 +918,7 @@ BOOST_AUTO_TEST_CASE(block_solving_possible_rereads_allowcpumining_without_resta
     BOOST_CHECK_EQUAL(static_cast<int>(m_node.chainman->GetConsensus().nEdgeBits), 19);
     auto mining = interfaces::MakeMining(m_node);
     MiningService svc(*m_node.chainman, *mining);
-    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    const CScript payout = pq_test::V2Script(coinbasePQKey); // witness v2 from the fork (D5/D8)
     BOOST_REQUIRE(svc.Start(payout, "permit-read"));
     BOOST_CHECK(svc.GetStatus().block_solving_possible);
     BOOST_CHECK(node::BuildMiningStatus(svc, *m_node.chainman).block_solving_possible);
@@ -1098,7 +1099,10 @@ BOOST_AUTO_TEST_CASE(start_mining_helper_starts_on_valid_address)
 {
     auto mining = interfaces::MakeMining(m_node);
     MiningService svc(*m_node.chainman, *mining);
-    const std::string addr = EncodeDestination(PKHash(coinbaseKey.GetPubKey()));
+    // From the post-quantum fork a payout address is an slhdsa (witness v2) address (D5).
+    CTxDestination dest;
+    BOOST_REQUIRE(ExtractDestination(pq_test::V2Script(coinbasePQKey), dest));
+    const std::string addr = EncodeDestination(dest);
     auto res = node::StartMining(svc, addr);
     BOOST_CHECK(res);   // success
     BOOST_CHECK(svc.IsActive());
@@ -1331,7 +1335,7 @@ BOOST_AUTO_TEST_CASE(solve_returns_false_when_abandoned)
     // path -- otherwise a sandbox solve would succeed anyway and hide the wiring.
     auto mining = interfaces::MakeMining(m_node);
     BOOST_REQUIRE(mining);
-    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    const CScript payout = pq_test::V2Script(coinbasePQKey); // witness v2 from the fork (D5/D8)
     auto tmpl = mining->createNewBlock(node::BlockCreateOptions{.coinbase_output_script = payout});
     BOOST_REQUIRE(tmpl);
     CBlock block = tmpl->getBlock();
@@ -1348,7 +1352,7 @@ BOOST_AUTO_TEST_CASE(solve_proceeds_when_not_abandoned)
     // Guards the inverted predicate, which would silently stop all mining.
     auto mining = interfaces::MakeMining(m_node);
     BOOST_REQUIRE(mining);
-    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    const CScript payout = pq_test::V2Script(coinbasePQKey); // witness v2 from the fork (D5/D8)
     auto tmpl = mining->createNewBlock(node::BlockCreateOptions{.coinbase_output_script = payout});
     BOOST_REQUIRE(tmpl);
     CBlock block = tmpl->getBlock();
@@ -1364,8 +1368,8 @@ BOOST_AUTO_TEST_CASE(relaypool_update_rebuilds_same_height_template)
     auto mining = interfaces::MakeMining(m_node);
     BOOST_REQUIRE(mining);
 
-    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
-    const CScript destination = GetScriptForDestination(PKHash(coinbaseKey.GetPubKey()));
+    const CScript payout = pq_test::V2Script(coinbasePQKey); // witness v2 from the fork (D5/D8)
+    const CScript destination = pq_test::V2Script(coinbasePQKey);
     CMutableTransaction transfer = CreateValidRelayPoolTransaction(
         m_coinbase_txns[0], 0, 0, coinbaseKey, destination,
         m_coinbase_txns[0]->vout[0].nValue, /*submit=*/false);
@@ -1373,6 +1377,9 @@ BOOST_AUTO_TEST_CASE(relaypool_update_rebuilds_same_height_template)
         LOCK(cs_main);
         ProveTxPowForTest(transfer, *Assert(m_node.chainman->ActiveChain().Tip()), Params().GetConsensus());
     }
+    // The witness v2 signature commits the PoW tail just set: sign again (F-623).
+    BOOST_REQUIRE_EQUAL(SignPQInputs(transfer, {{COutPoint{m_coinbase_txns[0]->GetHash(), 0},
+                                                 Coin{m_coinbase_txns[0]->vout[0], /*nHeightIn=*/1, /*fCoinBaseIn=*/true}}}).size(), 1U);
 
     // Keep the worker on one height so the test can distinguish a relay-pool
     // rebuild from the ordinary next-block rebuild. Disable sandbox's trivial
@@ -1448,7 +1455,7 @@ BOOST_AUTO_TEST_CASE(solved_block_time_follows_the_clock_not_the_template)
     const int start_height{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Height())};
     const uint256 parent{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip()->GetBlockHash())};
 
-    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    const CScript payout = pq_test::V2Script(coinbasePQKey); // witness v2 from the fork (D5/D8)
     MiningService svc(*m_node.chainman, *mining);
     svc.SetSolveFunctionForTesting(
         [&](ChainstateManager& chainman, CBlock& block, uint64_t& max_tries, bool cpu_fallback,
@@ -1609,7 +1616,7 @@ BOOST_AUTO_TEST_CASE(rpc_generated_block_time_follows_the_clock_not_the_template
     constexpr int64_t delta{1000};
     const uint256 parent{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip()->GetBlockHash())};
 
-    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    const CScript payout = pq_test::V2Script(coinbasePQKey); // witness v2 from the fork (D5/D8)
     JSONRPCRequest request;
     request.context = &m_node;
     request.strMethod = "generatetodescriptor";
@@ -1675,7 +1682,7 @@ BOOST_AUTO_TEST_CASE(worker_thread_is_wrapped_so_an_escaping_exception_is_logged
 {
     auto mining = interfaces::MakeMining(m_node);
     BOOST_REQUIRE(mining);
-    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    const CScript payout = pq_test::V2Script(coinbasePQKey); // witness v2 from the fork (D5/D8)
 
     // Run() executes on its own thread and calls createNewBlock(), getBlock(),
     // getTip() and SolveBlockPoW(), any of which can throw. An exception that
@@ -1701,7 +1708,7 @@ BOOST_AUTO_TEST_CASE(concurrent_start_stop_does_not_terminate)
 {
     auto mining = interfaces::MakeMining(m_node);
     BOOST_REQUIRE(mining);
-    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    const CScript payout = pq_test::V2Script(coinbasePQKey); // witness v2 from the fork (D5/D8)
     MiningService svc(*m_node.chainman, *mining);
 
     // startmining and stopmining arrive on separate HTTP worker threads and
@@ -1801,7 +1808,7 @@ BOOST_AUTO_TEST_CASE(mining_status_poll_does_not_rediscover)
 
     auto mining = interfaces::MakeMining(m_node);
     BOOST_REQUIRE(mining);
-    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    const CScript payout = pq_test::V2Script(coinbasePQKey); // witness v2 from the fork (D5/D8)
     auto tmpl = mining->createNewBlock(node::BlockCreateOptions{.coinbase_output_script = payout});
     BOOST_REQUIRE(tmpl);
     CBlock block = tmpl->getBlock();
@@ -1944,7 +1951,7 @@ BOOST_AUTO_TEST_CASE(window_budget_follows_rate)
 {
     auto mining = interfaces::MakeMining(m_node);
     BOOST_REQUIRE(mining);
-    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    const CScript payout = pq_test::V2Script(coinbasePQKey); // witness v2 from the fork (D5/D8)
 
     // 0.5 graphs/s (2 s per graph, the E28 order of one card): once the rate
     // window holds a full AttemptRateWindow::WINDOW_SECONDS of attempts, every
@@ -1967,7 +1974,7 @@ BOOST_AUTO_TEST_CASE(first_window_uses_small_budget)
 {
     auto mining = interfaces::MakeMining(m_node);
     BOOST_REQUIRE(mining);
-    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    const CScript payout = pq_test::V2Script(coinbasePQKey); // witness v2 from the fork (D5/D8)
 
     // No attempt has been recorded when the first window is sized: no rate yet.
     const auto budgets{RunFixedRateWindows(*m_node.chainman, *mining, payout, std::chrono::milliseconds{2000}, 1)};
@@ -1982,7 +1989,7 @@ BOOST_AUTO_TEST_CASE(mined_block_time_is_within_target)
     // the first window began; at 4096-graph windows the block carried that start.
     auto mining = interfaces::MakeMining(m_node);
     BOOST_REQUIRE(mining);
-    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    const CScript payout = pq_test::V2Script(coinbasePQKey); // witness v2 from the fork (D5/D8)
     const int start_height{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Height())};
 
     MinerMockClocks clocks;
@@ -2032,7 +2039,7 @@ BOOST_AUTO_TEST_CASE(stalled_window_ends_at_cap)
     // template. Not a tip wait, not a template rebuild, not a stop.
     auto mining = interfaces::MakeMining(m_node);
     BOOST_REQUIRE(mining);
-    const CScript payout = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    const CScript payout = pq_test::V2Script(coinbasePQKey); // witness v2 from the fork (D5/D8)
 
     constexpr uint32_t window_one_nonce_marker{0x7706'0001};
     constexpr std::chrono::seconds stall_bound{1000};

@@ -57,7 +57,6 @@ class CPubKey;
 class Coin;
 class SigningProvider;
 enum class RelayPoolRemovalReason;
-enum class SigningResult;
 namespace common {
 enum class PSQTError;
 } // namespace common
@@ -153,12 +152,13 @@ static const bool DEFAULT_DISABLE_VAULT = false;
 static const bool DEFAULT_VAULTCROSSCHAIN = false;
 class CCoinControl;
 
-//! Default for -addresstype
-constexpr OutputType DEFAULT_ADDRESS_TYPE{OutputType::BECH32};
-//! Address types a new vault gets a descriptor for. Taproot (BECH32M) is left out (D5): its
-//! outputs show the key on the chain. The vault makes no Taproot descriptor at all (F-677).
-//! F-724: a new vault also gets slh() descriptors (witness v2, SLH-DSA), used from the post-quantum fork height.
-static constexpr auto DEFAULT_DESCRIPTOR_TYPES = std::array{OutputType::BASE58, OutputType::BECH32, OutputType::SLHDSA};
+//! Address types a new vault gets a descriptor for: slh() (witness v2, SLH-DSA) only, the one type the
+//! vault makes (D8, F-726). A vault made by an earlier release also holds pkh() and wpkh() descriptors,
+//! and perhaps tr(); they still load and track their coins.
+static constexpr auto DEFAULT_DESCRIPTOR_TYPES = std::array{OutputType::SLHDSA};
+
+//! D1: the refusal of any address, descriptor or change type other than slhdsa.
+bilingual_str OnlySLHDSAError();
 
 static constexpr uint64_t KNOWN_VAULT_FLAGS =
     VAULT_FLAG_AVOID_REUSE | VAULT_FLAG_BLANK_VAULT | VAULT_FLAG_DISABLE_PRIVATE_KEYS | VAULT_FLAG_DESCRIPTORS | VAULT_FLAG_EXTERNAL_SIGNER;
@@ -518,7 +518,6 @@ public:
 
     bool IsCrypted() const;
     bool IsLocked() const override;
-    bool IsPQActive() const override;
     bool Lock();
 
     /** Interface to assert chain access */
@@ -690,13 +689,11 @@ public:
      *  oldest first; the caller announces them. Each is returned once. */
     std::vector<Txid> TakeExpiredTransfers();
 
-    OutputType TransactionChangeType(const std::optional<OutputType>& change_type, const std::vector<CRecipient>& vecSend) const;
 
     /** Fetch the inputs and sign with SIGHASH_ALL. On failure, input_errors holds the reason for each input that did not sign. */
     bool SignTransaction(CMutableTransaction& tx, std::map<int, bilingual_str>& input_errors) const EXCLUSIVE_LOCKS_REQUIRED(cs_vault);
     /** Sign the tx given the input coins and sighash. */
     bool SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const;
-    SigningResult SignMessage(const std::string& message, const PKHash& pkhash, std::string& str_sig) const;
 
     /**
      * Fills out a PSQT with information from the vault. Fills in UTXOs if we have
@@ -708,7 +705,6 @@ public:
      * @param[out] complete indicates whether the PSQT is now complete
      * @param[in]  sighash_type the sighash type to use when signing (if PSQT does not specify)
      * @param[in]  sign whether to sign or not
-     * @param[in]  bip32derivs whether to fill in bip32 derivation information if available
      * @param[out] n_signed the number of inputs signed by this vault
      * @param[in] finalize whether to create the final scriptSig or scriptWitness if possible
      * return error
@@ -717,7 +713,6 @@ public:
                                               bool& complete,
                                               int sighash_type = SIGHASH_DEFAULT,
                                               bool sign = true,
-                                              bool bip32derivs = true,
                                               size_t* n_signed = nullptr,
                                               bool finalize = true) const;
 
@@ -743,34 +738,14 @@ public:
      * cannot fund the transaction otherwise. */
     bool m_spend_zero_conf_change{DEFAULT_SPEND_ZEROCONF_CHANGE};
 
-    OutputType m_default_address_type{DEFAULT_ADDRESS_TYPE};
-    //! Whether -addresstype set m_default_address_type. Unset, the default follows the chain:
-    //! bech32 before the post-quantum fork height, slhdsa from it (F-724; see GetDefaultAddressType).
-    bool m_address_type_explicit{false};
-    //! D8: whether the log already says that -addresstype / -changetype are ignored from the fork height.
-    mutable std::atomic<bool> m_warned_address_type_ignored{false};
-    mutable std::atomic<bool> m_warned_change_type_ignored{false};
-
-    //! The address type to use when the caller names none (F-724): slhdsa once the next block is at the
-    //! post-quantum fork height, the only type allowed from then on (D8; a -addresstype of another type
-    //! is ignored from then, with one warning in the log); before that, -addresstype if it was given,
-    //! else m_default_address_type (bech32).
+    //! The address and change type used when the caller names none: slhdsa, the only type (D8).
     OutputType GetDefaultAddressType() const;
-    //! Whether the secp256k1 sunset applies to the next block: coins locked by secp256k1 keys can no longer move (F-724).
-    bool IsSecpSunsetActive() const;
-    //! The refusal for an SLH-DSA output before the post-quantum fork height, or nothing once allowed.
-    std::optional<bilingual_str> RefuseSLHDSABeforeFork() const;
-    //! D8: from the post-quantum fork height the vault makes only slhdsa addresses and change. The
-    //! refusal for a new address or change of `type`, or nothing when it is allowed.
-    std::optional<bilingual_str> RefuseTypeFromFork(OutputType type) const;
-    //! F-677: the vault makes no Taproot (bech32m) address, descriptor or change at any height. The
-    //! refusal for a new address, descriptor or change of `type`, or nothing when it is not bech32m.
-    //! A vault that already holds a Taproot descriptor still loads and can spend its coins.
-    std::optional<bilingual_str> RefuseBech32m(OutputType type) const;
+    //! D8: the vault makes only slhdsa addresses and change. The refusal (D1) for a new address or
+    //! change of `type`, or nothing when it is slhdsa.
+    std::optional<bilingual_str> RefuseType(OutputType type) const;
     //! The refusal for a payment or change output paying `script`, naming its address, or nothing when
-    //! allowed. D8: from the post-quantum fork height a block may create only witness v2 (slhdsa) and
-    //! OP_RETURN outputs. F-677: before it, only P2PKH, P2WPKH and OP_RETURN outputs are relayed
-    //! (IsAllowedOutputBeforePQFork; witness v2 is refused by RefuseSLHDSABeforeFork).
+    //! allowed. D8: the vault pays only witness v2 (slhdsa) and OP_RETURN outputs, the only ones a block
+    //! may create from the post-quantum fork height.
     std::optional<bilingual_str> RefuseOutput(const CScript& script) const;
     //! F-677: the refusal for a new address or change from `spk_man` when its descriptor makes outputs
     //! RefuseOutput refuses (wsh(), sh(), tr() and the like, from an imported descriptor), naming the
@@ -783,13 +758,6 @@ public:
      *  vault without private keys, and when the seed cannot be found (no active bech32 descriptor whose
      *  key is a master key held in the vault). Returns whether descriptors were added. */
     bool MaybeAddSLHDSADescriptors();
-    /**
-     * Default output type for change outputs. When unset, automatically choose type
-     * based on address type setting and the types other of non-change outputs
-     * (see -changetype option documentation and implementation in
-     * CVault::TransactionChangeType for details).
-     */
-    std::optional<OutputType> m_default_change_type{};
 
     /** Number of pre-generated keys/scripts by each spkm (part of the look-ahead process, used to detect payments) */
     int64_t m_keypool_size{DEFAULT_KEYPOOL_SIZE};

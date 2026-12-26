@@ -6,6 +6,7 @@
 #ifndef QUICKSILVER_TEST_UTIL_SETUP_COMMON_H
 #define QUICKSILVER_TEST_UTIL_SETUP_COMMON_H
 
+#include <coins.h>
 #include <common/args.h> // IWYU pragma: export
 #include <kernel/caches.h>
 #include <kernel/context.h>
@@ -17,6 +18,7 @@
 #include <primitives/transaction.h>
 #include <pubkey.h>
 #include <stdexcept>
+#include <test/util/pq.h>
 #include <test/util/random.h>
 #include <util/chaintype.h> // IWYU pragma: export
 #include <util/check.h>
@@ -26,7 +28,10 @@
 #include <util/vector.h>
 
 #include <functional>
+#include <map>
+#include <set>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 class arith_uint256;
@@ -73,6 +78,11 @@ struct TestOpts {
     //! megabytes, so a unit test cannot reach the full-pool path without this.
     //! Ancestor/descendant size limits are clamped so Flatten() will accept it.
     std::optional<int64_t> relaypool_max_size_bytes{};
+    //! Sandbox post-quantum fork and secp256k1 sunset heights (F-726), passed as
+    //! -testactivationheight=pqfork@<first> and secpsunset@<second>. Default std::nullopt:
+    //! nothing is passed and the chain default holds (fork at 1, sunset at 2). A fixture whose
+    //! own extra_args (or the test binary's command line) set pqfork@ or secpsunset@ gets none of these.
+    std::optional<std::pair<int, int>> pq_activation{};
 };
 
 /** Basic testing setup.
@@ -245,7 +255,14 @@ struct TestChain100Setup : public TestingSetup {
     std::vector<CTransactionRef> PopulateRelayPool(FastRandomContext& det_rand, size_t num_transactions, bool submit);
 
     std::vector<CTransactionRef> m_coinbase_txns; // For convenience, coinbase transactions
-    CKey coinbaseKey; // private/public key needed to spend coinbase transactions
+    CKey coinbaseKey; // private/public key needed to spend coinbase transactions before the post-quantum fork
+    //! The SLH-DSA key that coinbases from the post-quantum fork height pay (a witness v2 output, F-726).
+    pq_test::PQKey coinbasePQKey{pq_test::MakePQKey(/*tweak=*/1)};
+    //! Sign with SLH-DSA (SIGHASH_DEFAULT) each input of tx that spends coinbasePQKey's witness v2 script.
+    //! coins holds every input's coin. Returns the indices signed.
+    std::set<unsigned int> SignPQInputs(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins) const;
+    //! The coinbase script of a block at this height: witness v2 to coinbasePQKey from the fork, P2PKH to coinbaseKey before it.
+    CScript CoinbaseScriptAt(int height) const;
 };
 
 /**

@@ -6,7 +6,6 @@
 #include <addresstype.h>
 #include <chainparams.h>
 #include <coins.h>
-#include <common/signmessage.h>
 #include <key.h>
 #include <primitives/transaction.h>
 #include <psqt.h>
@@ -182,14 +181,6 @@ FUZZ_TARGET(scriptpubkeyman, .init = initialize_spkm)
                     CTxDestination dest;
                     bool extract_dest{ExtractDestination(spk, dest)};
                     if (extract_dest) {
-                        const std::string msg{fuzzed_data_provider.ConsumeRandomLengthString()};
-                        PKHash pk_hash{std::get_if<PKHash>(&dest) && fuzzed_data_provider.ConsumeBool() ?
-                                           *std::get_if<PKHash>(&dest) :
-                                           PKHash{ConsumeUInt160(fuzzed_data_provider)}};
-                        std::string str_sig;
-                        const SigningResult signed_msg{spk_manager->SignMessage(msg, pk_hash, str_sig)};
-                        // No private key is reachable while the vault is locked.
-                        if (locked) assert(signed_msg != SigningResult::OK);
                         (void)spk_manager->GetMetadata(dest);
                     }
                 }
@@ -205,14 +196,12 @@ FUZZ_TARGET(scriptpubkeyman, .init = initialize_spkm)
             [&] {
                 LOCK(spk_manager->cs_desc_man);
                 auto vault_desc{spk_manager->GetVaultDescriptor()};
-                if (vault_desc.descriptor->IsSingleType()) {
-                    auto output_type{vault_desc.descriptor->GetOutputType()};
-                    if (output_type.has_value()) {
-                        auto dest{spk_manager->GetNewDestination(*output_type)};
-                        if (dest) {
-                            assert(IsValidDestination(*dest));
-                            assert(spk_manager->IsHDEnabled());
-                        }
+                auto output_type{vault_desc.descriptor->GetOutputType()};
+                if (output_type.has_value()) {
+                    auto dest{spk_manager->GetNewDestination(*output_type)};
+                    if (dest) {
+                        assert(IsValidDestination(*dest));
+                        assert(spk_manager->IsHDEnabled());
                     }
                 }
             },
@@ -240,9 +229,8 @@ FUZZ_TARGET(scriptpubkeyman, .init = initialize_spkm)
                 const PrecomputedTransactionData txdata{PrecomputePSQTData(psqt)};
                 const int sighash_type{fuzzed_data_provider.ConsumeIntegralInRange<int>(0, 150)};
                 auto sign  = fuzzed_data_provider.ConsumeBool();
-                auto bip32derivs = fuzzed_data_provider.ConsumeBool();
                 auto finalize = fuzzed_data_provider.ConsumeBool();
-                (void)spk_manager->FillPSQT(psqt, txdata, sighash_type, sign, bip32derivs, nullptr, finalize);
+                (void)spk_manager->FillPSQT(psqt, txdata, sighash_type, sign, nullptr, finalize);
             }
         );
     }

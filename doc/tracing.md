@@ -298,14 +298,13 @@ Arguments passed:
 1. Replaced transaction ID (hash) as `pointer to unsigned chars` (i.e. 32 bytes in little-endian)
 2. Replaced transaction virtual size as `int32`
 3. Replaced transaction relay pool entry time (epoch) as `uint64`
-4. Replacement transaction ID or package hash as `pointer to unsigned chars` (i.e. 32 bytes in little-endian)
+4. Replacement transaction ID (hash) as `pointer to unsigned chars` (i.e. 32 bytes in little-endian)
 5. Replacement transaction virtual size as `int32`
-6. `bool` indicating if the argument 4. is a transaction ID or package hash (true if it's a transaction ID)
 
-Note: In cases where a replacement transaction or package replaces multiple
-existing transactions in the relay pool, the tracepoint is called once for each
-replaced transaction, with data of the replacement transaction or package
-being the same in each call.
+Note: In cases where a replacement transaction replaces multiple existing
+transactions in the relay pool, the tracepoint is called once for each
+replaced transaction, with data of the replacement transaction being the same
+in each call.
 
 #### Tracepoint `relaypool:rejected`
 

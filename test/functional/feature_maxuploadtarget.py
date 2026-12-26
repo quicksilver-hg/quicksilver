@@ -90,7 +90,11 @@ class MaxUploadTest(QuicksilverTestFramework):
 
         # Store the hash; we'll request this later
         big_old_block = self.nodes[0].getbestblockhash()
-        old_block_size = self.nodes[0].getblock(big_old_block, 1)['size']
+        # A MSG_BLOCK getdata is served without witnesses, so each request costs the
+        # stripped size. (It was 'size': the P2WPKH witnesses were about 1.5 kB a block,
+        # within the slack below; fourteen SLH-DSA witnesses are about 110 kB, so 'size'
+        # undercounted the requests the node serves by about 35.)
+        old_block_size = self.nodes[0].getblock(big_old_block, 1)['strippedsize']
         big_old_block = int(big_old_block, 16)
 
         # Advance to two days ago

@@ -6,6 +6,7 @@
 #include <consensus/consensus.h>
 #include <net.h>
 #include <net_processing.h>
+#include <node/miner.h>
 #include <protocol.h>
 #include <script/script.h>
 #include <sync.h>
@@ -14,6 +15,7 @@
 #include <test/fuzz/util.h>
 #include <test/fuzz/util/net.h>
 #include <test/util/mining.h>
+#include <test/util/pq.h>
 #include <test/util/net.h>
 #include <test/util/setup_common.h>
 #include <test/util/validation.h>
@@ -34,8 +36,11 @@ void initialize_process_messages()
     static const auto testing_setup = MakeNoLogFileContext<const TestingSetup>(
             /*chain_type=*/ChainType::SANDBOX);
     g_setup = testing_setup.get();
+    // F-690: the coinbase script is named; from the fork (block 1 here) it is witness v2 (D8).
+    node::BlockAssembler::Options options;
+    options.coinbase_output_script = pq_test::V2Script(pq_test::MakePQKey(/*tweak=*/11));
     for (int i = 0; i < 2 * COINBASE_MATURITY; i++) {
-        MineBlock(g_setup->m_node, {});
+        Assert(!MineBlock(g_setup->m_node, options).IsNull());
     }
     g_setup->m_node.validation_signals->SyncWithValidationInterfaceQueue();
 }

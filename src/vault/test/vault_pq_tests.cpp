@@ -2,8 +2,8 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-// F-724: the vault's slh() descriptors, their look-ahead, the default address and change types
-// before and after the post-quantum fork height, and the upgrade of a vault made before them.
+// F-724: the vault's slh() descriptors, their look-ahead, the default address and change types,
+// and the upgrade of a vault made before them. The vault does not follow the fork height (F-726).
 
 #include <addresstype.h>
 #include <coins.h>
@@ -70,96 +70,92 @@ int64_t ElapsedMs(SteadyClock::time_point start)
 
 BOOST_FIXTURE_TEST_SUITE(vault_pq_tests, PQVaultSetup)
 
-BOOST_AUTO_TEST_CASE(new_vault_defaults_before_and_after_fork)
+BOOST_AUTO_TEST_CASE(getnewaddress_unattached_and_before_fork)
 {
+    // A vault on a node that is still syncing below the fork height, or not yet attached to a chain
+    // (last block -1), hands out slhdsa addresses and change like any other: the vault no longer
+    // follows the fork height (F-726).
+    const CTxDestination wpkh{WitnessV0KeyHash{GenerateRandomKey().GetPubKey()}};
+    for (const bool attached : {false, true}) {
+        CVault vault(m_node.chain.get(), "", CreateMockableVaultDatabase());
+        vault.m_keypool_size = 2;
+        if (attached) SetNextHeight(vault, FORK_HEIGHT - 1);
+        {
+            LOCK(vault.cs_vault);
+            vault.SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
+            vault.SetupDescriptorScriptPubKeyMans();
+        }
+        // A new vault gets slh() receive and change descriptors only, with their look-ahead made.
+        for (bool internal : {false, true}) {
+            const auto* slh{vault.GetScriptPubKeyMan(OutputType::SLHDSA, internal)};
+            BOOST_REQUIRE(slh);
+            BOOST_CHECK(DescriptorString(slh).starts_with("slh("));
+            BOOST_CHECK_NE(DescriptorString(slh).find(internal ? "/360h/1h/0h/1h/*h)" : "/360h/1h/0h/0h/*h)"), std::string::npos);
+            BOOST_CHECK_EQUAL(slh->GetKeyPoolSize(), 2U);
+            BOOST_CHECK(!vault.GetScriptPubKeyMan(OutputType::BECH32, internal));
+            BOOST_CHECK(!vault.GetScriptPubKeyMan(OutputType::BASE58, internal));
+        }
+        BOOST_CHECK(vault.CanGetAddresses());
+        BOOST_CHECK(vault.CanGetAddresses(/*internal=*/true));
+        BOOST_CHECK(vault.GetDefaultAddressType() == OutputType::SLHDSA);
+        const auto address{vault.GetNewDestination(vault.GetDefaultAddressType(), "")};
+        BOOST_REQUIRE(address);
+        BOOST_CHECK(std::holds_alternative<WitnessV2SLHDSA>(*address));
+        BOOST_CHECK(EncodeDestination(*address).starts_with("shg1z")); // sandbox prefix, witness version 2
+        const auto change{vault.GetNewChangeDestination(OutputType::SLHDSA)};
+        BOOST_REQUIRE(change);
+        BOOST_CHECK(std::holds_alternative<WitnessV2SLHDSA>(*change));
+
+        // D8: slhdsa is the only type. A new address or change of another type is refused.
+        const auto other{vault.GetNewDestination(OutputType::BECH32, "")};
+        BOOST_REQUIRE(!other);
+        BOOST_CHECK_EQUAL(util::ErrorString(other).original, "Error: Only slhdsa addresses are accepted.");
+        BOOST_CHECK(!vault.GetNewChangeDestination(OutputType::BASE58));
+        // So is a payment to a secp256k1 address.
+        const auto refused{vault.RefuseOutput(GetScriptForDestination(wpkh))};
+        BOOST_REQUIRE(refused);
+        BOOST_CHECK_NE(refused->original.find("Error: Only slhdsa addresses are accepted."), std::string::npos);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(encrypt_old_vault_can_get_addresses)
+{
+    // A vault made before the slh() descriptors, upgraded at load, then encrypted: encryption makes
+    // new slh() descriptors from a new seed, and the vault still hands out slhdsa addresses.
     CVault vault(m_node.chain.get(), "", CreateMockableVaultDatabase());
-    SetNextHeight(vault, FORK_HEIGHT - 1);
-    const auto create_start{SteadyClock::now()};
+    vault.m_keypool_size = 2;
+    SetNextHeight(vault, FORK_HEIGHT);
+    const CExtKey master{VectorMaster()};
     {
         LOCK(vault.cs_vault);
         vault.SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
-        vault.SetupDescriptorScriptPubKeyMans();
+        VaultBatch batch(vault.GetDatabase());
+        for (bool internal : {false, true}) {
+            for (OutputType type : {OutputType::BASE58, OutputType::BECH32}) {
+                vault.SetupDescriptorScriptPubKeyMan(batch, master, type, internal);
+            }
+        }
     }
-    BOOST_TEST_MESSAGE("vault creation before the fork: " << ElapsedMs(create_start) << " ms");
+    BOOST_REQUIRE(vault.MaybeAddSLHDSADescriptors());
+    const std::string slh_before{DescriptorString(vault.GetScriptPubKeyMan(OutputType::SLHDSA, false))};
+    BOOST_REQUIRE(vault.EncryptVault(SecureString{"old"}));
+    BOOST_CHECK(vault.IsLocked());
+    BOOST_REQUIRE(vault.Unlock(SecureString{"old"}));
+    BOOST_CHECK_NE(DescriptorString(vault.GetScriptPubKeyMan(OutputType::SLHDSA, false)), slh_before);
+    BOOST_CHECK(vault.CanGetAddresses());
+    const auto dest{vault.GetNewDestination(OutputType::SLHDSA, "")};
+    BOOST_REQUIRE(dest);
+    BOOST_CHECK(std::holds_alternative<WitnessV2SLHDSA>(*dest));
 
-    // A new vault has slh() receive and change descriptors next to pkh() and wpkh().
-    for (bool internal : {false, true}) {
-        const auto* slh{vault.GetScriptPubKeyMan(OutputType::SLHDSA, internal)};
-        BOOST_REQUIRE(slh);
-        BOOST_CHECK(DescriptorString(slh).starts_with("slh("));
-        BOOST_CHECK_NE(DescriptorString(slh).find(internal ? "/360h/1h/0h/1h/*h)" : "/360h/1h/0h/0h/*h)"), std::string::npos);
-        BOOST_CHECK(vault.GetScriptPubKeyMan(OutputType::BECH32, internal));
-        BOOST_CHECK(vault.GetScriptPubKeyMan(OutputType::BASE58, internal));
-        // Before the fork the look-ahead is not made: nothing can be paid to it.
-        BOOST_CHECK_EQUAL(slh->GetKeyPoolSize(), 0U);
-    }
-    // Not even by an explicit refill (keypoolrefill), which would otherwise spend about 94 ms a
-    // key on keys that cannot be used before the fork.
-    BOOST_CHECK(vault.TopUpKeyPool(5));
-    for (bool internal : {false, true}) {
-        BOOST_CHECK_EQUAL(vault.GetScriptPubKeyMan(OutputType::SLHDSA, internal)->GetKeyPoolSize(), 0U);
-        BOOST_CHECK_EQUAL(vault.GetScriptPubKeyMan(OutputType::BECH32, internal)->GetKeyPoolSize(), DEFAULT_KEYPOOL_SIZE);
-    }
-
-    // Before the fork: bech32 by default, and no slhdsa address or change.
-    const CTxDestination wpkh{WitnessV0KeyHash{GenerateRandomKey().GetPubKey()}};
-    const std::vector<CRecipient> to_wpkh{{wpkh, COIN}};
-    BOOST_CHECK(!vault.IsPQActive());
-    BOOST_CHECK(vault.GetDefaultAddressType() == OutputType::BECH32);
-    BOOST_CHECK(vault.TransactionChangeType(std::nullopt, to_wpkh) == OutputType::BECH32);
-    const auto refused{vault.GetNewDestination(OutputType::SLHDSA, "")};
-    BOOST_REQUIRE(!refused);
-    BOOST_CHECK_NE(util::ErrorString(refused).original.find("post-quantum fork height (10)"), std::string::npos);
-    BOOST_CHECK(!vault.GetNewChangeDestination(OutputType::SLHDSA));
-
-    // From the fork: slhdsa by default for addresses and change.
-    SetNextHeight(vault, FORK_HEIGHT);
-    BOOST_CHECK(vault.IsPQActive());
-    const auto topup_start{SteadyClock::now()};
-    BOOST_CHECK(vault.TopUpKeyPool());
-    BOOST_TEST_MESSAGE("slh() look-ahead at the fork, both chains: " << ElapsedMs(topup_start) << " ms");
-    for (bool internal : {false, true}) {
-        // -keypool's default of 1,000 is capped at the slh() look-ahead.
-        BOOST_CHECK_EQUAL(vault.GetScriptPubKeyMan(OutputType::SLHDSA, internal)->GetKeyPoolSize(), static_cast<unsigned int>(SLHDSA_KEYPOOL_SIZE));
-        BOOST_CHECK_EQUAL(vault.GetScriptPubKeyMan(OutputType::BECH32, internal)->GetKeyPoolSize(), DEFAULT_KEYPOOL_SIZE);
-    }
-    BOOST_CHECK(vault.GetDefaultAddressType() == OutputType::SLHDSA);
-    BOOST_CHECK(vault.TransactionChangeType(std::nullopt, to_wpkh) == OutputType::SLHDSA);
-    const auto address{vault.GetNewDestination(vault.GetDefaultAddressType(), "")};
-    BOOST_REQUIRE(address);
-    BOOST_CHECK(std::holds_alternative<WitnessV2SLHDSA>(*address));
-    BOOST_CHECK(EncodeDestination(*address).starts_with("shg1z")); // sandbox prefix, witness version 2
-    const auto change{vault.GetNewChangeDestination(vault.TransactionChangeType(std::nullopt, to_wpkh))};
-    BOOST_REQUIRE(change);
-    BOOST_CHECK(std::holds_alternative<WitnessV2SLHDSA>(*change));
-    // Handing out an address tops up first and then takes one key, as for every descriptor: the
-    // look-ahead is one short of its target until the next top-up.
-    BOOST_CHECK_EQUAL(vault.GetScriptPubKeyMan(OutputType::SLHDSA, false)->GetKeyPoolSize(), static_cast<unsigned int>(SLHDSA_KEYPOOL_SIZE - 1));
-    BOOST_CHECK_EQUAL(vault.GetScriptPubKeyMan(OutputType::BECH32, false)->GetKeyPoolSize(), DEFAULT_KEYPOOL_SIZE);
-
-    // D8: from the fork slhdsa is the only type. An explicit -changetype or -addresstype of another
-    // type is ignored, and a new address or change of another type is refused.
-    BOOST_CHECK(vault.TransactionChangeType(OutputType::BECH32, to_wpkh) == OutputType::SLHDSA);
-    vault.m_default_address_type = OutputType::BECH32;
-    vault.m_address_type_explicit = true;
-    BOOST_CHECK(vault.GetDefaultAddressType() == OutputType::SLHDSA);
-    const auto other{vault.GetNewDestination(OutputType::BECH32, "")};
-    BOOST_REQUIRE(!other);
-    BOOST_CHECK_NE(util::ErrorString(other).original.find("Error: Only slhdsa addresses are accepted."), std::string::npos);
-    BOOST_CHECK(!vault.GetNewChangeDestination(OutputType::BECH32));
-    vault.m_default_address_type = OutputType::BASE58;
-    BOOST_CHECK(vault.TransactionChangeType(std::nullopt, to_wpkh) == OutputType::SLHDSA);
-    // Before the fork the explicit choice is honoured.
-    SetNextHeight(vault, FORK_HEIGHT - 1);
-    BOOST_CHECK(vault.GetDefaultAddressType() == OutputType::BASE58);
-    BOOST_CHECK(vault.TransactionChangeType(OutputType::BECH32, to_wpkh) == OutputType::BECH32);
-    BOOST_CHECK(vault.TransactionChangeType(std::nullopt, to_wpkh) == OutputType::BASE58);
-    BOOST_CHECK(vault.GetNewDestination(OutputType::BECH32, ""));
-
-    // The sunset follows its own height.
-    BOOST_CHECK(!vault.IsSecpSunsetActive());
-    SetNextHeight(vault, 20);
-    BOOST_CHECK(vault.IsSecpSunsetActive());
+    // An old vault that could not be upgraded (its wpkh() key is not a master key) has no slh()
+    // descriptor. It can get no address, though it holds an active wpkh() descriptor.
+    CVault imported(m_node.chain.get(), "", CreateMockableVaultDatabase());
+    CExtKey child{VectorMaster()};
+    BOOST_REQUIRE(child.Derive(child, 84 | 0x80000000U));
+    auto* spkm{CreateDescriptor(imported, "wpkh(" + EncodeExtKey(child) + "/0/*)", /*success=*/true)};
+    imported.AddActiveScriptPubKeyMan(spkm->GetID(), OutputType::BECH32, /*internal=*/false);
+    BOOST_REQUIRE(!imported.MaybeAddSLHDSADescriptors());
+    BOOST_CHECK(!imported.CanGetAddresses());
 }
 
 BOOST_AUTO_TEST_CASE(keypool_target_follows_keypool_when_smaller)
@@ -283,7 +279,7 @@ BOOST_AUTO_TEST_CASE(vault_signs_v2_inputs)
         BOOST_REQUIRE_EQUAL(tx.vin[i].scriptWitness.stack.size(), 1U);
         BOOST_CHECK_EQUAL(tx.vin[i].scriptWitness.stack[0].size(), SLHDSA_SIGNATURE_SIZE);
         ScriptError serror;
-        BOOST_CHECK(VerifyScript(tx.vin[i].scriptSig, spent[i].scriptPubKey, &tx.vin[i].scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_PQ,
+        BOOST_CHECK(VerifyScript(tx.vin[i].scriptSig, spent[i].scriptPubKey, &tx.vin[i].scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS,
                                  MutableTransactionSignatureChecker{&tx, i, spent[i].nValue, txdata, MissingDataBehavior::FAIL}, &serror));
         BOOST_CHECK_EQUAL(serror, SCRIPT_ERR_OK);
     }

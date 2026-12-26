@@ -27,49 +27,29 @@ documentation for the functions mentioned above.
 
 Which outputs a transaction may create is narrower than what descriptors can
 describe. Before the post-quantum fork height (block 27,000 on main), relay
-accepts only P2PKH and P2WPKH outputs and data (`OP_RETURN`) outputs. From the
-fork height a block may create only witness v2 (`slh`) outputs and data
-outputs. The vault makes only the output types it may create. The other forms
-below are still parsed, so coins already at such outputs can be found, imported
-and spent.
+accepts only P2PKH, P2WPKH and witness v2 outputs and data (`OP_RETURN`)
+outputs. From the fork height a block may create only witness v2 (`slh`)
+outputs and data outputs. The vault makes only `slh` outputs. `pkh` and `wpkh`
+remain so that coins already at P2PKH and P2WPKH outputs can be found and
+imported.
 
 Output descriptors currently support:
 - Witness v2 outputs (SLH-DSA, post-quantum), through the `slh` function.
-- Pay-to-pubkey scripts (P2PK), through the `pk` function.
 - Pay-to-pubkey-hash scripts (P2PKH), through the `pkh` function.
 - Pay-to-witness-pubkey-hash scripts (P2WPKH), through the `wpkh` function.
-- Pay-to-script-hash scripts (P2SH), through the `sh` function.
-- Pay-to-witness-script-hash scripts (P2WSH), through the `wsh` function.
-- Pay-to-taproot outputs (P2TR), through the `tr` function.
-- Multisig scripts, through the `multi` function.
-- Multisig scripts where the public keys are sorted lexicographically, through the `sortedmulti` function.
-- Multisig scripts inside taproot script trees, through the `multi_a` (and `sortedmulti_a`) function.
 - Any type of supported address through the `addr` function.
 - Raw hex scripts through the `raw` function.
 - Public keys (compressed and uncompressed) in hex notation, or BIP32 extended pubkeys with derivation paths.
-- [Miniscript] expressions in `wsh` (P2WSH) and `tr` (P2TR) functions.
 
 ## Examples
 
 - `slh(qprv.../360h/9556h/0h/0h/*h)` describes the witness v2 receiving
   addresses a mainnet vault derives (`/1h/*h` for change); the vault writes
   this descriptor itself. See [SLH-DSA key derivation](design/slhdsa-key-derivation.md).
-- `pk(0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798)` describes a P2PK output with the specified public key.
 - `pkh(02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5)` describes a P2PKH output with the specified public key.
 - `wpkh(02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9)` describes a P2WPKH output with the specified public key.
-- `combo(0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798)` describes any P2PK, P2PKH, or P2WPKH output with the specified public key.
-- `multi(1,022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4,025cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc)` describes a bare *1-of-2* multisig output with keys in the specified order.
-- `sh(multi(2,022f01e5e15cca351daff3843fb70f3c2f0a1bdd05e5af888a67784ef3e10a2a01,03acd484e2f0c7f65309ad178a9f559abde09796974c57e714c35f110dfc27ccbe))` describes a P2SH *2-of-2* multisig output with keys in the specified order.
-- `sh(sortedmulti(2,03acd484e2f0c7f65309ad178a9f559abde09796974c57e714c35f110dfc27ccbe,022f01e5e15cca351daff3843fb70f3c2f0a1bdd05e5af888a67784ef3e10a2a01))` describes a P2SH *2-of-2* multisig output with keys sorted lexicographically in the resulting redeemScript.
-- `wsh(multi(2,03a0434d9e47f3c86235477c7b1ae6ae5d3442d49b1943c2b752a68e2a47e247c7,03774ae7f858a9411e5ef4246b70c65aac5649980be5c17891bbec17895da008cb,03d01115d548e7561b15c38f004d734633687cf4419620095bc5b0f47070afe85a))` describes a P2WSH *2-of-3* multisig output with keys in the specified order.
-- `pk(qpub3pBWqhEkneoFJpBrbaNAqYXKdV8QkRFZzDn673tUnBVDUCFNpfYi36RiQaS8SuAPTKPFm6juX1ehhGYvcnJvWRg9bk2uNqXDv24VWAmPEBP)` describes a P2PK output with the public key of the specified qpub.
 - `pkh(qpub3rSvqQYDsuvETRKZoLEoiadRxJgm8VjafqCz59GbkNgVqUYZEu5oAEn8BqzqCD4vTXfpdLHLFeinffX4Zp3JaK8soNqAJ9RSRxC3orGZq7t/1/2)` describes a P2PKH output with child key *1/2* of the specified qpub.
 - `pkh([d34db33f/44'/9556'/0']qpub3xbKgzsXRc4LP8QQ46n6ALxasearqfi8fGcTryvGdMr82d96b9YkFKhdQz3khDMcuL8wpyQNJ84CyKzazox5gmxN8z7SFEwu2FsPqaZo3YZ/1/*)` describes a set of P2PKH outputs, but additionally specifies that the specified qpub is a child of a master with fingerprint `d34db33f`, and derived using Quicksilver path `44'/9556'/0'`.
-- `wsh(multi(1,qpub3pBWqhEkneoFJRhBhjSTHkF5sgGqS3WPfoZpPzdJkZc5mBGZzpKeTzbJkgX7A9XMMsd3fmQ4v69xR4H9jyE5eLg6TgENDL1tEPjbn951hUS/1/0/*,qpub3sTG7QviGfdKphHUqWpLMYecEe2691zgDyKBZoekpyU3T9iYa5ficqAZL9UzxEXnaC7DXzPpKAzvaDhqd7vVywLNjiy37gAGMsrGDPYnxK9/0/0/*))` describes a set of *1-of-2* P2WSH multisig outputs where the first multisig key is the *1/0/`i`* child of the first specified qpub and the second multisig key is the *0/0/`i`* child of the second specified qpub, and `i` is any number in a configurable range (`0-1000` by default).
-- `wsh(sortedmulti(1,qpub3pBWqhEkneoFJRhBhjSTHkF5sgGqS3WPfoZpPzdJkZc5mBGZzpKeTzbJkgX7A9XMMsd3fmQ4v69xR4H9jyE5eLg6TgENDL1tEPjbn951hUS/1/0/*,qpub3sTG7QviGfdKphHUqWpLMYecEe2691zgDyKBZoekpyU3T9iYa5ficqAZL9UzxEXnaC7DXzPpKAzvaDhqd7vVywLNjiy37gAGMsrGDPYnxK9/0/0/*))` describes a set of *1-of-2* P2WSH multisig outputs where one multisig key is the *1/0/`i`* child of the first specified qpub and the other multisig key is the *0/0/`i`* child of the second specified qpub, and `i` is any number in a configurable range (`0-1000` by default). The order of public keys in the resulting witnessScripts is determined by the lexicographic order of the public keys at that index.
-- `tr(c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5,{pk(fff97bd5755eeea420453a14355235d382f6472f8568a18b2f057a1460297556),pk(e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13)})` describes a P2TR output with the `c6...` x-only pubkey as internal key, and two script paths.
-- `tr(c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5,sortedmulti_a(2,2f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4,5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc))` describes a P2TR output with the `c6...` x-only pubkey as internal key, and a single `multi_a` script that needs 2 signatures with 2 specified x-only keys, which will be sorted lexicographically.
-- `wsh(sortedmulti(2,[6f53d49c/44h/1h/0h]squb6boa1WNtWN3Sm9jFtjycGECdBhvHmEAWvyztav9CxvVnZTqMDucxbSkBJx11wX8q9md7EpdVdBoQBBv8cpkBWeyYmPMECtrX4yihDnodaTm/0/*,[e6807791/44h/1h/0h]squb6bENjtr4vz13SGzi2wsHhruJCDncDb1pbQcSmwq4Z1eVSSMU3C6zLAn37EYVFPcAxoqzM7au2BERTsWvXGohRF3hSmxNujZMSMgrbggQQQs/0/*,[367c9cfa/44h/1h/0h]squb6bx6bXqzuZB6QmUKyey4f3mpRBy73Y9T2eh5WQWLv7UVW6Hp8JA8oEqzgsJbYrVoN3JAfxRLdrYQ47rA48rsRRNK8bYZf8yEPwsY4Tg51Yj/0/*))#4hf6x5a8` describes a *2-of-3* multisig. For brevity, the internal "change" descriptor accompanying the above external "receiving" descriptor is not included here, but it typically differs only in the qpub derivation steps, ending in `/1/*` for change addresses.
 
 ## Reference
 
@@ -81,20 +61,10 @@ Descriptors consist of several types of expressions. The top level expression is
   48-byte seed in hex (one output with its private key), or an extended key
   whose every derivation step is hardened and that ends in a hardened range
   (`/*h`). A range is derived only from the private extended key.
-- `sh(SCRIPT)` (top level only): P2SH embed the argument.
-- `wsh(SCRIPT)` (top level only): P2WSH embed the argument.
-- `pk(KEY)` (anywhere): P2PK output for the given public key.
-- `pkh(KEY)` (not inside `tr`): P2PKH output for the given public key (use `addr` if you only know the pubkey hash).
+- `pkh(KEY)` (top level only): P2PKH output for the given public key (use `addr` if you only know the pubkey hash).
 - `wpkh(KEY)` (top level only): P2WPKH output for the given compressed pubkey.
-- `combo(KEY)` (top level only): an alias for the collection of `pk(KEY)` and `pkh(KEY)`. If the key is compressed, it also includes `wpkh(KEY)`.
-- `multi(k,KEY_1,KEY_2,...,KEY_n)` (not inside `tr`): k-of-n multisig script using OP_CHECKMULTISIG.
-- `sortedmulti(k,KEY_1,KEY_2,...,KEY_n)` (not inside `tr`): k-of-n multisig script with keys sorted lexicographically in the resulting script.
-- `multi_a(k,KEY_1,KEY_2,...,KEY_N)` (only inside `tr`): k-of-n multisig script using OP_CHECKSIG, OP_CHECKSIGADD, and OP_NUMEQUAL.
-- `sortedmulti_a(k,KEY_1,KEY_2,...,KEY_N)` (only inside `tr`): similar to `multi_a`, but the (x-only) public keys in it will be sorted lexicographically.
-- `tr(KEY)` or `tr(KEY,TREE)` (top level only): P2TR output with the specified key as internal key, and optionally a tree of script paths.
 - `addr(ADDR)` (top level only): the script which ADDR expands to.
 - `raw(HEX)` (top level only): the script whose hex encoding is HEX.
-- `rawtr(KEY)` (top level only): P2TR output with the specified key as output key. NOTE: while it's possible to use this to construct vaults, it has several downsides, like being unable to prove no hidden script path exists. Use at your own risk.
 
 `KEY` expressions:
 - Optionally, key origin information, consisting of:
@@ -104,8 +74,7 @@ Descriptors consist of several types of expressions. The top level expression is
   - A closing bracket `]`
 - Followed by the actual key, which is either:
   - Hex encoded public keys (either 66 characters starting with `02` or `03` for a compressed pubkey, or 130 characters starting with `04` for an uncompressed pubkey).
-    - Inside `wpkh` and `wsh`, only compressed public keys are permitted.
-    - Inside `tr` and `rawtr`, x-only pubkeys are also permitted (64 hex characters).
+    - Inside `wpkh`, only compressed public keys are permitted.
   - [WIF] encoded private keys may be specified instead of the corresponding public key, with the same meaning.
   - `qpub` encoded extended public key or `qprv` encoded extended private key.
     - Followed by zero or more `/NUM` unhardened and `/NUM'` hardened BIP32 derivation steps.
@@ -115,55 +84,21 @@ Descriptors consist of several types of expressions. The top level expression is
 
 (Anywhere a `'` suffix is permitted to denote hardened derivation, the suffix `h` can be used instead.)
 
-`TREE` expressions:
-- any `SCRIPT` expression
-- An open brace `{`, a `TREE` expression, a comma `,`, a `TREE` expression, and a closing brace `}`
-
 `ADDR` expressions are any type of supported address:
-- P2PKH addresses (base58, using the prefixes defined by the selected network). Note that P2PKH addresses in descriptors cannot be used for P2PK outputs (use the `pk` function instead).
-- P2SH addresses (base58, using the prefixes defined by the selected network).
-- Bech32 and bech32m addresses (of the form `hg1...` for mainnet, `phg1...` for publictest, or `shg1...` for sandbox). A witness v2 (`slh`) address is a bech32m address.
+- P2PKH addresses (base58, using the prefixes defined by the selected network).
+- P2WPKH (bech32) and witness v2 (`slh`, bech32m) addresses, of the form `hg1...` for mainnet, `phg1...` for publictest, or `shg1...` for sandbox.
 
 ## Explanation
 
 ### Single-key scripts
 
-Descriptors describe P2PK, P2PKH, P2WPKH, P2SH, P2WSH, P2TR and witness v2
-(`slh`) outputs; see [Features](#features) for which of them a transaction may
-create. Witness programs are always top-level outputs and cannot be embedded in
-P2SH.
+Descriptors describe P2PKH, P2WPKH and witness v2 (`slh`) outputs; see
+[Features](#features) for which of them a transaction may create.
 
-To describe these, we model these as functions. The functions `pk`
-(P2PK), `pkh` (P2PKH) and `wpkh` (P2WPKH) take as input a `KEY` expression, and return the
-corresponding *scriptPubKey*. The functions `sh` (P2SH) and `wsh` (P2WSH)
-take as input a `SCRIPT` expression, and return the script describing P2SH and P2WSH
-outputs with the input as embedded script. The names of the functions do
-not contain "p2" for brevity.
-
-### Multisig
-
-The vault no longer makes multisig outputs, and relay refuses new ones; these
-functions remain so that coins already at such outputs can be found and spent.
-
-Several pieces of software use multi-signature (multisig) scripts based
-on the OP_CHECKMULTISIG opcode. To support these, we introduce the
-`multi(k,key_1,key_2,...,key_n)` and `sortedmulti(k,key_1,key_2,...,key_n)`
-functions. They represent a *k-of-n*
-multisig policy, where any *k* out of the *n* provided `KEY` expressions must
-sign.
-
-Key order is significant for `multi()`. A `multi()` expression describes a multisig script
-with keys in the specified order, and in a search for TXOs, it will not match
-outputs with multisig scriptPubKeys that have the same keys in a different
-order. Also, to prevent a combinatorial explosion of the search space, if more
-than one of the `multi()` key arguments is a BIP32 wildcard path ending in `/*`
-or `*'`, the `multi()` expression only matches multisig scripts with the `i`th
-child key from each wildcard path in lockstep, rather than scripts with any
-combination of child keys from each wildcard path.
-
-Key order does not matter for `sortedmulti()`. `sortedmulti()` behaves in the same way
-as `multi()` does but the keys are reordered in the resulting script such that they
-are lexicographically ordered.
+To describe these, we model these as functions. The functions `pkh` (P2PKH),
+`wpkh` (P2WPKH) and `slh` (witness v2) take as input a `KEY` expression, and
+return the corresponding *scriptPubKey*. The names of the functions do not
+contain "p2" for brevity.
 
 ### BIP32 derived keys and chains
 
@@ -222,14 +157,11 @@ This is useful when private keys are necessary for hardened derivation
 steps, for signing transactions, or for dumping vault descriptors
 including private key material.
 
-For example, after importing the following 2-of-3 multisig descriptor
-into a vault, one could use `signrawtransactionwithvault`
-to sign a transaction with the first key:
+For example, the following descriptor carries the private key for its
+output, as a qprv with a specific derivation path:
 ```
-sh(multi(2,qprv.../84'/9556'/0'/0/0,qpub1...,qpub2...))
+wpkh(qprv.../84'/9556'/0'/0/0)
 ```
-Note how the first key is a qprv private key with a specific derivation path,
-while the other two are public keys.
 
 
 ### Specifying receiving and change descriptors in one descriptor
@@ -241,28 +173,20 @@ indexes. Thus a single tuple of indexes is allowed in each derivation path
 following the extended key. When this descriptor is parsed, multiple descriptors
 will be produced, the first one will use the first index in the tuple for all
 key expressions, the second will use the second index, the third will use the
-third index, and so on..
+third index, and so on.
 
 For example, a descriptor of the form:
 
-    multi(2,qpub.../<0;1;2>/0/*,qpub.../<2;3;4>/*)
+    wpkh(qpub.../<0;1;2>/*)
 
-will expand to the two descriptors
+will expand to the three descriptors
 
-   multi(2,qpub.../0/0/*,qpub.../2/*)
-   multi(2,qpub.../1/0/*,qpub.../3/*)
-   multi(2,qpub.../2/0/*,qpub.../4*)
+    wpkh(qpub.../0/*)
+    wpkh(qpub.../1/*)
+    wpkh(qpub.../2/*)
 
 When this tuple contains only two elements, vault implementations can use the
 first descriptor for receiving addresses and the second descriptor for change addresses.
-
-### Representing existing script sets
-
-In order to easily represent the sets of scripts commonly used by
-existing Quicksilver vaults, a convenience function `combo` is
-provided, which takes as input a public key, and describes a set of P2PK,
-P2PKH, and P2WPKH scripts for that key. In case the key is
-uncompressed, the set only includes P2PK and P2PKH scripts.
 
 ### Checksums
 

@@ -22,8 +22,15 @@ import time
 from .authproxy import JSONRPCException
 from . import coverage
 from .address import create_deterministic_address_shg1_p2wpkh
+from .vault import MINIVAULT_SLHDSA_ADDRESS
 from .p2p import NetworkThread
-from .test_node import TestNode
+from . import blocktools
+from .test_node import (
+    PQ_PAYOUT_KEYS,
+    TestNode,
+    pq_fork_height_from_args,
+    sets_pq_activation,
+)
 from .util import (
     resolve_binary_path,
     MAX_NODES,
@@ -48,6 +55,9 @@ TEST_EXIT_FAILED = 1
 TEST_EXIT_SKIPPED = 77
 
 TMPDIR_PREFIX = "quicksilver_func_test_"
+# F-726: the layout of the pre-mined cache. 2: blocks 76-100 and 176-199 pay the MiniVault's
+# witness v2 address on a post-quantum chain (1 paid node 3's payout key).
+CACHE_LAYOUT = 2
 
 
 class SkipTest(Exception):
@@ -119,7 +129,14 @@ class QuicksilverTestFramework(metaclass=QuicksilverTestMetaClass):
         # Disable ThreadOpenConnections by default, so that adding entries to
         # addrman will not result in automatic connections to them.
         self.disable_autoconnect = True
+        # F-726: the sandbox post-quantum fork and secp256k1 sunset heights every node starts with,
+        # passed as -testactivationheight=pqfork@<fork> and secpsunset@<sunset>. "never" passes
+        # pqfork@never (the fork off). None, the default, passes nothing, so the chain default
+        # holds (fork at 1, sunset at 2). A node whose extra_args set pqfork@ or secpsunset@ itself
+        # is left alone.
+        self.pq_activation = None
         self.set_test_params()
+        self._check_pq_activation()
         assert self.vault_names is None or len(self.vault_names) <= self.num_nodes
         self.rpc_timeout = int(self.rpc_timeout * self.options.timeout_factor) # optionally, increase timeout by a factor
 
@@ -243,10 +260,37 @@ class QuicksilverTestFramework(metaclass=QuicksilverTestMetaClass):
             )
             setattr(self.options, attribute_name, os.getenv(env_variable_name, default=default_filename))
 
+    def _check_pq_activation(self):
+        pq = self.pq_activation
+        if pq is None or pq == "never":
+            return
+        assert isinstance(pq, tuple) and len(pq) == 2 and isinstance(pq[0], int) and (pq[1] is None or isinstance(pq[1], int)), \
+            f"pq_activation must be (fork, sunset), \"never\" or None, not {pq!r}"
+
+    def pq_activation_args(self):
+        """The -testactivationheight arguments self.pq_activation adds to each sandbox node (F-726)."""
+        if self.chain != "sandbox" or self.pq_activation is None:
+            return []
+        if self.pq_activation == "never":
+            return ["-testactivationheight=pqfork@never"]
+        fork, sunset = self.pq_activation
+        args = [f"-testactivationheight=pqfork@{fork}"]
+        if sunset is not None:
+            args.append(f"-testactivationheight=secpsunset@{sunset}")
+        return args
+
+    def harness_pq_fork_height(self):
+        """The post-quantum fork height of this test's chain (None: off): node 0's own pqfork@ if its
+        extra_args set one, else the harness's. blocktools uses it for the default subsidy."""
+        if self.extra_args and self.extra_args[0] and sets_pq_activation(self.extra_args[0]):
+            return pq_fork_height_from_args(self.extra_args[0], self.chain)
+        return pq_fork_height_from_args(self.pq_activation_args(), self.chain)
+
     def setup(self):
         """Call this method to start up the test framework object with options set."""
 
         check_json_precision()
+        blocktools.HARNESS_PQ_FORK_HEIGHT = self.harness_pq_fork_height()
 
         self.options.cachedir = os.path.abspath(self.options.cachedir)
 
@@ -453,7 +497,17 @@ class QuicksilverTestFramework(metaclass=QuicksilverTestMetaClass):
             n = self.nodes[node]
             if vault_name is not None:
                 n.createvault(vault_name=vault_name, load_on_startup=True)
-            n.importprivkey(privkey=n.get_deterministic_priv_key().key, label='coinbase', rescan=True)
+            # F-726: the coinbase key generate() pays. On a chain post-quantum from block 1 the slhdsa
+            # payout key; with the fork off, or at a later height, the legacy key alone. A test with a
+            # later fork mines its own addresses across it, and counts the vault's descriptors as
+            # they were before the fork, so the payout descriptor is not imported there.
+            fork = n.pq_fork_height
+            if fork is None or fork > 1:
+                n.importprivkey(privkey=n.get_deterministic_priv_key().key, label='coinbase', rescan=True)
+            else:
+                res = n.importdescriptors([{'desc': n.get_deterministic_pq_key().descriptor, 'timestamp': 0, 'label': 'coinbase'}])
+                if not res[0]['success']:
+                    raise JSONRPCException(res[0]['error'])
 
     # Only enables vault support when the module is available
     def enable_vault_if_possible(self):
@@ -511,6 +565,7 @@ class QuicksilverTestFramework(metaclass=QuicksilverTestMetaClass):
                 use_valgrind=self.options.valgrind,
                 enable_vault=self.options.enable_vault,
                 v2transport=self.options.v2transport,
+                pq_activation_args=self.pq_activation_args(),
             )
             self.nodes.append(test_node_i)
 
@@ -801,6 +856,19 @@ class QuicksilverTestFramework(metaclass=QuicksilverTestMetaClass):
             rpc_handler.setLevel(logging.DEBUG)
             rpc_logger.addHandler(rpc_handler)
 
+    def _cache_key(self):
+        """The cache directory of this test's post-quantum heights (F-726): chains with other
+        heights differ from block 1, so each gets its own 199-block cache. CACHE_LAYOUT names what
+        the cache pays, so a cache built by an older framework is not reused."""
+        if self.chain != "sandbox" or self.pq_activation is None:
+            key = "pq-chain-default"
+        elif self.pq_activation == "never":
+            key = "pq-never"
+        else:
+            fork, sunset = self.pq_activation
+            key = f"pq-{fork}-{sunset}"
+        return f"{key}-l{CACHE_LAYOUT}"
+
     def _initialize_chain(self):
         """Initialize a pre-mined blockchain for use by the test.
 
@@ -808,17 +876,23 @@ class QuicksilverTestFramework(metaclass=QuicksilverTestMetaClass):
         Afterward, create num_nodes copies from the cache."""
 
         CACHE_NODE_ID = 0  # Use node 0 to create the cache for all other nodes
-        cache_node_dir = get_datadir_path(self.options.cachedir, CACHE_NODE_ID)
+        cache_dir = os.path.join(self.options.cachedir, self._cache_key())
+        cache_node_dir = get_datadir_path(cache_dir, CACHE_NODE_ID)
         assert self.num_nodes <= MAX_NODES
 
         if not os.path.isdir(cache_node_dir):
-            self.log.debug("Creating cache directory {}".format(cache_node_dir))
+            # Build in a private directory and move it into place, so that tests running in
+            # parallel which need the same cache never see a half-built one.
+            os.makedirs(self.options.cachedir, exist_ok=True)
+            build_dir = tempfile.mkdtemp(prefix=self._cache_key() + ".building-", dir=self.options.cachedir)
+            build_node_dir = get_datadir_path(build_dir, CACHE_NODE_ID)
+            self.log.debug("Creating cache directory {}".format(cache_dir))
 
-            initialize_datadir(self.options.cachedir, CACHE_NODE_ID, self.chain, self.disable_autoconnect)
+            initialize_datadir(build_dir, CACHE_NODE_ID, self.chain, self.disable_autoconnect)
             self.nodes.append(
                 TestNode(
                     CACHE_NODE_ID,
-                    cache_node_dir,
+                    build_node_dir,
                     chain=self.chain,
                     extra_conf=["bind=127.0.0.1"],
                     extra_args=['-disablevault'],
@@ -830,6 +904,7 @@ class QuicksilverTestFramework(metaclass=QuicksilverTestMetaClass):
                     coverage_dir=None,
                     cwd=self.options.tmpdir,
                     enable_vault=self.options.enable_vault,
+                    pq_activation_args=self.pq_activation_args(),
                 ))
             self.start_node(CACHE_NODE_ID)
             cache_node = self.nodes[CACHE_NODE_ID]
@@ -846,13 +921,19 @@ class QuicksilverTestFramework(metaclass=QuicksilverTestMetaClass):
             # block in the cache does not age too much (have an old tip age).
             # This is needed so that we are out of IBD when the test starts,
             # see the tip age check in IsInitialBlockDownload().
-            gen_addresses = [k.address for k in TestNode.PRIV_KEYS][:3] + [create_deterministic_address_shg1_p2wpkh()[0]]
-            assert_equal(len(gen_addresses), 4)
+            # F-726: from the post-quantum fork a coinbase may pay only witness v2 (D8), so those
+            # blocks pay the first four slhdsa payout keys; blocks before it pay the legacy keys.
+            # The fourth address is the MiniVault's default one, of the mode it takes on that chain.
+            legacy_addresses = [k.address for k in TestNode.PRIV_KEYS][:3] + [create_deterministic_address_shg1_p2wpkh()[0]]
+            pq_addresses = [k.address for k in PQ_PAYOUT_KEYS][:3] + [MINIVAULT_SLHDSA_ADDRESS]
+            assert_equal(len(legacy_addresses), 4)
             for i in range(8):
+                nblocks = 25 if i != 7 else 24
+                addresses = pq_addresses if cache_node.pq_payout_due(nblocks) else legacy_addresses
                 self.generatetoaddress(
                     cache_node,
-                    nblocks=25 if i != 7 else 24,
-                    address=gen_addresses[i % len(gen_addresses)],
+                    nblocks=nblocks,
+                    address=addresses[i % len(addresses)],
                 )
 
             assert_equal(cache_node.getblockchaininfo()["blocks"], 199)
@@ -862,12 +943,18 @@ class QuicksilverTestFramework(metaclass=QuicksilverTestMetaClass):
             self.nodes = []
 
             def cache_path(*paths):
-                return os.path.join(cache_node_dir, self.chain, *paths)
+                return os.path.join(build_node_dir, self.chain, *paths)
 
             os.rmdir(cache_path('vaults'))  # Remove empty vaults dir
             for entry in os.listdir(cache_path()):
                 if entry not in ['chainstate', 'blocks', 'indexes']:  # Only indexes, chainstate and blocks folders
                     os.remove(cache_path(entry))
+            try:
+                os.rename(build_dir, cache_dir)
+            except OSError:
+                # Another test built the same cache first: use that one.
+                assert os.path.isdir(cache_node_dir), f"cache {cache_dir} could not be moved into place"
+                shutil.rmtree(build_dir)
 
         for i in range(self.num_nodes):
             self.log.debug("Copy cache directory {} to node {}".format(cache_node_dir, i))

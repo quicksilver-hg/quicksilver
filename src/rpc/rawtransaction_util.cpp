@@ -170,7 +170,7 @@ static void TxInErrorToJSON(const CTxIn& txin, UniValue& vErrorsRet, const std::
     vErrorsRet.push_back(std::move(entry));
 }
 
-void ParsePrevouts(const UniValue& prevTxsUnival, FlatSigningProvider* keystore, std::map<COutPoint, Coin>& coins)
+void ParsePrevouts(const UniValue& prevTxsUnival, std::map<COutPoint, Coin>& coins)
 {
     if (!prevTxsUnival.isNull()) {
         const UniValue& prevTxs = prevTxsUnival.get_array();
@@ -184,12 +184,6 @@ void ParsePrevouts(const UniValue& prevTxsUnival, FlatSigningProvider* keystore,
 
             if (prevOut.exists("scriptPubKey")) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Use output_script instead of scriptPubKey");
-            }
-            if (prevOut.exists("redeemScript")) {
-                throw JSONRPCError(RPC_INVALID_PARAMETER, "Use redeem_script instead of redeemScript");
-            }
-            if (prevOut.exists("witnessScript")) {
-                throw JSONRPCError(RPC_INVALID_PARAMETER, "Use witness_script instead of witnessScript");
             }
 
             RPCTypeCheckObj(prevOut,
@@ -227,68 +221,8 @@ void ParsePrevouts(const UniValue& prevTxsUnival, FlatSigningProvider* keystore,
                 newcoin.nHeight = 1;
                 coins[out] = std::move(newcoin);
             }
-
-            // If scripts and private keys were given, add the script needed to
-            // solve this native P2SH or P2WSH output.
-            const bool is_p2sh = scriptPubKey.IsPayToScriptHash();
-            const bool is_p2wsh = scriptPubKey.IsPayToWitnessScriptHash();
-            if (keystore && (is_p2sh || is_p2wsh)) {
-                RPCTypeCheckObj(prevOut,
-                    {
-                        {"redeem_script", UniValueType(UniValue::VSTR)},
-                        {"witness_script", UniValueType(UniValue::VSTR)},
-                    }, true);
-                const UniValue& rs{prevOut.find_value("redeem_script")};
-                const UniValue& ws{prevOut.find_value("witness_script")};
-
-                if (is_p2sh) {
-                    if (rs.isNull()) {
-                        throw JSONRPCError(RPC_INVALID_PARAMETER, "Missing redeem_script");
-                    }
-                    if (!ws.isNull()) {
-                        throw JSONRPCError(RPC_INVALID_PARAMETER, "witness_script is not valid for a P2SH input");
-                    }
-                    const std::vector<unsigned char> script_data{ParseHexV(rs, "redeem_script")};
-                    const CScript script{script_data.begin(), script_data.end()};
-                    int witness_version;
-                    std::vector<unsigned char> witness_program;
-                    if (script.IsWitnessProgram(witness_version, witness_program)) {
-                        throw JSONRPCError(RPC_INVALID_PARAMETER, "P2SH-wrapped witness programs are not supported");
-                    }
-                    const CTxDestination p2sh{ScriptHash(script)};
-                    if (scriptPubKey != GetScriptForDestination(p2sh)) {
-                        throw JSONRPCError(RPC_INVALID_PARAMETER, "redeem_script does not match output_script");
-                    }
-                    keystore->scripts.emplace(CScriptID(script), script);
-                } else if (is_p2wsh) {
-                    if (ws.isNull()) {
-                        throw JSONRPCError(RPC_INVALID_PARAMETER, "Missing witness_script");
-                    }
-                    if (!rs.isNull()) {
-                        throw JSONRPCError(RPC_INVALID_PARAMETER, "redeem_script is not valid for a P2WSH input");
-                    }
-                    const std::vector<unsigned char> script_data{ParseHexV(ws, "witness_script")};
-                    const CScript script{script_data.begin(), script_data.end()};
-                    const CTxDestination p2wsh{WitnessV0ScriptHash(script)};
-                    if (scriptPubKey != GetScriptForDestination(p2wsh)) {
-                        throw JSONRPCError(RPC_INVALID_PARAMETER, "witness_script does not match output_script");
-                    }
-                    keystore->scripts.emplace(CScriptID(script), script);
-                }
-            }
         }
     }
-}
-
-void SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore, const std::map<COutPoint, Coin>& coins, const UniValue& hashType, UniValue& result)
-{
-    int nHashType = ParseSighashString(hashType);
-
-    // Script verification errors
-    std::map<int, bilingual_str> input_errors;
-
-    bool complete = SignTransaction(mtx, keystore, coins, nHashType, input_errors);
-    SignTransactionResultToJSON(mtx, complete, coins, input_errors, result);
 }
 
 void SignTransactionResultToJSON(CMutableTransaction& mtx, bool complete, const std::map<COutPoint, Coin>& coins, const std::map<int, bilingual_str>& input_errors, UniValue& result)

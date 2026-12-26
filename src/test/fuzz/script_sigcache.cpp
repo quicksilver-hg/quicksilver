@@ -41,10 +41,10 @@ FUZZ_TARGET(script_sigcache, .init = initialize_script_sigcache)
     PrecomputedTransactionData tx_data;
     CachingTransactionSignatureChecker caching_transaction_signature_checker{mutable_transaction ? &tx : nullptr, n_in, amount, store, signature_cache, tx_data};
     if (fuzzed_data_provider.ConsumeBool()) {
-        const auto random_bytes = fuzzed_data_provider.ConsumeBytes<unsigned char>(64);
-        const XOnlyPubKey pub_key(ConsumeUInt256(fuzzed_data_provider));
-        if (random_bytes.size() == 64) {
-            (void)caching_transaction_signature_checker.VerifySchnorrSignature(random_bytes, pub_key, ConsumeUInt256(fuzzed_data_provider));
+        const auto random_bytes = fuzzed_data_provider.ConsumeBytes<unsigned char>(SLHDSA_SIGNATURE_SIZE);
+        const uint256 pub_key{ConsumeUInt256(fuzzed_data_provider)};
+        if (random_bytes.size() == SLHDSA_SIGNATURE_SIZE) {
+            (void)caching_transaction_signature_checker.VerifySLHDSASignature(random_bytes, pub_key, ConsumeUInt256(fuzzed_data_provider));
         }
     } else {
         const auto random_bytes = ConsumeRandomLengthByteVector(fuzzed_data_provider);

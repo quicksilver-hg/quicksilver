@@ -295,9 +295,6 @@ the public descriptor, nothing else. A is never derived from the vault's seed or
 any vault descriptor, because the agent holds it: nothing the agent holds lets it
 reach the vault's own keys.
 
-Witness version 2 outputs are non-standard before the post-quantum fork, so the vault
-refuses to create an allotment before the fork height.
-
 The user funds the allotment, sets a funding limit and an optional daily limit,
 and can take unspent funds back to the vault at any time without the agent: a
 coin-control send of the allotment's outputs, which the vault signs with its copy
@@ -333,14 +330,11 @@ reclaim send above. A spend the agent has already relayed may confirm first.
 ### Allotments made for the co-sign flow
 
 From 0.1.2 until 1.0 an allotment was a taproot output, `tr(V,multi_a(2,A,C))`,
-and every agent spend needed the vault's co-signature. That flow is gone. A vault that holds
-such an allotment still loads it, and its descriptor and keys are ordinary vault
-keys. The Agents page marks the allotment's row as made for the co-sign flow and
-offers no funding, bundle or receipts for it; the vault refuses to export its bundle,
-and the agent refuses a co-sign bundle. Take its coins back with a coin-control send:
-open coin control, unlock its outputs if they are locked, and send them to an address
-of this vault. Create a new allotment if the agent should keep
-working.
+and every agent spend needed the vault's co-signature. That flow is gone, and this
+build has no `tr()` descriptor (F-726). A vault that holds such an allotment drops it
+when it loads: the allotment record, whose funding descriptor is not `slh()`, and its
+`tr()` descriptor, each with one line in the vault log. The agent refuses a co-sign
+bundle. Create a new allotment if the agent should keep working.
 
 ### Bundles exported before 0.1.2
 

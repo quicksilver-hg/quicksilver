@@ -17,7 +17,7 @@ try:
 except ImportError:
     pass
 
-from test_framework.address import ADDRESS_SHG1_UNSPENDABLE
+from test_framework.address import ADDRESS_SHG1_V2_UNSPENDABLE
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.util import (
     assert_equal,
@@ -113,7 +113,7 @@ class ValidationTracepointTest(QuicksilverTestFramework):
         generatetoaddress_duration = dict()
         for _ in range(BLOCKS_EXPECTED):
             start = time.time()
-            hash = self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_UNSPENDABLE)[0]
+            hash = self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_V2_UNSPENDABLE)[0]
             generatetoaddress_duration[hash] = (time.time() - start) * 1e9  # in nanoseconds
             expected_blocks[hash] = self.nodes[0].getblock(hash, 2)
 

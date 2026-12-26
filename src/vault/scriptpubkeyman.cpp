@@ -82,7 +82,6 @@ util::Result<CTxDestination> DescriptorScriptPubKeyMan::GetNewDestination(const 
 util::Result<CTxDestination> DescriptorScriptPubKeyMan::GetNewDestinationWithDB(VaultBatch& batch, const OutputType type)
 {
     AssertLockHeld(cs_desc_man);
-    assert(m_vault_descriptor.descriptor->IsSingleType()); // This is a combo descriptor which should not be an active descriptor
     std::optional<OutputType> desc_addr_type = m_vault_descriptor.descriptor->GetOutputType();
     assert(desc_addr_type);
     if (type != *desc_addr_type) {
@@ -329,7 +328,6 @@ int64_t DescriptorScriptPubKeyMan::KeypoolTarget() const
 {
     AssertLockHeld(cs_desc_man);
     if (m_vault_descriptor.descriptor && m_vault_descriptor.descriptor->GetOutputType() == OutputType::SLHDSA) {
-        if (!m_storage.IsPQActive()) return 0;
         return std::min(m_keypool_size, SLHDSA_KEYPOOL_SIZE);
     }
     return m_keypool_size;
@@ -349,11 +347,7 @@ bool DescriptorScriptPubKeyMan::TopUpWithDB(VaultBatch& batch, unsigned int size
     LOCK(cs_desc_man);
     std::set<CScript> new_spks;
     unsigned int target_size;
-    // F-724: before the post-quantum fork an slh() descriptor derives no key, even when a refill size
-    // is asked for: nothing can be paid to it yet, and each key costs about 94 ms.
-    const bool slhdsa_before_fork{m_vault_descriptor.descriptor && m_vault_descriptor.descriptor->GetOutputType() == OutputType::SLHDSA &&
-                                  !m_storage.IsPQActive()};
-    if (size > 0 && !slhdsa_before_fork) {
+    if (size > 0) {
         target_size = size;
     } else {
         target_size = KeypoolTarget();
@@ -361,6 +355,14 @@ bool DescriptorScriptPubKeyMan::TopUpWithDB(VaultBatch& batch, unsigned int size
 
     // Calculate the new range_end
     int32_t new_range_end = std::max(m_vault_descriptor.next_index + (int32_t)target_size, m_vault_descriptor.range_end);
+
+    // F-734: an slh() range held without its private key (restored from a vault archive) has no
+    // public derivation, so it holds the indices whose derived keys it was given and grows no further.
+    if (m_vault_descriptor.descriptor && m_vault_descriptor.descriptor->IsRange() &&
+        m_vault_descriptor.descriptor->GetOutputType() == OutputType::SLHDSA &&
+        m_map_keys.empty() && m_map_crypted_keys.empty() && m_map_slh_keys.empty() && m_map_crypted_slh_keys.empty()) {
+        new_range_end = m_vault_descriptor.range_end;
+    }
 
     // If the descriptor is not ranged, we actually just want to fill the first cache item
     if (!m_vault_descriptor.descriptor->IsRange()) {
@@ -558,11 +560,10 @@ bool DescriptorScriptPubKeyMan::IsHDEnabled() const
 
 bool DescriptorScriptPubKeyMan::CanGetAddresses(bool internal) const
 {
-    // We can only give out addresses from descriptors that are single type (not combo), ranged,
+    // We can only give out addresses from descriptors that are ranged,
     // and either have cached keys or can generate more keys (ignoring encryption)
     LOCK(cs_desc_man);
-    return m_vault_descriptor.descriptor->IsSingleType() &&
-           m_vault_descriptor.descriptor->IsRange() &&
+    return m_vault_descriptor.descriptor->IsRange() &&
            (HavePrivateKeys() || m_vault_descriptor.next_index < m_vault_descriptor.range_end);
 }
 
@@ -597,25 +598,6 @@ std::unique_ptr<FlatSigningProvider> DescriptorScriptPubKeyMan::GetSigningProvid
     int32_t index = it->second;
 
     return GetSigningProvider(index, include_private);
-}
-
-std::unique_ptr<FlatSigningProvider> DescriptorScriptPubKeyMan::GetSigningProvider(const CPubKey& pubkey) const
-{
-    LOCK(cs_desc_man);
-
-    // Find index of the pubkey
-    auto it = m_map_pubkeys.find(pubkey);
-    if (it == m_map_pubkeys.end()) {
-        return nullptr;
-    }
-    int32_t index = it->second;
-
-    // Always try to get the signing provider with private keys. This function should only be called during signing anyways
-    std::unique_ptr<FlatSigningProvider> out = GetSigningProvider(index, true);
-    if (!out || !out->HaveKey(pubkey.GetID())) {
-        return nullptr;
-    }
-    return out;
 }
 
 std::unique_ptr<FlatSigningProvider> DescriptorScriptPubKeyMan::GetPrivateSigningProvider(const CScript& script) const
@@ -676,25 +658,7 @@ bool DescriptorScriptPubKeyMan::SignTransaction(CMutableTransaction& tx, const s
     return ::SignTransaction(tx, keys.get(), coins, sighash, input_errors);
 }
 
-SigningResult DescriptorScriptPubKeyMan::SignMessage(const std::string& message, const PKHash& pkhash, std::string& str_sig) const
-{
-    std::unique_ptr<FlatSigningProvider> keys = GetSigningProvider(GetScriptForDestination(pkhash), true);
-    if (!keys) {
-        return SigningResult::PRIVATE_KEY_NOT_AVAILABLE;
-    }
-
-    CKey key;
-    if (!keys->GetKey(ToKeyID(pkhash), key)) {
-        return SigningResult::PRIVATE_KEY_NOT_AVAILABLE;
-    }
-
-    if (!MessageSign(key, message, str_sig)) {
-        return SigningResult::SIGNING_FAILED;
-    }
-    return SigningResult::OK;
-}
-
-std::optional<PSQTError> DescriptorScriptPubKeyMan::FillPSQT(PartiallySignedQuicksilverTransaction& psqtx, const PrecomputedTransactionData& txdata, int sighash_type, bool sign, bool bip32derivs, int* n_signed, bool finalize) const
+std::optional<PSQTError> DescriptorScriptPubKeyMan::FillPSQT(PartiallySignedQuicksilverTransaction& psqtx, const PrecomputedTransactionData& txdata, int sighash_type, bool sign, int* n_signed, bool finalize) const
 {
     if (n_signed) {
         *n_signed = 0;
@@ -730,46 +694,9 @@ std::optional<PSQTError> DescriptorScriptPubKeyMan::FillPSQT(PartiallySignedQuic
         std::unique_ptr<FlatSigningProvider> script_keys = GetSigningProvider(script, /*include_private=*/sign);
         if (script_keys) {
             keys->Merge(std::move(*script_keys));
-        } else {
-            // Maybe there are pubkeys listed that we can sign for
-            std::vector<CPubKey> pubkeys;
-            pubkeys.reserve(input.hd_keypaths.size() + 2);
-
-            // ECDSA Pubkeys
-            for (const auto& [pk, _] : input.hd_keypaths) {
-                pubkeys.push_back(pk);
-            }
-
-            // Taproot output pubkey
-            std::vector<std::vector<unsigned char>> sols;
-            if (Solver(script, sols) == TxoutType::WITNESS_V1_TAPROOT) {
-                sols[0].insert(sols[0].begin(), 0x02);
-                pubkeys.emplace_back(sols[0]);
-                sols[0][0] = 0x03;
-                pubkeys.emplace_back(sols[0]);
-            }
-
-            // Taproot pubkeys
-            for (const auto& pk_pair : input.m_tap_bip32_paths) {
-                const XOnlyPubKey& pubkey = pk_pair.first;
-                for (unsigned char prefix : {0x02, 0x03}) {
-                    unsigned char b[33] = {prefix};
-                    std::copy(pubkey.begin(), pubkey.end(), b + 1);
-                    CPubKey fullpubkey;
-                    fullpubkey.Set(b, b + 33);
-                    pubkeys.push_back(fullpubkey);
-                }
-            }
-
-            for (const auto& pubkey : pubkeys) {
-                std::unique_ptr<FlatSigningProvider> pk_keys = GetSigningProvider(pubkey);
-                if (pk_keys) {
-                    keys->Merge(std::move(*pk_keys));
-                }
-            }
         }
 
-        SignPSQTInput(HidingSigningProvider(keys.get(), /*hide_secret=*/!sign, /*hide_origin=*/!bip32derivs), psqtx, i, &txdata, sighash_type, nullptr, finalize);
+        SignPSQTInput(HidingSigningProvider(keys.get(), /*hide_secret=*/!sign, /*hide_origin=*/false), psqtx, i, &txdata, sighash_type, nullptr, finalize);
 
         bool signed_one = PSQTInputSigned(input);
         if (n_signed && (signed_one || !sign)) {
@@ -778,15 +705,6 @@ std::optional<PSQTError> DescriptorScriptPubKeyMan::FillPSQT(PartiallySignedQuic
             // circumstances it could have false positives.
             (*n_signed)++;
         }
-    }
-
-    // Fill in the bip32 keypaths and redeemscripts for the outputs so that hardware vaults can identify change
-    for (unsigned int i = 0; i < psqtx.tx->vout.size(); ++i) {
-        std::unique_ptr<SigningProvider> keys = GetSolvingProvider(psqtx.tx->vout.at(i).scriptPubKey);
-        if (!keys) {
-            continue;
-        }
-        UpdatePSQTOutput(HidingSigningProvider(keys.get(), /*hide_secret=*/true, /*hide_origin=*/!bip32derivs), psqtx, i);
     }
 
     return {};

@@ -1,3 +1,15 @@
+quicksilver (1.1.0-1) unstable; urgency=low
+
+  * Quicksilver 1.1.0: the vault makes, pays and spends only slhdsa addresses,
+    and at every height a transaction may spend only P2PKH, P2WPKH and
+    witness v2 outputs. Taproot, P2SH, P2WSH, multisig, CLTV/CSV, version-bits
+    signalling, package relay and `submitpackage` are removed. Fixes restoring
+    a vault archive without its keys, avoid-reuse transfers from an address
+    with many coins, and `analyzepsqt`. Ubuntu 22.04, Ubuntu 24.04 and
+    Windows x64, from public tag v1.1.0.
+
+ -- The Quicksilver developers <quicksilver.maintainers@gmail.com>  Fri, 25 Dec 2026 00:00:00 +0000
+
 quicksilver (1.0.0-1) unstable; urgency=low
 
   * Quicksilver 1.0: post-quantum slhdsa addresses (SLH-DSA-SHA2-128s) from

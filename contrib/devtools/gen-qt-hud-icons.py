@@ -276,18 +276,6 @@ HUD_ICONS = (
         include_mercury=False,
     ),
     HudIcon(
-        name="editcopy",
-        output_png="editcopy.png",
-        mercury_scale=0,
-        mercury_center_x=0,
-        mercury_center_y=0,
-        extras=(
-            '    <path d="M 46 32 V 26 Q 46 14 58 14 H 98 Q 110 14 110 26 V 70 Q 110 82 98 82 H 92"/>',
-            '    <rect x="18" y="40" width="64" height="74" rx="12"/>',
-        ),
-        include_mercury=False,
-    ),
-    HudIcon(
         name="editpaste",
         output_png="editpaste.png",
         mercury_scale=0,

@@ -4,6 +4,7 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Test fastprune mode."""
+from test_framework.address import ADDRESS_SHG1_V2_UNSPENDABLE_DESCRIPTOR
 from test_framework.script import CScript, OP_RETURN
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.util import (
@@ -21,9 +22,10 @@ class FeatureFastpruneTest(QuicksilverTestFramework):
         self.log.info("ensure that large blocks don't crash or freeze in -fastprune")
         vault = MiniVault(self.nodes[0])
         # A 64 KiB OP_RETURN output makes the large block. (It was a Taproot annex; the MiniVault
-        # coins are P2WPKH now, F-677.)
+        # coins are witness v2 now, F-726.) The coinbase pays the unspendable witness v2 address
+        # (it paid a bare OP_TRUE script): from block 1 outputs are witness v2 or OP_RETURN only.
         tx = vault.create_to(scriptPubKey=CScript([OP_RETURN, b"\xff" * 0x10000]), amount=0)
-        self.generateblock(self.nodes[0], output="raw(55)", transactions=[tx["hex"]])
+        self.generateblock(self.nodes[0], output=ADDRESS_SHG1_V2_UNSPENDABLE_DESCRIPTOR, transactions=[tx["hex"]])
         assert_equal(self.nodes[0].getblockcount(), 201)
 
 

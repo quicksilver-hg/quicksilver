@@ -9,7 +9,6 @@ import json
 import os
 
 from test_framework.messages import (
-    sha256,
     tx_from_hex,
 )
 from test_framework.test_framework import QuicksilverTestFramework
@@ -76,18 +75,15 @@ class DecodeScriptTest(QuicksilverTestFramework):
         # <pubkey> OP_CHECKSIG
         rpc_result = self.nodes[0].decodescript(push_public_key + 'ac')
         assert_equal(public_key + ' OP_CHECKSIG', rpc_result['asm'])
-        assert_equal('pubkey', rpc_result['type'])
-        # P2PK is translated to P2WPKH
-        assert_equal('0 ' + public_key_hash, rpc_result['witness']['asm'])
+        assert_equal('nonstandard', rpc_result['type'])  # F-726: the solver knows only P2PKH, P2WPKH, v2 and OP_RETURN
+        assert 'witness' not in rpc_result and 'p2sh' not in rpc_result  # F-726: no P2SH/P2WSH wrapping
 
         self.log.info("- P2PKH")
         # OP_DUP OP_HASH160 <PubKeyHash> OP_EQUALVERIFY OP_CHECKSIG
         rpc_result = self.nodes[0].decodescript('76a9' + push_public_key_hash + '88ac')
         assert_equal('pubkeyhash', rpc_result['type'])
         assert_equal('OP_DUP OP_HASH160 ' + public_key_hash + ' OP_EQUALVERIFY OP_CHECKSIG', rpc_result['asm'])
-        # P2PKH is translated to P2WPKH
-        assert_equal('witness_v0_keyhash', rpc_result['witness']['type'])
-        assert_equal('0 ' + public_key_hash, rpc_result['witness']['asm'])
+        assert 'witness' not in rpc_result and 'p2sh' not in rpc_result  # F-726: no P2SH/P2WSH wrapping
 
         self.log.info("- multisig")
         # <m> <A pubkey> <B pubkey> <C pubkey> <n> OP_CHECKMULTISIG
@@ -95,22 +91,19 @@ class DecodeScriptTest(QuicksilverTestFramework):
         # for our purposes here it does not matter that they are the same even though it is unrealistic.
         multisig_script = '52' + push_public_key + push_public_key + push_public_key + '53ae'
         rpc_result = self.nodes[0].decodescript(multisig_script)
-        assert_equal('multisig', rpc_result['type'])
+        assert_equal('nonstandard', rpc_result['type'])  # F-726
         assert_equal('2 ' + public_key + ' ' + public_key + ' ' + public_key +  ' 3 OP_CHECKMULTISIG', rpc_result['asm'])
-        # multisig in P2WSH
-        multisig_script_hash = sha256(bytes.fromhex(multisig_script)).hex()
-        assert_equal('witness_v0_scripthash', rpc_result['witness']['type'])
-        assert_equal('0 ' + multisig_script_hash, rpc_result['witness']['asm'])
+        assert 'witness' not in rpc_result and 'p2sh' not in rpc_result  # F-726: no P2SH/P2WSH wrapping
 
         self.log.info ("- P2SH")
         # OP_HASH160 <Hash160(redeemScript)> OP_EQUAL.
         # push_public_key_hash here should actually be the hash of a redeem script.
         # but this works the same for purposes of this test.
         rpc_result = self.nodes[0].decodescript('a9' + push_public_key_hash + '87')
-        assert_equal('scripthash', rpc_result['type'])
+        assert_equal('nonstandard', rpc_result['type'])  # F-726
         assert_equal('OP_HASH160 ' + public_key_hash + ' OP_EQUAL', rpc_result['asm'])
-        # P2SH does not work in witness scripts. decodescript should not return a result for it.
-        assert 'witness' not in rpc_result
+        assert 'witness' not in rpc_result and 'p2sh' not in rpc_result  # F-726: no P2SH/P2WSH wrapping
+        assert 'address' not in rpc_result  # F-726: P2SH has no address
 
         self.log.info("- null data")
         # use a signature look-alike here to make sure that we do not decode random data as a signature.
@@ -140,14 +133,12 @@ class DecodeScriptTest(QuicksilverTestFramework):
         rpc_result = self.nodes[0].decodescript(cltv_script)
         assert_equal('nonstandard', rpc_result['type'])
         assert_equal('OP_IF ' + public_key + ' OP_CHECKSIGVERIFY OP_ELSE 500000 OP_CHECKLOCKTIMEVERIFY OP_DROP OP_ENDIF ' + public_key + ' OP_CHECKSIG', rpc_result['asm'])
-        # CLTV script in P2WSH
-        cltv_script_hash = sha256(bytes.fromhex(cltv_script)).hex()
-        assert_equal('0 ' + cltv_script_hash, rpc_result['witness']['asm'])
+        assert 'witness' not in rpc_result and 'p2sh' not in rpc_result  # F-726: no P2SH/P2WSH wrapping
 
         self.log.info("- P2PK with uncompressed pubkey")
         # <pubkey> OP_CHECKSIG
         rpc_result = self.nodes[0].decodescript(push_uncompressed_public_key + 'ac')
-        assert_equal('pubkey', rpc_result['type'])
+        assert_equal('nonstandard', rpc_result['type'])  # F-726
         assert_equal(uncompressed_public_key + ' OP_CHECKSIG', rpc_result['asm'])
         # uncompressed pubkeys are invalid for checksigs in witness scripts.
         # decodescript should not return a P2WPKH equivalent.
@@ -159,7 +150,7 @@ class DecodeScriptTest(QuicksilverTestFramework):
         # the purpose of this test is to check that a witness script is not returned for bare multisig scripts
         # with an uncompressed pubkey in them.
         rpc_result = self.nodes[0].decodescript('52' + push_public_key + push_uncompressed_public_key +'52ae')
-        assert_equal('multisig', rpc_result['type'])
+        assert_equal('nonstandard', rpc_result['type'])  # F-726
         assert_equal('2 ' + public_key + ' ' + uncompressed_public_key + ' 2 OP_CHECKMULTISIG', rpc_result['asm'])
         # uncompressed pubkeys are invalid for checksigs in witness scripts.
         # decodescript should not return a P2WPKH equivalent.
@@ -170,7 +161,6 @@ class DecodeScriptTest(QuicksilverTestFramework):
         rpc_result = self.nodes[0].decodescript('00' + push_public_key_hash)
         assert_equal('witness_v0_keyhash', rpc_result['type'])
         assert_equal('0 ' + public_key_hash, rpc_result['asm'])
-        # Witness programs cannot be wrapped.
         assert 'p2sh' not in rpc_result
         assert 'witness' not in rpc_result
 
@@ -179,29 +169,30 @@ class DecodeScriptTest(QuicksilverTestFramework):
         # even though this hash is of a P2PK script which is better used as bare P2WPKH, it should not matter
         # for the purpose of this test.
         rpc_result = self.nodes[0].decodescript('0020' + p2wsh_p2pk_script_hash)
-        assert_equal('witness_v0_scripthash', rpc_result['type'])
+        assert_equal('nonstandard', rpc_result['type'])  # F-726
         assert_equal('0 ' + p2wsh_p2pk_script_hash, rpc_result['asm'])
-        # Witness programs cannot be wrapped.
         assert 'p2sh' not in rpc_result
         assert 'witness' not in rpc_result
+        assert 'address' not in rpc_result  # F-726: P2WSH has no address
 
         self.log.info("- P2TR")
         # 1 <x-only pubkey>
         xonly_public_key = '01'*32  # first ever P2TR output on mainnet
         rpc_result = self.nodes[0].decodescript('5120' + xonly_public_key)
-        assert_equal('witness_v1_taproot', rpc_result['type'])
+        assert_equal('nonstandard', rpc_result['type'])  # F-726
         assert_equal('1 ' + xonly_public_key, rpc_result['asm'])
         assert 'witness' not in rpc_result
+        assert 'address' not in rpc_result  # F-726: P2TR has no address
 
         self.log.info("- OP_1 <4e73>, once pay-to-anchor: an unknown witness program (F-677)")
         # 1 <4e73>
         witprog_hex = '4e73'
         rpc_result = self.nodes[0].decodescript('5102' + witprog_hex)
-        assert_equal('witness_unknown', rpc_result['type'])
+        assert_equal('nonstandard', rpc_result['type'])  # F-726
         # in the disassembly, the witness program is shown as single decimal due to its small size
         witprog_as_decimal = int.from_bytes(bytes.fromhex(witprog_hex), 'little')
         assert_equal(f'1 {witprog_as_decimal}', rpc_result['asm'])
-        assert_equal('shg1pfeesctsvuq', rpc_result['address'])
+        assert 'address' not in rpc_result  # F-726: an unknown witness version has no address
 
     def decoderawtransaction_asm_sighashtype(self):
         """Test decoding scripts via RPC command "decoderawtransaction".
@@ -279,18 +270,6 @@ class DecodeScriptTest(QuicksilverTestFramework):
             rpc_result = self.nodes[0].decodescript(script)
             assert_equal(result, rpc_result)
 
-    def decodescript_miniscript(self):
-        """Check that a Miniscript is decoded when possible under P2WSH context."""
-        # Miniscript-compatible offered HTLC
-        res = self.nodes[0].decodescript("82012088a914ffffffffffffffffffffffffffffffffffffffff88210250929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0ad51b2")
-        assert res["witness"]["desc"] == "wsh(and_v(and_v(v:hash160(ffffffffffffffffffffffffffffffffffffffff),v:pk(0250929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0)),older(1)))#gm8xz4fl"
-        # Miniscript-incompatible offered HTLC
-        res = self.nodes[0].decodescript("82012088a914ffffffffffffffffffffffffffffffffffffffff882102ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffacb2")
-        assert res["witness"]["desc"] == "addr(shg1q73qyfypp47hvgnkjqnav0j3k2lq3v76wg22dk8tmwuz5sfgv66xsf5ug4k)#nuxcetu6"
-        # Miniscript-compatible multisig bigger than 520 byte P2SH limit.
-        res = self.nodes[0].decodescript("5b21020e0338c96a8870479f2396c373cc7696ba124e8635d41b0ea581112b678172612102675333a4e4b8fb51d9d4e22fa5a8eaced3fdac8a8cbf9be8c030f75712e6af992102896807d54bc55c24981f24a453c60ad3e8993d693732288068a23df3d9f50d4821029e51a5ef5db3137051de8323b001749932f2ff0d34c82e96a2c2461de96ae56c2102a4e1a9638d46923272c266631d94d36bdb03a64ee0e14c7518e49d2f29bc401021031c41fdbcebe17bec8d49816e00ca1b5ac34766b91c9f2ac37d39c63e5e008afb2103079e252e85abffd3c401a69b087e590a9b86f33f574f08129ccbd3521ecf516b2103111cf405b627e22135b3b3733a4a34aa5723fb0f58379a16d32861bf576b0ec2210318f331b3e5d38156da6633b31929c5b220349859cc9ca3d33fb4e68aa08401742103230dae6b4ac93480aeab26d000841298e3b8f6157028e47b0897c1e025165de121035abff4281ff00660f99ab27bb53e6b33689c2cd8dcd364bc3c90ca5aea0d71a62103bd45cddfacf2083b14310ae4a84e25de61e451637346325222747b157446614c2103cc297026b06c71cbfa52089149157b5ff23de027ac5ab781800a578192d175462103d3bde5d63bdb3a6379b461be64dad45eabff42f758543a9645afd42f6d4248282103ed1e8d5109c9ed66f7941bc53cc71137baa76d50d274bda8d5e8ffbd6e61fe9a5fae736402c00fb269522103aab896d53a8e7d6433137bbba940f9c521e085dd07e60994579b64a6d992cf79210291b7d0b1b692f8f524516ed950872e5da10fb1b808b5a526dedc6fed1cf29807210386aa9372fbab374593466bc5451dc59954e90787f08060964d95c87ef34ca5bb53ae68")
-        assert_equal(res["witness"]["desc"], "wsh(or_d(multi(11,020e0338c96a8870479f2396c373cc7696ba124e8635d41b0ea581112b67817261,02675333a4e4b8fb51d9d4e22fa5a8eaced3fdac8a8cbf9be8c030f75712e6af99,02896807d54bc55c24981f24a453c60ad3e8993d693732288068a23df3d9f50d48,029e51a5ef5db3137051de8323b001749932f2ff0d34c82e96a2c2461de96ae56c,02a4e1a9638d46923272c266631d94d36bdb03a64ee0e14c7518e49d2f29bc4010,031c41fdbcebe17bec8d49816e00ca1b5ac34766b91c9f2ac37d39c63e5e008afb,03079e252e85abffd3c401a69b087e590a9b86f33f574f08129ccbd3521ecf516b,03111cf405b627e22135b3b3733a4a34aa5723fb0f58379a16d32861bf576b0ec2,0318f331b3e5d38156da6633b31929c5b220349859cc9ca3d33fb4e68aa0840174,03230dae6b4ac93480aeab26d000841298e3b8f6157028e47b0897c1e025165de1,035abff4281ff00660f99ab27bb53e6b33689c2cd8dcd364bc3c90ca5aea0d71a6,03bd45cddfacf2083b14310ae4a84e25de61e451637346325222747b157446614c,03cc297026b06c71cbfa52089149157b5ff23de027ac5ab781800a578192d17546,03d3bde5d63bdb3a6379b461be64dad45eabff42f758543a9645afd42f6d424828,03ed1e8d5109c9ed66f7941bc53cc71137baa76d50d274bda8d5e8ffbd6e61fe9a),and_v(v:older(4032),multi(2,03aab896d53a8e7d6433137bbba940f9c521e085dd07e60994579b64a6d992cf79,0291b7d0b1b692f8f524516ed950872e5da10fb1b808b5a526dedc6fed1cf29807,0386aa9372fbab374593466bc5451dc59954e90787f08060964d95c87ef34ca5bb))))#7jwwklk4")
-
     def run_test(self):
         self.log.info("Test decoding of standard input scripts [scriptSig]")
         self.decodescript_script_sig()
@@ -300,8 +279,6 @@ class DecodeScriptTest(QuicksilverTestFramework):
         self.decoderawtransaction_asm_sighashtype()
         self.log.info("Data-driven tests")
         self.decodescript_datadriven_tests()
-        self.log.info("Miniscript descriptor decoding")
-        self.decodescript_miniscript()
 
 if __name__ == '__main__':
     DecodeScriptTest(__file__).main()

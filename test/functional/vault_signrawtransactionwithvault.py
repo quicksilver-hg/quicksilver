@@ -8,30 +8,12 @@
 from test_framework.blocktools import (
     COINBASE_MATURITY,
 )
-from test_framework.address import (
-    script_to_p2wsh,
-)
+from test_framework.messages import tx_from_hex
 from test_framework.test_framework import QuicksilverTestFramework
-from test_framework.txpow import prove_raw_tx_pow
+from test_framework.txpow import prove_then_sign
 from test_framework.util import (
     assert_equal,
     assert_raises_rpc_error,
-)
-from test_framework.messages import (
-    CTxInWitness,
-    tx_from_hex,
-)
-from test_framework.script import (
-    CScript,
-    OP_CHECKLOCKTIMEVERIFY,
-    OP_CHECKSEQUENCEVERIFY,
-    OP_DROP,
-    OP_TRUE,
-)
-
-from decimal import (
-    Decimal,
-    getcontext,
 )
 
 
@@ -71,10 +53,12 @@ class SignRawTransactionWithVaultTest(QuicksilverTestFramework):
         5) Script verification errors have certain properties ("txid", "vout", "input_script", "sequence", "error")
         6) The verification errors refer to the invalid (vin 1) and missing input (vin 2)"""
         self.log.info("Test script verification errors")
-        privKeys = ['SGdoqVDjnPEZYHDNzbjMVDm4hY2V4pAVzFjZwqiCbAATquHRDKAH']
+        # vin 0 is an OP_TRUE output, valid with an empty input script. It was a P2PKH signed by
+        # signrawtransactionwithkey, which is gone (F-726). A vault-signed witness v2 input can't
+        # stand in: its signature hash covers every spent output, and vin 2's is missing.
 
         inputs = [
-            # Valid pay-to-pubkey script
+            # Valid script
             {'txid': '9b907ef1e3c26fc71fe4a4b3580bc75264112f95050014157059c736f0202e71', 'vout': 0},
             # Invalid script
             {'txid': '5b8673686910442c644b1f4993d8f7753c7c8fcb5c87ee40d56eaeef25204547', 'vout': 7},
@@ -83,9 +67,9 @@ class SignRawTransactionWithVaultTest(QuicksilverTestFramework):
         ]
 
         scripts = [
-            # Valid pay-to-pubkey script
+            # Valid script
             {'txid': '9b907ef1e3c26fc71fe4a4b3580bc75264112f95050014157059c736f0202e71', 'vout': 0,
-             'output_script': '76a91460baa0f494b38ce3c940dea67f3804dc52d1fb9488ac'},
+             'output_script': '51'},
             # Invalid script
             {'txid': '5b8673686910442c644b1f4993d8f7753c7c8fcb5c87ee40d56eaeef25204547', 'vout': 7,
              'output_script': 'badbadbadbad'}
@@ -104,7 +88,7 @@ class SignRawTransactionWithVaultTest(QuicksilverTestFramework):
         # Make sure decoderawtransaction throws if there is extra data
         assert_raises_rpc_error(-22, "TX decode failed", self.nodes[0].decoderawtransaction, rawTx + "00")
 
-        rawTxSigned = self.nodes[0].signrawtransactionwithkey(rawTx, privKeys, scripts)
+        rawTxSigned = self.nodes[0].signrawtransactionwithvault(rawTx, scripts)
 
         # 3) The transaction has no complete set of signatures
         assert not rawTxSigned['complete']
@@ -156,7 +140,7 @@ class SignRawTransactionWithVaultTest(QuicksilverTestFramework):
         self.log.info("Test signing a fully signed transaction does nothing")
         self.nodes[0].vaultpassphrase("password", 9999)
         self.generate(self.nodes[0], COINBASE_MATURITY + 1)
-        rawtx = self.nodes[0].createrawtransaction([], [{self.nodes[0].getnewaddress(): 10}])
+        rawtx = self.nodes[0].createrawtransaction([], [{self.nodes[0].getnewaddress(): 1}])  # Curve I: a coinbase is at most 5 Hg
         fundedtx = self.nodes[0].fundrawtransaction(rawtx)
         signedtx = self.nodes[0].signrawtransactionwithvault(fundedtx["hex"])
         assert_equal(signedtx["complete"], True)
@@ -165,98 +149,15 @@ class SignRawTransactionWithVaultTest(QuicksilverTestFramework):
         assert_equal(signedtx["hex"], signedtx2["hex"])
         self.nodes[0].vaultlock()
 
-    def OP_1NEGATE_test(self):
-        self.log.info("Test OP_1NEGATE (0x4f) satisfies BIP62 minimal push standardness rule")
-        hex_str = (
-            "0200000001FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
-            "FFFFFFFF00000000044F024F9CFDFFFFFF01F0B9F5050000000023210277777777"
-            "77777777777777777777777777777777777777777777777777777777AC66030000"
-        ) + TX_POW_TAIL
-        prev_txs = [
-            {
-                "txid": "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
-                "vout": 0,
-                "output_script": "A914AE44AB6E9AA0B71F1CD2B453B69340E9BFBAEF6087",
-                "redeem_script": "4F9C",
-                "amount": 1,
-            }
-        ]
-        txn = self.nodes[0].signrawtransactionwithvault(hex_str, prev_txs)
-        assert txn["complete"]
-
-    def test_signing_with_csv(self):
-        self.log.info("Test signing a transaction containing a fully signed CSV input")
-        self.nodes[0].vaultpassphrase("password", 9999)
-        getcontext().prec = 16
-
-        # Make sure CSV is active
-        assert self.nodes[0].getdeploymentinfo()['deployments']['csv']['active']
-
-        # Create a P2WSH script with CSV
-        script = CScript([1, OP_CHECKSEQUENCEVERIFY, OP_DROP])
-        address = script_to_p2wsh(script)
-
-        # Fund that address and make the spend
-        utxo1 = self.mine_outpoints(self.nodes[0], outputs=[{address: 1}])[0]  # the vault pays no P2WSH address (F-677)
-        self.generate(self.nodes[0], 1)
-        utxo2 = self.nodes[0].listunspent()[0]
-        amt = Decimal(1) + utxo2["amount"]
-        tx = self.nodes[0].createrawtransaction(
-            [{**utxo1, "sequence": 1},{"txid": utxo2["txid"], "vout": utxo2["vout"]}],
-            [{self.nodes[0].getnewaddress(): amt}],
-            self.nodes[0].getblockcount()
-        )
-
-        # Set the witness script
-        ctx = tx_from_hex(tx)
-        ctx.wit.vtxinwit.append(CTxInWitness())
-        ctx.wit.vtxinwit[0].scriptWitness.stack = [CScript([OP_TRUE]), script]
-        tx = ctx.serialize_with_witness().hex()
-
-        # Sign and send the transaction
-        signed = self.nodes[0].signrawtransactionwithvault(tx)
-        assert_equal(signed["complete"], True)
-        self.nodes[0].sendrawtransaction(prove_raw_tx_pow(signed["hex"], self.nodes[0]))
-
-    def test_signing_with_cltv(self):
-        self.log.info("Test signing a transaction containing a fully signed CLTV input")
-        self.nodes[0].vaultpassphrase("password", 9999)
-        getcontext().prec = 16
-
-        # Make sure CLTV is active
-        assert self.nodes[0].getdeploymentinfo()['deployments']['bip65']['active']
-
-        # Create a P2WSH script with CLTV
-        script = CScript([100, OP_CHECKLOCKTIMEVERIFY, OP_DROP])
-        address = script_to_p2wsh(script)
-
-        # Fund that address and make the spend
-        utxo1 = self.mine_outpoints(self.nodes[0], outputs=[{address: 1}])[0]  # the vault pays no P2WSH address (F-677)
-        self.generate(self.nodes[0], 1)
-        utxo2 = self.nodes[0].listunspent()[0]
-        amt = Decimal(1) + utxo2["amount"]
-        tx = self.nodes[0].createrawtransaction(
-            [utxo1, {"txid": utxo2["txid"], "vout": utxo2["vout"]}],
-            [{self.nodes[0].getnewaddress(): amt}],
-            self.nodes[0].getblockcount()
-        )
-
-        # Set the witness script
-        ctx = tx_from_hex(tx)
-        ctx.wit.vtxinwit.append(CTxInWitness())
-        ctx.wit.vtxinwit[0].scriptWitness.stack = [CScript([OP_TRUE]), script]
-        tx = ctx.serialize_with_witness().hex()
-
-        # Sign and send the transaction
-        signed = self.nodes[0].signrawtransactionwithvault(tx)
-        assert_equal(signed["complete"], True)
-        self.nodes[0].sendrawtransaction(prove_raw_tx_pow(signed["hex"], self.nodes[0]))
-
     def test_signing_with_missing_prevtx_info(self):
+        # Unlocked, as the removed CSV/CLTV cases before this one left the vault (slhdsa keys
+        # derive only hardened, so a locked vault hands out no new address past its look-ahead)
+        self.nodes[0].vaultpassphrase("password", 9999)
         txid = "1d1d4e24ed99057e84c3f80fd8fbec79ed9e1acee37da269356ecea000000000"
-        for type in ["bech32"]:
+        # The default address type (slhdsa-only addresses from block 1; was bech32)
+        for type in ["slhdsa"]:
             self.log.info(f"Test signing with missing prevtx info ({type})")
-            addr = self.nodes[0].getnewaddress("", type)
+            addr = self.nodes[0].getnewaddress()
             addrinfo = self.nodes[0].getaddressinfo(addr)
             pubkey = addrinfo["output_script"]
             inputs = [{'txid': txid, 'vout': 3, 'sequence': 1000}]
@@ -264,8 +165,14 @@ class SignRawTransactionWithVaultTest(QuicksilverTestFramework):
             rawtx = self.nodes[0].createrawtransaction(inputs, outputs)
 
             prevtx = dict(txid=txid, output_script=pubkey, vout=3, amount=1)
-            succ = self.nodes[0].signrawtransactionwithvault(rawtx, [prevtx])
+            # A witness v2 signature covers the proof: prove, then sign (F-623)
+            succ = prove_then_sign(self.nodes[0], rawtx, node=self.nodes[0], prevtxs=[prevtx])
             assert succ["complete"]
+            # The cases below sign the proved transaction (the signed one less its witness): the vault
+            # signs a witness v2 input only once the proof is there
+            proved = tx_from_hex(succ["hex"])
+            proved.wit.vtxinwit = []
+            rawtx = proved.serialize().hex()
 
             assert_raises_rpc_error(-3, "Missing amount", self.nodes[0].signrawtransactionwithvault, rawtx, [
                     {
@@ -304,33 +211,12 @@ class SignRawTransactionWithVaultTest(QuicksilverTestFramework):
                     "scriptPubKey": pubkey,
                 }
             ])
-            assert_raises_rpc_error(-8, "Use redeem_script instead of redeemScript", self.nodes[0].signrawtransactionwithvault, rawtx, [
-                {
-                    "txid": txid,
-                    "vout": 3,
-                    "amount": 1,
-                    "output_script": pubkey,
-                    "redeemScript": "00",
-                }
-            ])
-            assert_raises_rpc_error(-8, "Use witness_script instead of witnessScript", self.nodes[0].signrawtransactionwithvault, rawtx, [
-                {
-                    "txid": txid,
-                    "vout": 3,
-                    "amount": 1,
-                    "output_script": pubkey,
-                    "witnessScript": "00",
-                }
-            ])
 
     def run_test(self):
         self.script_verification_error_test()
-        self.OP_1NEGATE_test()
         self.test_with_lock_outputs()
         self.test_with_invalid_sighashtype()
         self.test_fully_signed_tx()
-        self.test_signing_with_csv()
-        self.test_signing_with_cltv()
         self.test_signing_with_missing_prevtx_info()
 
 

@@ -22,8 +22,6 @@
 #include <QMessageBox>
 #include <QPointer>
 #include <QSettings>
-#include <QSignalBlocker>
-#include <QVariant>
 
 ReceiveCoinsDialog::ReceiveCoinsDialog(QWidget *parent) :
     QDialog(parent, GUIUtil::dialog_flags),
@@ -46,16 +44,11 @@ ReceiveCoinsDialog::ReceiveCoinsDialog(QWidget *parent) :
         button->setProperty("class", QStringLiteral("benchQuiet"));
     }
     ui->recentRequestsView->setProperty("class", QStringLiteral("benchTable"));
-    for (QLabel* label : {ui->label, ui->label_2, ui->label_3, ui->addressFormatLabel}) {
+    for (QLabel* label : {ui->label, ui->label_2, ui->label_3}) {
         label->setProperty("class", QStringLiteral("benchKey"));
         label->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     }
     ui->label_5->setProperty("class", QStringLiteral("benchNote"));
-    ui->addressFormatAdvice->setProperty("class", QStringLiteral("benchNote"));
-    ui->addressType->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
-    connect(ui->addressType, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
-        ui->addressFormatAdvice->setText(ui->addressType->itemData(index, Qt::ToolTipRole).toString());
-    });
     ui->gridLayout->setHorizontalSpacing(12);
     ui->gridLayout->setVerticalSpacing(8);
     ui->recentRequestsView->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
@@ -113,61 +106,18 @@ void ReceiveCoinsDialog::setModel(VaultModel *_model)
             &QItemSelectionModel::selectionChanged, this,
             &ReceiveCoinsDialog::recentRequestsView_selectionChanged);
 
-        updateAddressTypes();
+        updateReceiveButton();
 
-        // The offered formats and the button follow the vault's receiving
-        // descriptors as they are activated or removed (F-708).
-        connect(model, &VaultModel::canGetAddressesChanged, this, &ReceiveCoinsDialog::updateAddressTypes);
+        // The button follows the vault's receiving descriptors as they are activated or removed (F-708).
+        connect(model, &VaultModel::canGetAddressesChanged, this, &ReceiveCoinsDialog::updateReceiveButton);
     }
 }
 
-void ReceiveCoinsDialog::updateAddressTypes()
+void ReceiveCoinsDialog::updateReceiveButton()
 {
     if (!model) return;
-    // Offer each format only when the vault has an active receiving descriptor
-    // for it (F-708), with the advice visible beside the choice. A rebuild keeps
-    // the current choice while it is still offered.
-    const QVariant previous = ui->addressType->currentData();
-    const QSignalBlocker block(ui->addressType);
-    ui->addressType->clear();
-    int keep{-1};
-    // F-724: slhdsa (witness v2) is offered from the post-quantum fork height; the vault makes none before.
-    const bool offer_slhdsa{model->vault().isPQActive() && model->vault().hasActiveReceiveDescriptor(OutputType::SLHDSA)};
-    const bool slhdsa_changed{offer_slhdsa != m_slhdsa_offered};
-    m_slhdsa_offered = offer_slhdsa;
-    auto add_address_type = [&](OutputType type, const QString& text, const QString& tooltip) {
-        if (!model->vault().hasActiveReceiveDescriptor(type)) return;
-        const auto index = ui->addressType->count();
-        ui->addressType->addItem(text, (int) type);
-        ui->addressType->setItemData(index, tooltip, Qt::ToolTipRole);
-        if (previous.isValid() && previous.toInt() == int(type)) keep = index;
-        if (model->vault().getDefaultAddressType() == type) ui->addressType->setCurrentIndex(index);
-    };
-    // D8: from the fork height slhdsa is the only type, so there is no choice to show.
-    const bool pq_only{model->vault().isPQActive()};
-    if (offer_slhdsa) {
-        // The hidden combo only carries the type the receive button asks for, so the item needs no text.
-        add_address_type(OutputType::SLHDSA, QString(), QString());
-    }
-    if (!pq_only) {
-        add_address_type(OutputType::BECH32, tr("Bech32 (recommended)"), tr("Recommended. Smaller transfers and better protection against mistyped addresses."));
-        add_address_type(OutputType::BASE58, tr("Base58"), tr("Not recommended: larger transfers and weaker typo protection."));
-    }
-    if (keep >= 0 && !slhdsa_changed) ui->addressType->setCurrentIndex(keep);
-    ui->addressFormatAdvice->setText(ui->addressType->currentData(Qt::ToolTipRole).toString());
-    ui->addressFormatLabel->setVisible(!pq_only);
-    ui->addressType->setVisible(!pq_only);
-    ui->addressFormatAdvice->setVisible(!pq_only);
-
-    // The button needs a vault that can give out addresses and a type to ask for:
-    // an empty combo would otherwise read as OutputType 0 (Base58).
-    ui->receiveButton->setEnabled(model->vault().canGetAddresses() && ui->addressType->count() > 0);
-}
-
-void ReceiveCoinsDialog::showEvent(QShowEvent* event)
-{
-    QDialog::showEvent(event);
-    updateAddressTypes();
+    // slhdsa is the only address type (D8), so a request needs an active slh() receiving descriptor (F-708).
+    ui->receiveButton->setEnabled(model->vault().canGetAddresses() && model->vault().hasActiveReceiveDescriptor(OutputType::SLHDSA));
 }
 
 ReceiveCoinsDialog::~ReceiveCoinsDialog()
@@ -216,14 +166,13 @@ void ReceiveCoinsDialog::on_receiveButton_clicked()
 
     QString label = ui->reqLabel->text();
     /* Generate new receiving address */
-    // No offered type means no request: never read an empty combo as type 0 (F-708).
-    const QVariant type_data = ui->addressType->currentData();
-    if (!type_data.isValid()) return;
-    const OutputType address_type = static_cast<OutputType>(type_data.toInt());
+    // No slh() receiving descriptor means no request (F-708).
+    if (!model->vault().hasActiveReceiveDescriptor(OutputType::SLHDSA)) return;
+    static constexpr OutputType address_type{OutputType::SLHDSA};
     QString address = model->getAddressTableModel()->addRow(AddressTableModel::Receive, label, "", address_type);
     if (model->getAddressTableModel()->getEditStatus() == AddressTableModel::EditStatus::VAULT_UNLOCK_FAILURE) {
         QPointer<ReceiveCoinsDialog> self(this);
-        model->requestUnlock([self, label, address_type](std::shared_ptr<VaultModel::UnlockContext> ctx) {
+        model->requestUnlock([self, label](std::shared_ptr<VaultModel::UnlockContext> ctx) {
             if (!self) return;
             if (!ctx || !ctx->isValid()) {
                 self->finishReceiveRequest(QString(), label, address_type);

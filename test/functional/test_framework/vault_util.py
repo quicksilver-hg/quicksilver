@@ -12,9 +12,9 @@ from test_framework.address import (
     byte_to_base58,
     key_to_p2pkh,
     key_to_p2wpkh,
-    script_to_p2sh,
-    script_to_p2wsh,
 )
+from test_framework import slhdsa
+from test_framework.blocktools import MAX_STANDARD_TX_WEIGHT
 from test_framework.key import ECKey
 from test_framework.messages import (
     CTxIn,
@@ -24,9 +24,6 @@ from test_framework.messages import (
 from test_framework.script_util import (
     key_to_p2pkh_script,
     key_to_p2wpkh_script,
-    keys_to_multisig_script,
-    script_to_p2sh_script,
-    script_to_p2wsh_script,
 )
 
 Key = namedtuple('Key', ['privkey',
@@ -35,14 +32,6 @@ Key = namedtuple('Key', ['privkey',
                          'p2pkh_addr',
                          'p2wpkh_script',
                          'p2wpkh_addr'])
-
-Multisig = namedtuple('Multisig', ['privkeys',
-                                   'pubkeys',
-                                   'p2sh_script',
-                                   'p2sh_addr',
-                                   'redeem_script',
-                                   'p2wsh_script',
-                                   'p2wsh_addr'])
 
 def get_key(node):
     """Generate a fresh key
@@ -61,26 +50,6 @@ def get_generate_key():
                p2pkh_addr=key_to_p2pkh(pubkey),
                p2wpkh_script=key_to_p2wpkh_script(pubkey).hex(),
                p2wpkh_addr=key_to_p2wpkh(pubkey))
-
-def get_multisig(node):
-    """Generate a fresh 2-of-3 multisig
-
-    Returns a named tuple of privkeys, pubkeys and all address and scripts."""
-    privkeys = []
-    pubkeys = []
-    for _ in range(3):
-        privkey, pubkey = generate_keypair(wif=True)
-        privkeys.append(privkey)
-        pubkeys.append(pubkey.hex())
-    script_code = keys_to_multisig_script(pubkeys, k=2)
-    witness_script = script_to_p2wsh_script(script_code)
-    return Multisig(privkeys=privkeys,
-                    pubkeys=pubkeys,
-                    p2sh_script=script_to_p2sh_script(script_code).hex(),
-                    p2sh_addr=script_to_p2sh(script_code),
-                    redeem_script=script_code.hex(),
-                    p2wsh_script=witness_script.hex(),
-                    p2wsh_addr=script_to_p2wsh(script_code))
 
 def test_address(node, address, **kwargs):
     """Get address info for `address` and test whether the returned values are as expected."""
@@ -121,6 +90,28 @@ def calculate_input_weight(scriptsig_hex, witness_stack_hex=None):
             tx_inwit.scriptWitness.stack.append(bytes.fromhex(witness_item_hex))
         witness_size = len(tx_inwit.serialize())
     return len(tx_in.serialize()) * WITNESS_SCALE_FACTOR + witness_size
+
+# F-735: with avoid-partial-spends (-avoidpartialspends, or the avoid_reuse flag) the coins at one
+# address are grouped and a group is spent whole. A group closes at OUTPUT_GROUP_MAX_ENTRIES coins,
+# or before the next coin would take its inputs past the weight one transaction with change has
+# room for (MaxSelectionWeightWithChange, src/vault/spend.cpp).
+OUTPUT_GROUP_MAX_ENTRIES = 100
+TX_POW_TAIL_SIZE = 176  # nAnchorHeight, nPowNonce and the proof every transaction carries
+SLHDSA_OUTPUT_SIZE = 8 + 1 + 34  # value, script length, OP_2 <32-byte program>
+WITNESS_MARKER_FLAG_WEIGHT = 2
+
+
+def aps_group_max_slhdsa_coins(num_recipients=1):
+    """How many witness v2 (SLH-DSA) coins of one address an avoid-partial-spends group holds,
+    for a send to num_recipients slhdsa outputs with slhdsa change."""
+    # The coin's input as coin selection sizes it: one SIGHASH_DEFAULT signature, rounded up to a vbyte.
+    input_weight = calculate_input_weight("", ["00" * slhdsa.SIGNATURE_SIZE])
+    input_weight = -(-input_weight // WITNESS_SCALE_FACTOR) * WITNESS_SCALE_FACTOR
+    # 4 nVersion, 4 nLocktime, 1 input count, the PoW tail, the output count and the outputs.
+    tx_noinputs_size = 9 + TX_POW_TAIL_SIZE + 1 + num_recipients * SLHDSA_OUTPUT_SIZE
+    max_with_change = MAX_STANDARD_TX_WEIGHT - (tx_noinputs_size + SLHDSA_OUTPUT_SIZE) * WITNESS_SCALE_FACTOR
+    return min(OUTPUT_GROUP_MAX_ENTRIES, (max_with_change - WITNESS_MARKER_FLAG_WEIGHT) // input_weight)
+
 
 class VaultUnlock():
     """

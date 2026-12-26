@@ -17,6 +17,7 @@
 #include <script/signingprovider.h>
 #include <serialize.h>
 #include <test/util/net.h>
+#include <test/util/pq.h>
 #include <test/util/random.h>
 #include <test/util/setup_common.h>
 #include <util/string.h>
@@ -169,7 +170,7 @@ BOOST_FIXTURE_TEST_CASE(headers_answered_after_header_tip, TestChain100Setup)
     LOCK(NetEventsInterface::g_msgproc_mutex);
     auto& connman = static_cast<ConnmanTestMsg&>(*m_node.connman);
     auto& peerman = *m_node.peerman;
-    const auto block = CreateBlock({}, CScript{} << OP_TRUE, m_node.chainman->ActiveChainstate());
+    const auto block = CreateBlock({}, pq_test::V2Script(coinbasePQKey), m_node.chainman->ActiveChainstate());
     std::vector<std::string> notifications;
     boost::signals2::scoped_connection tip_connection{uiInterface.NotifyHeaderTip_connect(
         [&](auto, int64_t, int64_t, bool) { notifications.push_back("tip"); })};

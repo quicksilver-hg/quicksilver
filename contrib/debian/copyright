@@ -32,7 +32,6 @@ Files: src/qt/res/icons/agent.png
        src/qt/res/icons/send.png
        src/qt/res/icons/address-book.png
        src/qt/res/icons/chevron.png
-       src/qt/res/icons/editcopy.png
        src/qt/res/icons/editpaste.png
        src/qt/res/icons/lock_closed.png
        src/qt/res/icons/lock_open.png
@@ -54,7 +53,6 @@ Files: src/qt/res/icons/agent.png
        src/qt/res/src/hud_request.svg
        src/qt/res/src/hud_transfer.svg
        src/qt/res/src/hud_address_book.svg
-       src/qt/res/src/hud_editcopy.svg
        src/qt/res/src/hud_editpaste.svg
        src/qt/res/src/hud_lock_closed.svg
        src/qt/res/src/hud_lock_open.svg

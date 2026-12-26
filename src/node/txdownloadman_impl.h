@@ -11,7 +11,6 @@
 #include <consensus/validation.h>
 #include <net.h>
 #include <primitives/transaction.h>
-#include <policy/packages.h>
 #include <txorphanage.h>
 #include <txrequest.h>
 
@@ -71,37 +70,6 @@ public:
         return *m_lazy_recent_rejects;
     }
 
-    /**
-     * Filter for:
-     * (1) wtxids of transactions that were recently rejected by the relaypool but are
-     * eligible for reconsideration if submitted with other transactions.
-     * (2) packages (see GetPackageHash) we have already rejected before and should not retry.
-     *
-     * Similar to m_lazy_recent_rejects, this filter is used to save bandwidth when e.g. all of our peers
-     * have larger relaypools and thus accept transactions carrying less work than we require.
-     *
-     * When a transaction's error is TxValidationResult::TX_RECONSIDERABLE (in a package or by
-     * itself), add its wtxid to this filter. When a package fails for any reason, add the combined
-     * hash to this filter.
-     *
-     * Upon receiving an announcement for a transaction, if it exists in this filter, do not
-     * download the txdata. When considering packages, if it exists in this filter, drop it.
-     *
-     * Reset this filter when the chain tip changes.
-     *
-     * Parameters are picked to be the same as m_lazy_recent_rejects, with the same rationale.
-     */
-    std::unique_ptr<CRollingBloomFilter> m_lazy_recent_rejects_reconsiderable{nullptr};
-
-    CRollingBloomFilter& RecentRejectsReconsiderableFilter()
-    {
-        if (!m_lazy_recent_rejects_reconsiderable) {
-            m_lazy_recent_rejects_reconsiderable = std::make_unique<CRollingBloomFilter>(120'000, 0.000'001);
-        }
-
-        return *m_lazy_recent_rejects_reconsiderable;
-    }
-
     /*
      * Filter for transactions that have been recently confirmed.
      * We use this to avoid requesting transactions that have already been
@@ -152,10 +120,9 @@ public:
      *  - relaypool
      *  - orphanage
      *  - m_recent_rejects
-     *  - m_recent_rejects_reconsiderable (if include_reconsiderable = true)
      *  - m_recent_confirmed_transactions
      *  */
-    bool AlreadyHaveTx(const GenTxid& gtxid, bool include_reconsiderable);
+    bool AlreadyHaveTx(const GenTxid& gtxid);
 
     void ConnectedPeer(NodeId nodeid, const TxDownloadConnectionInfo& info);
     void DisconnectedPeer(NodeId nodeid);
@@ -171,16 +138,10 @@ public:
     /** Marks a tx as ReceivedResponse in txrequest. */
     void ReceivedNotFound(NodeId nodeid, const std::vector<uint256>& txhashes);
 
-    /** Look for a child of this transaction in the orphanage to form a 1-parent-1-child package,
-     * skipping any combinations that have already been tried. Return the resulting package along with
-     * the senders of its respective transactions, or std::nullopt if no package is found. */
-    std::optional<PackageToValidate> Find1P1CPackage(const CTransactionRef& ptx, NodeId nodeid);
-
     void RelayPoolAcceptedTx(const CTransactionRef& tx);
     RejectedTxTodo RelayPoolRejectedTx(const CTransactionRef& ptx, const TxValidationState& state, NodeId nodeid, bool first_time_failure);
-    void RelayPoolRejectedPackage(const Package& package);
 
-    std::pair<bool, std::optional<PackageToValidate>> ReceivedTx(NodeId nodeid, const CTransactionRef& ptx);
+    bool ReceivedTx(NodeId nodeid, const CTransactionRef& ptx);
 
     bool HaveMoreWork(NodeId nodeid);
     CTransactionRef GetTxToReconsider(NodeId nodeid);

@@ -50,7 +50,9 @@ static void SetFeelessOutputs(CMutableTransaction& tx, size_t num_outputs, CAmou
     tx.vout.resize(num_outputs);
     const CAmount per_output{total / CAmount(num_outputs)};
     for (size_t n = 0; n < num_outputs; ++n) {
-        tx.vout[n].scriptPubKey = CScript() << CScriptNum(tx_counter) << OP_EQUAL;
+        // P2WPKH-shaped: the pool's consistency check refuses a spent output of any type but
+        // P2PKH, P2WPKH or witness v2 (F-726); scripts are not run here.
+        tx.vout[n].scriptPubKey = CScript() << OP_0 << std::vector<unsigned char>(20, static_cast<unsigned char>(tx_counter));
         tx.vout[n].nValue = per_output + (n == 0 ? total - per_output * CAmount(num_outputs) : 0);
     }
 }
@@ -136,7 +138,7 @@ static void ComplexRelayPool(benchmark::Bench& bench)
         CCoinsView base_view;
         CCoinsViewCache coins{&base_view};
         for (const auto& [outpoint, value] : base_coins) {
-            coins.AddCoin(outpoint, Coin{CTxOut{value, CScript() << OP_TRUE}, /*nHeightIn=*/1, /*fCoinBaseIn=*/false}, /*possible_overwrite=*/false);
+            coins.AddCoin(outpoint, Coin{CTxOut{value, CScript() << OP_0 << std::vector<unsigned char>(20, 0x01)}, /*nHeightIn=*/1, /*fCoinBaseIn=*/false}, /*possible_overwrite=*/false);
         }
         for (auto& tx : ordered_coins) AddTx(tx, pool);
         Assert(pool.size() == ordered_coins.size());

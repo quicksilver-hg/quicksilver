@@ -31,6 +31,8 @@ TEST_FRAMEWORK_MODULES = [
     "script_util",
     "segwit_addr",
     "slhdsa",
+    "test_node",
+    "vault",
     "vault_util",
 ]
 

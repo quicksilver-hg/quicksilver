@@ -7,11 +7,10 @@
 
 from test_framework.address import (
     address_to_scriptpubkey,
-    ADDRESS_SHG1_UNSPENDABLE,
+    ADDRESS_SHG1_V2_UNSPENDABLE,
 )
 from test_framework.messages import COIN
 from test_framework.test_framework import QuicksilverTestFramework
-from test_framework.txpow import prove_raw_tx_pow
 from test_framework.util import assert_equal
 from test_framework.vault import MiniVault
 from test_framework.vault_util import test_address
@@ -60,8 +59,9 @@ class VaultRescanUnconfirmed(QuicksilverTestFramework):
         # The only UTXO available to spend is tx_parent_to_reorg.
         assert_equal(len(w0_utxos), 1)
         assert_equal(w0_utxos[0]["txid"], tx_parent_to_reorg["txid"])
-        tx_child_unconfirmed_sweep = w0.sendall([ADDRESS_SHG1_UNSPENDABLE], add_to_vault=False)
-        tx_child_hex = prove_raw_tx_pow(tx_child_unconfirmed_sweep["hex"], node)
+        tx_child_unconfirmed_sweep = w0.sendall([ADDRESS_SHG1_V2_UNSPENDABLE], add_to_vault=False)
+        # sendall proved the sweep before signing it; its witness v2 signature covers that proof (F-623).
+        tx_child_hex = tx_child_unconfirmed_sweep["hex"]
         tx_child_txid = node.sendrawtransaction(tx_child_hex)
         assert tx_child_txid in node.getrawrelaypool()
         node.syncwithvalidationinterfacequeue()
@@ -71,11 +71,13 @@ class VaultRescanUnconfirmed(QuicksilverTestFramework):
         assert tx_parent_to_reorg["txid"] in node.getrawrelaypool()
 
         self.log.info("Import vault on another node")
-        descriptors_to_import = [{"desc": w0.getaddressinfo(parent_address)['parent_desc'], "timestamp": 0, "label": "w0 import"}]
+        # The address's own public slh() descriptor: the parent's ranged slh() descriptor derives only
+        # from its private key (SLH-DSA has no public derivation), and a keyless vault holds none.
+        descriptors_to_import = [{"desc": w0.getaddressinfo(parent_address)['desc'], "timestamp": 0, "label": "w0 import"}]
 
         node.createvault(vault_name="w1", disable_private_keys=True)
         w1 = node.get_vault_rpc("w1")
-        w1.importdescriptors(descriptors_to_import)
+        assert w1.importdescriptors(descriptors_to_import)[0]["success"]
 
         self.log.info("Check that the importing node has properly rescanned relaypool transactions")
         # Check that parent address is correctly determined as ismine

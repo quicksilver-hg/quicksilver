@@ -14,8 +14,7 @@ scenarios.
 PSQT is an interchange format for Quicksilver transactions that are not fully signed
 yet, together with relevant metadata to help entities work towards signing it.
 It is intended to simplify workflows where multiple parties need to cooperate to
-produce a transaction, such as signing on an offline computer (see the
-[offline signing tutorial](offline-signing-tutorial.md)).
+produce a transaction.
 
 ### Overall workflow
 
@@ -72,13 +71,11 @@ different transaction: the proof it carries no longer applies.
   PSQT with the specified inputs and outputs, adds additional inputs and change
   to it to balance it out, and adds relevant metadata. In particular, for inputs
   that the vault knows about (counting towards its balance), UTXO
-  information will be added. For outputs and inputs with UTXO
-  information present, key and script information will be added which the vault
-  knows about. It is equivalent to running `createrawtransaction`, followed by
+  information will be added. It is equivalent to running `createrawtransaction`, followed by
   `fundrawtransaction`, and `converttopsqt`.
 - **`vaultprocesspsqt` (Updater, Signer, Finalizer)** is a vault RPC that takes as
-  input a PSQT, adds UTXO, key, and script data to inputs and outputs that miss
-  it, and optionally signs inputs. Where possible it also finalizes the partial
+  input a PSQT, adds UTXO data to inputs that miss it, and optionally signs
+  inputs. Where possible it also finalizes the partial
   signatures.
 - **`descriptorprocesspsqt` (Updater, Signer, Finalizer)** is a node RPC that takes
   as input a PSQT and a list of descriptors. It updates witness inputs with

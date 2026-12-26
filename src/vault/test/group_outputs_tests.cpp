@@ -3,16 +3,21 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or https://www.opensource.org/licenses/mit-license.php.
 
+#include <consensus/consensus.h>
+#include <key.h>
+#include <policy/policy.h>
 #include <test/util/setup_common.h>
 
 #include <vault/coinselection.h>
 #include <vault/spend.h>
 #include <vault/test/util.h>
 #include <vault/vault.h>
+#include <vault/vaultdb.h>
 
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
+#include <numeric>
 #include <vector>
 
 namespace vault {
@@ -20,14 +25,27 @@ BOOST_FIXTURE_TEST_SUITE(group_outputs_tests, TestingSetup)
 
 static int nextLockTime = 0;
 
+//! A vault as an earlier release made it, with a wpkh() descriptor. The grouping is the same for
+//! every output type, and P2WPKH coins are light enough that only OUTPUT_GROUP_MAX_ENTRIES splits a
+//! group (an slhdsa group is also split by weight, see the PQ case below).
 static std::shared_ptr<CVault> NewVault(const node::NodeContext& m_node)
 {
     std::unique_ptr<CVault> vault = std::make_unique<CVault>(m_node.chain.get(), "", CreateMockableVaultDatabase());
     BOOST_REQUIRE(vault->LoadVault() == DBErrors::LOAD_OK);
     LOCK(vault->cs_vault);
     vault->SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
-    vault->SetupDescriptorScriptPubKeyMans();
+    CExtKey master;
+    const std::vector<unsigned char> seed(32, 0x32);
+    master.SetSeed(MakeByteSpan(seed));
+    VaultBatch batch(vault->GetDatabase());
+    vault->SetupDescriptorScriptPubKeyMan(batch, master, OutputType::BECH32, /*internal=*/false);
     return vault;
+}
+
+//! The vault makes only slhdsa addresses (F-726), so the old descriptor is asked directly.
+static CTxDestination NewBech32Address(CVault& vault)
+{
+    return *Assert(Assert(vault.GetScriptPubKeyMan(OutputType::BECH32, /*internal=*/false))->GetNewDestination(OutputType::BECH32));
 }
 
 static void addCoin(CoinsResult& coins,
@@ -114,7 +132,7 @@ BOOST_AUTO_TEST_CASE(outputs_grouping_tests)
     // #################################################################################
 
     unsigned long GROUP_SIZE = 10;
-    const CTxDestination dest = *Assert(vault->GetNewDestination(OutputType::BECH32, ""));
+    const CTxDestination dest = NewBech32Address(*vault);
     for (unsigned long i = 0; i < GROUP_SIZE; i++) {
         addCoin(group_verifier.coins_pool, *vault, dest, 10 * COIN, /*is_from_me=*/true);
     }
@@ -130,7 +148,7 @@ BOOST_AUTO_TEST_CASE(outputs_grouping_tests)
     //    group for avoid partial spends and 10 different output groups for partial spends
     // ####################################################################################
 
-    const CTxDestination dest2 = *Assert(vault->GetNewDestination(OutputType::BECH32, ""));
+    const CTxDestination dest2 = NewBech32Address(*vault);
     for (unsigned long i = 0; i < GROUP_SIZE; i++) {
         addCoin(group_verifier.coins_pool, *vault, dest2, 5 * COIN, /*is_from_me=*/true);
     }
@@ -145,7 +163,7 @@ BOOST_AUTO_TEST_CASE(outputs_grouping_tests)
     // 4) Now add a tiny positive output --> the nValue > 0 filter does not skip it.
     // ################################################################################
 
-    const CTxDestination dest3 = *Assert(vault->GetNewDestination(OutputType::BECH32, ""));
+    const CTxDestination dest3 = NewBech32Address(*vault);
     addCoin(group_verifier.coins_pool, *vault, dest3, 1, true);
     BOOST_CHECK(group_verifier.coins_pool.coins[OutputType::BECH32].back().txout.nValue > 0);
 
@@ -171,7 +189,7 @@ BOOST_AUTO_TEST_CASE(outputs_grouping_tests)
     //    "not mine" UTXOs) --> it must not be added to any group
     // ##############################################################################
 
-    const CTxDestination dest4 = *Assert(vault->GetNewDestination(OutputType::BECH32, ""));
+    const CTxDestination dest4 = NewBech32Address(*vault);
     addCoin(group_verifier.coins_pool, *vault, dest4, 6 * COIN,
             /*is_from_me=*/false, /*depth=*/5);
 
@@ -188,7 +206,7 @@ BOOST_AUTO_TEST_CASE(outputs_grouping_tests)
     //    "mine" UTXOs) --> it must not be added to any group
     // ##############################################################################
 
-    const CTxDestination dest5 = *Assert(vault->GetNewDestination(OutputType::BECH32, ""));
+    const CTxDestination dest5 = NewBech32Address(*vault);
     addCoin(group_verifier.coins_pool, *vault, dest5, 6 * COIN,
             /*is_from_me=*/true, /*depth=*/0);
 
@@ -203,7 +221,7 @@ BOOST_AUTO_TEST_CASE(outputs_grouping_tests)
     // 7) Surpass the OUTPUT_GROUP_MAX_ENTRIES and verify that a second partial group gets created
     // ###########################################################################################
 
-    const CTxDestination dest7 = *Assert(vault->GetNewDestination(OutputType::BECH32, ""));
+    const CTxDestination dest7 = NewBech32Address(*vault);
     uint16_t NUM_SINGLE_ENTRIES = 101;
     for (unsigned long i = 0; i < NUM_SINGLE_ENTRIES; i++) { // OUTPUT_GROUP_MAX_ENTRIES{100}
         addCoin(group_verifier.coins_pool, *vault, dest7, 9 * COIN, /*is_from_me=*/true);
@@ -239,8 +257,8 @@ BOOST_AUTO_TEST_CASE(outputs_grouping_zero_value_coins)
 
     // Two positive coins and one zero-value coin on one address, and a zero-value coin
     // alone on a second address.
-    const CTxDestination shared = *Assert(vault->GetNewDestination(OutputType::BECH32, ""));
-    const CTxDestination zero_only = *Assert(vault->GetNewDestination(OutputType::BECH32, ""));
+    const CTxDestination shared = NewBech32Address(*vault);
+    const CTxDestination zero_only = NewBech32Address(*vault);
     addCoin(group_verifier.coins_pool, *vault, shared, 10 * COIN, /*is_from_me=*/true);
     addCoin(group_verifier.coins_pool, *vault, shared, 10 * COIN, /*is_from_me=*/true);
     addCoin(group_verifier.coins_pool, *vault, shared, 0, /*is_from_me=*/true);
@@ -269,6 +287,76 @@ BOOST_AUTO_TEST_CASE(outputs_grouping_zero_value_coins)
     for (const OutputGroup& group : by_type.mixed_group) mixed_sizes.push_back(group.m_outputs.size());
     std::sort(mixed_sizes.begin(), mixed_sizes.end());
     BOOST_CHECK(mixed_sizes == (std::vector<size_t>{1, 3}));
+}
+
+//! Sandbox with the post-quantum fork at height 10, so the vault hands out slhdsa addresses.
+struct PQGroupingSetup : public TestingSetup {
+    PQGroupingSetup() : TestingSetup{ChainType::SANDBOX, {.extra_args = {"-testactivationheight=pqfork@10"}}} {}
+};
+
+// F-735: with avoid-partial-spends, coins at one address are grouped and a group is spent whole.
+// 100 witness v2 (SLH-DSA) inputs weigh about 800,000, twice MAX_STANDARD_TX_WEIGHT, so a group
+// capped by count alone can never be spent. Every group must fit in one transaction with change,
+// each group but the last must be full by weight, and selection must be able to spend a group.
+BOOST_FIXTURE_TEST_CASE(outputs_grouping_heavy_inputs_fit_one_transaction, PQGroupingSetup)
+{
+    const auto vault{std::make_shared<CVault>(m_node.chain.get(), "", CreateMockableVaultDatabase())};
+    vault->m_keypool_size = 2; // SLH-DSA keys are slow to derive; two are enough here.
+    BOOST_REQUIRE(vault->LoadVault() == DBErrors::LOAD_OK);
+    {
+        LOCK(vault->cs_vault);
+        vault->SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
+        vault->SetupDescriptorScriptPubKeyMans();
+        vault->SetLastBlockProcessed(/*block_height=*/9, uint256::ONE);
+    }
+    const CTxDestination dest{*Assert(vault->GetNewDestination(OutputType::SLHDSA, ""))};
+
+    constexpr size_t NUM_COINS{100}; // OUTPUT_GROUP_MAX_ENTRIES{100}
+    CoinsResult coins;
+    for (size_t i = 0; i < NUM_COINS; ++i) {
+        addCoin(coins, *vault, dest, COIN, /*is_from_me=*/true);
+    }
+    // addCoin leaves spends_witness unset; a v2 coin spends a witness program.
+    std::vector<COutput>& slh_coins{coins.coins.at(OutputType::SLHDSA)};
+    for (COutput& coin : slh_coins) coin.spends_witness = true;
+    const int coin_weight{slh_coins.front().input_bytes * WITNESS_SCALE_FACTOR};
+    // The weight this test is about: an SLH-DSA input is far above a secp256k1 one.
+    BOOST_REQUIRE_GT(coin_weight, 8000);
+    BOOST_REQUIRE_GT(static_cast<int64_t>(NUM_COINS) * coin_weight, MAX_STANDARD_TX_WEIGHT);
+
+    // What a one-recipient slhdsa send budgets for its skeleton and its change output.
+    FastRandomContext rand;
+    CoinSelectionParams params{makeSelectionParams(rand, /*avoid_partial_spends=*/true)};
+    const CTxOut v2_out{COIN, GetScriptForDestination(dest)};
+    params.tx_noinputs_size = 9 + 176 + 1 + static_cast<int>(GetSerializeSize(v2_out));
+    params.change_output_size = static_cast<int>(GetSerializeSize(v2_out));
+    const int max_inputs_weight{MAX_STANDARD_TX_WEIGHT - (params.tx_noinputs_size + params.change_output_size) * WITNESS_SCALE_FACTOR};
+
+    const CoinEligibilityFilter with_partial{1, 6, 0, 0, /*include_partial=*/true};
+    OutputGroupTypeMap groups{GroupOutputs(*vault, coins, params, {{with_partial}})[with_partial]};
+    std::vector<OutputGroup>& positive{groups.groups_by_type[OutputType::SLHDSA].positive_group};
+    BOOST_REQUIRE(!positive.empty());
+
+    size_t grouped{0};
+    size_t full_groups{0};
+    for (const OutputGroup& group : positive) {
+        grouped += group.m_outputs.size();
+        const int weight{SelectionWeight(group.m_weight, group.m_witness_inputs, group.m_plain_inputs)};
+        BOOST_CHECK_LE(weight, max_inputs_weight);
+        // A full group: one more coin of this address would not fit.
+        if (SelectionWeight(group.m_weight + coin_weight, group.m_witness_inputs + 1, group.m_plain_inputs) > max_inputs_weight) ++full_groups;
+    }
+    BOOST_CHECK_EQUAL(grouped, NUM_COINS);
+    // Every group but the partial one is full, so the address is not split further than weight requires.
+    BOOST_CHECK_GE(full_groups, positive.size() - 1);
+    BOOST_CHECK_GT(positive.size(), 1U);
+
+    // Selection can spend one group; with a count-only cap the one group of 100 is over the limit.
+    Groups pool{groups.groups_by_type[OutputType::SLHDSA]};
+    const auto result{ChooseSelectionResult(10 * COIN, pool, params)};
+    BOOST_REQUIRE_MESSAGE(result, util::ErrorString(result).original);
+    BOOST_CHECK_LE(result->GetWeight(), max_inputs_weight);
+    BOOST_CHECK_GE(result->GetSelectedValue(), 10 * COIN);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

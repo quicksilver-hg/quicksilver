@@ -11,6 +11,7 @@
 
 class CBlockIndex;
 class CCoinsViewCache;
+class CScript;
 class CTransaction;
 class TxValidationState;
 
@@ -18,8 +19,17 @@ class TxValidationState;
 
 namespace Consensus {
 /**
+ * Whether an output with this script can be spent: P2PKH, witness v0 keyhash (P2WPKH) or witness v2
+ * (SLH-DSA, 32-byte program). Every other output (P2SH, witness v0 script hash, Taproot, bare
+ * multisig, P2PK, unknown witness versions, any other script) can never be spent, at any height
+ * (F-726, fail-closed; owner 2026-12-23). These are the only types the main chain has ever spent.
+ */
+bool IsSpendableOutputScript(const CScript& script);
+
+/**
  * Check whether all inputs of this transaction are valid and preserve value exactly.
- * This does not modify the UTXO set. This does not check scripts and sigs.
+ * This does not modify the UTXO set. This does not check scripts and sigs, but it does refuse
+ * an input whose spent output is not of a spendable type (IsSpendableOutputScript).
  * It enforces Quicksilver's no-fee rule: total input value must equal total output
  * value for every non-coinbase transaction.
  * Preconditions: tx.IsCoinBase() is false.
@@ -35,14 +45,6 @@ namespace Consensus {
  * @return number of sigops this transaction's outputs will produce when spent
  */
 unsigned int GetLegacySigOpCount(const CTransaction& tx);
-
-/**
- * Count ECDSA signature operations in pay-to-script-hash inputs.
- *
- * @param[in] mapInputs View of the prevouts spent by the transaction
- * @return maximum number of sigops required to validate this transaction's inputs
- */
-unsigned int GetP2SHSigOpCount(const CTransaction& tx, const CCoinsViewCache& mapInputs);
 
 /**
  * Compute total signature operation cost of a transaction.

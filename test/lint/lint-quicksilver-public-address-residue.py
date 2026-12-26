@@ -37,8 +37,6 @@ SCOPES = [
 
 SKIP_PATHS = {
     Path("test/lint/lint-quicksilver-public-address-residue.py"),
-    # Serialized PSQT fixture whose outputs still decode to historical bcrt1 scripts.
-    Path("test/functional/data/rpc_psqt.json"),
     # Decoder still names foreign HRPs so it can reject them.
     Path("test/functional/test_framework/address.py"),
     # Keeps one bc1 string as an explicit wrong-prefix fixture.

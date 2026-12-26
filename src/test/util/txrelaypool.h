@@ -6,14 +6,12 @@
 #ifndef QUICKSILVER_TEST_UTIL_TXRELAYPOOL_H
 #define QUICKSILVER_TEST_UTIL_TXRELAYPOOL_H
 
-#include <policy/packages.h>
 #include <txrelaypool.h>
 #include <util/time.h>
 
 namespace node {
 struct NodeContext;
 }
-struct PackageRelayPoolAcceptResult;
 
 CTxRelayPool::Options RelayPoolOptionsForTest(const node::NodeContext& node);
 
@@ -38,15 +36,6 @@ struct TestRelayPoolEntryHelper {
     TestRelayPoolEntryHelper& SigOpsCost(unsigned int _sigopsCost) { sigOpCost = _sigopsCost; return *this; }
     TestRelayPoolEntryHelper& TxWorkSurplus(arith_uint256 _surplus) { txwork_surplus = _surplus; return *this; }
 };
-
-/** Check expected properties for every PackageRelayPoolAcceptResult, regardless of value. Returns
- * a string if an error occurs with error populated, nullopt otherwise. If relaypool is provided,
- * checks that the expected transactions are in relaypool (this should be set to nullptr for a test_accept).
-*/
-std::optional<std::string>  CheckPackageRelayPoolAcceptResult(const Package& txns,
-                                                            const PackageRelayPoolAcceptResult& result,
-                                                            bool expect_valid,
-                                                            const CTxRelayPool* relaypool);
 
 /** One-line wrapper for creating a relaypool changeset with a single transaction
  *  and applying it. */

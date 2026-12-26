@@ -14,6 +14,9 @@
 namespace vault {
 isminetype InputIsMine(const CVault& vault, const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(vault.cs_vault);
 
+/** D8 (F-724, F-726): whether a coin of this script can be spent. Only witness v2 (slhdsa) coins
+ * can, at every height: a secp256k1 coin is never selected and is in no balance. */
+bool IsSpendableAfterSecpSunset(const CScript& script);
 CAmount OutputGetCredit(const CVault& vault, const CTxOut& txout, const isminefilter& filter);
 CAmount TxGetCredit(const CVault& vault, const CTransaction& tx, const isminefilter& filter);
 

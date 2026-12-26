@@ -28,9 +28,9 @@ Every block from height 1 to 20000 pays one of the eight addresses on this
 page. The total equals every coin that exists at height 20100
 (`gettxoutsetinfo` `total_amount`).
 
-None of the founding vault's 16276 coinbase outputs has been spent. The last
-reward claimed, block 20000, has 101 confirmations at height 20100, so every
-reward in the table has matured.
+At that height none of the founding vault's 16276 coinbase outputs had been
+spent. The last reward claimed, block 20000, had 101 confirmations at height
+20100, so every reward in the table had matured.
 
 The 100 blocks from height 20001 to 20100 claimed nothing. The rewards they
 did not claim, 4,906.6017858 Hg, were never created.
@@ -38,9 +38,20 @@ did not claim, 4,906.6017858 Hg, were never created.
 ## What the founding vault holds
 
 The founding vault holds block rewards from the project's miners. Every block
-from height 1 to height 10000 pays this address, and so do the project's
-miners' later blocks through height 19999. None of its coinbase outputs has
-been spent, and no other transaction has paid it.
+from height 1 to height 10000 paid the address above, and so did the project's
+miners' later blocks through height 19999. No other transaction paid it.
+
+The founding vault has since moved these coins twice, each time to an address
+of its own, with no fee, so the amount is unchanged:
+
+- Between heights 24025 and 24097, 41 transactions moved all 16276 coinbase
+  outputs to `hg1qq3s8f38rshgtghslh0ajnsh98q62e2rf00u90r`, before the
+  post-quantum fork.
+- At height 27088, after the fork, one transaction moved those 41 outputs to
+  the slhdsa address
+  `hg1zkpa3eu3jfy0dgd8uzawekcu5gdhc8v6am79sar5pglcxrc53ut9q82dt78`.
+
+The founding vault now holds 807,213.69693768 Hg in that one output.
 
 Height 0 is the genesis coinbase. Its output script is `OP_RETURN`, and the node
 leaves that transaction out of the UTXO set. The outputs start at height 1.
@@ -107,13 +118,14 @@ chain, and naming it keeps the commands on mainnet.
 **The founding vault.**
 
 ```
-quicksilver-cli -chain=main scantxoutset start '["addr(QUPztCykMU4tbcLANCWonrtSUHk2awCazq)"]'
+quicksilver-cli -chain=main scantxoutset start '["addr(hg1zkpa3eu3jfy0dgd8uzawekcu5gdhc8v6am79sar5pglcxrc53ut9q82dt78)"]'
 ```
 
-`success` is true. Each entry in `unspents` has a `height`, the block that
-created it, and `coinbase`. All of them are `"coinbase": true`, and none has
-been spent. `txouts` on this command is how many outputs were scanned, not how
-many matched.
+`success` is true. `unspents` has one entry, with `amount` 807213.69693768
+and `height` 27088, the block that created it. The same command with
+`QUPztCykMU4tbcLANCWonrtSUHk2awCazq` or
+`hg1qq3s8f38rshgtghslh0ajnsh98q62e2rf00u90r` returns no entries. `txouts` on
+this command is how many outputs were scanned, not how many matched.
 
 **Any block.** A coinbase names the address it paid. Pick a height from 1
 through your node's tip:

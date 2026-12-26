@@ -5,13 +5,14 @@ signatures. Both happen by soft fork at two fixed heights:
 
 | height | name | what starts |
 |---|---|---|
-| `F` (`nPQForkHeight`) | fork | witness v2 (SLH-DSA) rules; new outputs must be witness v2 or `OP_RETURN`; issuance curve I |
-| `S` (`nSecpSunsetHeight`) | sunset | no ECDSA or Schnorr signature verifies any more |
+| `F` (`nPQForkHeight`) | fork | new outputs must be witness v2 or `OP_RETURN`; issuance curve I |
+| `S` (`nSecpSunsetHeight`) | sunset | no ECDSA signature verifies any more |
 
 `S − F` is 288 blocks, one day at the five-minute block target. On main the 1.0
 release fixes `F` at block 27,000 and `S` at block 27,288, as its release notes
-state. On publictest and sandbox both are "never"; sandbox tests set them with
-`-testactivationheight=pqfork@<height>` and `secpsunset@<height>`.
+state. On publictest and sandbox `F` is block 1 and `S` block 2. Sandbox tests
+move them with `-testactivationheight=pqfork@<height>` and
+`secpsunset@<height>`; `pqfork@never` turns both off.
 
 ## Why
 
@@ -43,9 +44,7 @@ no fallback.
 The vault derives these keys from the seed it already holds, so a backup made
 before the fork restores them. See [SLH-DSA key derivation](slhdsa-key-derivation.md).
 
-## Rules from the fork height `F`
-
-### Witness v2
+## Witness v2 (every height)
 
 A witness v2 output with a 32-byte program is spent by a witness of exactly one
 element: the signature. There is no script path and no annex. The signature is
@@ -62,9 +61,7 @@ together with `ANYONECANPAY` stay possible but can be re-ground.
 
 A witness v2 input counts as one signature operation, like P2WPKH.
 
-Before `F`, witness v2 is unencumbered by consensus and refused by relay policy,
-like every other unused witness version. Giving it rules only restricts
-what was valid, which is why this is a soft fork.
+## Rules from the fork height `F`
 
 ### Outputs
 
@@ -77,32 +74,30 @@ keys stay spendable until the sunset, but they can only be paid into witness v2.
 
 From `F` the block subsidy follows curve I: it starts at 5 Hg and falls
 geometrically to the 1 Hg tail at height 1,051,920, then stays at 1 Hg. It never
-exceeds the earlier schedule, so it is also a soft fork. See
+exceeds the earlier schedule, so it is a soft fork. See
 [Tail emission](tail-emission.md).
 
 ## Rule from the sunset height `S`
 
-From `S`, any attempt to verify a non-empty ECDSA or Schnorr signature fails the
+From `S`, any attempt to verify a non-empty ECDSA signature fails the
 script. A coin still locked only by a secp256k1 key at `S` can never move again:
 it is frozen, not stolen. Nothing else changes at `S`.
 
 ## Moving coins
 
-From `F` the vault and the desktop application create witness v2 addresses by
-default, for receiving and for change.
+The vault and the desktop application create only witness v2 addresses, for
+receiving and for change, and spend only witness v2 coins.
 
-Spending from an address reveals its key, and one key covers every coin at the
-address, so each old address has to be emptied all at once:
-
-- `migrationplan` lists every address of the vault that is not yet witness v2
-  and holds coins, and how moving each would go. It changes nothing.
-- `migrateaddress` moves every coin at one address to a new witness v2 address
-  of the same vault. It signs and grinds the transactions and returns them
-  without broadcasting. It is refused before `F` and from `S`.
+On main, coins at older addresses had to move between `F` and `S`. Spending from
+an address reveals its key, and one key covers every coin at the address, so
+1.0's `migrationplan` and `migrateaddress` emptied each old address all at once.
+Both RPCs were removed once the sunset had passed (F-726). A secp256k1 coin is
+now in no balance and is never selected; `listunspent` lists it with
+`spendable` false.
 
 Large transactions need more proof of work, and a witness v2 spend is about 8 KB
-per input. A big migration can grind for hours. The vault must stay unlocked
-for the whole grind, because it signs after the grind.
+per input. The vault must stay unlocked for the whole grind, because it signs
+after the grind.
 
 ## Relay
 

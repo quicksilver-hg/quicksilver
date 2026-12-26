@@ -65,7 +65,7 @@ class QuicksilverNoFeeRpcsTest(QuicksilverTestFramework):
             assert_raises_rpc_error(-32601, "Method not found", node.__getattr__(method), *args)
 
         self.log.info("Fund node vault and MiniVault")
-        vault_addr = node.getnewaddress(address_type="bech32")
+        vault_addr = node.getnewaddress()
         self.generatetoaddress(node, COINBASE_MATURITY + 1, vault_addr)
         minivault = MiniVault(node)
         self.generate(minivault, COINBASE_MATURITY + 1)
@@ -80,24 +80,21 @@ class QuicksilverNoFeeRpcsTest(QuicksilverTestFramework):
         assert_no_fee_keys(funded_psqt, "vaultcreatefundedpsqt")
         assert_equal(set(funded_psqt.keys()), {"psqt", "changepos"})
 
-        self.log.info("Check relaypool/package RPCs omit fee fields")
+        self.log.info("Check relaypool RPCs omit fee fields")
         test_tx = minivault.create_self_transfer()
         test_accept = node.testrelaypoolaccept([test_tx["hex"]])[0]
         assert_equal(test_accept["allowed"], True)
         assert_no_fee_keys(test_accept, "testrelaypoolaccept")
 
-        package_tx = minivault.create_self_transfer()
-        package_result = node.submitpackage([package_tx["hex"]])
-        assert_equal(package_result["package_msg"], "success")
-        assert_no_fee_keys(package_result, "submitpackage")
+        pool_tx = minivault.send_self_transfer(from_node=node)
 
-        relaypool_entry = node.getrelaypoolentry(package_tx["txid"])
+        relaypool_entry = node.getrelaypoolentry(pool_tx["txid"])
         assert_no_fee_keys(relaypool_entry, "getrelaypoolentry")
 
         self.log.info("Check getblocktemplate transaction entries omit fee fields")
-        tmpl = node.getblocktemplate({"rules": ["segwit"]})
+        tmpl = node.getblocktemplate({})
         assert_no_fee_keys(tmpl["transactions"], "getblocktemplate.transactions")
-        assert package_tx["txid"] in [tx["txid"] for tx in tmpl["transactions"]]
+        assert pool_tx["txid"] in [tx["txid"] for tx in tmpl["transactions"]]
 
         self.log.info("Quicksilver removed fee/prioritization RPC surface: PASS")
 

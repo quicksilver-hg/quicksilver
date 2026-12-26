@@ -753,7 +753,7 @@ applies. They should be used as follows:
 - `LogWarning(HgLog::CATEGORY, fmt, params...)` should be used in place of
   `LogInfo` for severe problems that the node admin should address, but are not
   severe enough to warrant shutting down the node (e.g., system time
-  appears to be wrong, unknown soft fork appears to have activated).
+  appears to be wrong).
 
 - `LogTrace(HgLog::CATEGORY, fmt, params...)` should be used in place of
   `LogDebug` for log messages that would be unusable on a production
@@ -1439,11 +1439,11 @@ A few guidelines for introducing and reviewing new RPC interfaces:
     new RPC is replacing a deprecated RPC, to avoid both RPCs confusingly
     showing up in the command list.
 
-- Use *invalid* bech32 addresses (e.g. in the constant array `EXAMPLE_ADDRESS`) for
+- Use *invalid* witness v2 addresses (e.g. in the constant array `EXAMPLE_ADDRESS`) for
   `RPCExamples` help documentation.
 
-  - *Rationale*: Prevent accidental transactions by users and encourage the use
-    of bech32 addresses by default.
+  - *Rationale*: Prevent accidental transactions by users, and show the only
+    address type the vault pays.
 
 - Use the `UNIX_EPOCH_TIME` constant when describing UNIX epoch time or
   timestamps in the documentation.

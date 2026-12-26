@@ -95,7 +95,7 @@ void PSQTOperationsDialog::openWithPSQT(PartiallySignedQuicksilverTransaction ps
     bool complete = FinalizePSQT(psqtx); // Make sure all existing signatures are fully combined before checking for completeness.
     if (m_vault_model) {
         size_t n_could_sign;
-        const auto err{m_vault_model->vault().fillPSQT(SIGHASH_ALL, /*sign=*/false, /*bip32derivs=*/true, &n_could_sign, m_transaction_data, complete)};
+        const auto err{m_vault_model->vault().fillPSQT(SIGHASH_ALL, /*sign=*/false, &n_could_sign, m_transaction_data, complete)};
         if (err) {
             // Ruling 1 A (2026-11-27): this vault can't process the PSQT, but it
             // is a valid one, so Copy and Save stay on, as before c05b-10.
@@ -135,7 +135,7 @@ void PSQTOperationsDialog::signTransaction()
 
         bool complete;
         size_t n_signed;
-        const auto err{m_vault_model->vault().fillPSQT(SIGHASH_DEFAULT, /*sign=*/true, /*bip32derivs=*/true, &n_signed, m_transaction_data, complete)};
+        const auto err{m_vault_model->vault().fillPSQT(SIGHASH_DEFAULT, /*sign=*/true, &n_signed, m_transaction_data, complete)};
 
         if (err) {
             showStatus(tr("Failed to sign transaction: %1")
@@ -304,7 +304,7 @@ size_t PSQTOperationsDialog::couldSignInputs() {
 
     size_t n_signed;
     bool complete;
-    const auto err{m_vault_model->vault().fillPSQT(SIGHASH_ALL, /*sign=*/false, /*bip32derivs=*/false, &n_signed, m_transaction_data, complete)};
+    const auto err{m_vault_model->vault().fillPSQT(SIGHASH_ALL, /*sign=*/false, &n_signed, m_transaction_data, complete)};
 
     if (err) {
         return 0;

@@ -5,25 +5,24 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Encode and decode Quicksilver addresses.
 
-- base58 P2PKH and P2SH addresses.
-- bech32 segwit v0 P2WPKH and P2WSH addresses.
-- bech32m segwit v1 P2TR addresses."""
+- base58 P2PKH addresses.
+- bech32 segwit v0 P2WPKH addresses.
+- bech32m witness v2 (SLH-DSA) addresses.
+
+P2SH, P2WSH and P2TR have no address form (F-726)."""
 
 import enum
 import unittest
 
 from .script import (
-    CScript,
     hash160,
     hash256,
-    sha256,
 )
 from .key import ECKey
 from .util import assert_equal
 from test_framework.script_util import (
     keyhash_to_p2pkh_script,
     program_to_witness_script,
-    scripthash_to_p2sh_script,
 )
 from test_framework.segwit_addr import (
     decode_segwit_address,
@@ -35,8 +34,10 @@ from test_framework.segwit_addr import (
 # address, which the vault no longer pays and the relay pool no longer takes (F-677).
 ADDRESS_SHG1_UNSPENDABLE = 'shg1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqtsgs9d'
 ADDRESS_SHG1_UNSPENDABLE_DESCRIPTOR = 'addr(shg1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqtsgs9d)#fdg35ja4'
-# Coins sent to this address can be spent with a witness stack of just OP_TRUE
-ADDRESS_SHG1_P2WSH_OP_TRUE = 'shg1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsq4tf2w7'
+# F-726: the witness v2 address of the all-zero 32-byte program. No SLH-DSA key is known for it, so
+# coins paid to it can't be spent; it is the post-fork counterpart of the one above.
+ADDRESS_SHG1_V2_UNSPENDABLE = 'shg1zqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqk73dm0'
+ADDRESS_SHG1_V2_UNSPENDABLE_DESCRIPTOR = 'addr(shg1zqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqk73dm0)#wdpqumwm'
 # The MiniVault's default address (create_deterministic_address_shg1_p2wpkh)
 DETERMINISTIC_P2WPKH_ADDRESS = 'shg1q8g7nydwvxhjs7r3y6c2t5g46geud9yjk80zlxd'
 
@@ -49,10 +50,12 @@ class AddressType(enum.Enum):
 b58chars = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
 
 QCKS_PUBKEY_ADDRESS = 63
-QCKS_SCRIPT_ADDRESS = 125
 QCKS_SECRET_KEY = 170
 QCKS_BECH32_HRP = "shg"
 QCKS_MAIN_BECH32_HRP = "hg"
+QCKS_PUBLICTEST_BECH32_HRP = "phg"
+# kernel/chainparams.cpp bech32_hrp of main, publictest and sandbox.
+QCKS_BECH32_HRPS = (QCKS_MAIN_BECH32_HRP, QCKS_PUBLICTEST_BECH32_HRP, QCKS_BECH32_HRP)
 
 
 def create_deterministic_address_shg1_p2wpkh(tag_name=None):
@@ -120,17 +123,9 @@ def keyhash_to_p2pkh(hash, main=False):
     assert len(hash) == 20
     return byte_to_base58(hash, QCKS_PUBKEY_ADDRESS)
 
-def scripthash_to_p2sh(hash, main=False):
-    assert len(hash) == 20
-    return byte_to_base58(hash, QCKS_SCRIPT_ADDRESS)
-
 def key_to_p2pkh(key, main=False):
     key = check_key(key)
     return keyhash_to_p2pkh(hash160(key), main)
-
-def script_to_p2sh(script, main=False):
-    script = check_script(script)
-    return scripthash_to_p2sh(hash160(script), main)
 
 def program_to_witness(version, program, main=False):
     if (type(program) is str):
@@ -140,17 +135,9 @@ def program_to_witness(version, program, main=False):
     assert version > 0 or len(program) in [20, 32]
     return encode_segwit_address(QCKS_MAIN_BECH32_HRP if main else QCKS_BECH32_HRP, version, program)
 
-def script_to_p2wsh(script, main=False):
-    script = check_script(script)
-    return program_to_witness(0, sha256(script), main)
-
 def key_to_p2wpkh(key, main=False):
     key = check_key(key)
     return program_to_witness(0, hash160(key), main)
-
-def output_key_to_p2tr(key, main=False):
-    assert len(key) == 32
-    return program_to_witness(1, key, main)
 
 
 def check_key(key):
@@ -160,17 +147,10 @@ def check_key(key):
         return key
     assert False
 
-def check_script(script):
-    if (type(script) is str):
-        script = bytes.fromhex(script)  # Assuming this is hex string
-    if (type(script) is bytes or type(script) is CScript):
-        return script
-    assert False
-
 
 def bech32_to_bytes(address):
     hrp = address.split('1')[0]
-    if hrp not in ['hg', 'phg', 'shg', 'bc', 'tb', 'bcrt']:
+    if hrp not in QCKS_BECH32_HRPS:
         return (None, None)
     version, payload = decode_segwit_address(hrp, address)
     if version is None:
@@ -186,9 +166,6 @@ def address_to_scriptpubkey(address):
     payload, version = base58_to_byte(address)
     if version == QCKS_PUBKEY_ADDRESS:
         return keyhash_to_p2pkh_script(payload)
-    elif version == QCKS_SCRIPT_ADDRESS:
-        return scripthash_to_p2sh_script(payload)
-    # TODO: also support other address formats
     else:
         assert False
 
@@ -212,10 +189,19 @@ class TestFrameworkScript(unittest.TestCase):
         check_base58(bytes.fromhex('00000041c1eaf111802559bad61b60d62b1f897c63928a'), 0)
 
 
+    def test_v2_unspendable(self):
+        """F-726: the v2 constants are the all-zero witness v2 program and its checksummed descriptor."""
+        from .descriptors import descsum_create
+        self.assertEqual(program_to_witness(2, bytes(32)), ADDRESS_SHG1_V2_UNSPENDABLE)
+        self.assertEqual(descsum_create(f"addr({ADDRESS_SHG1_V2_UNSPENDABLE})"), ADDRESS_SHG1_V2_UNSPENDABLE_DESCRIPTOR)
+
     def test_bech32_decode(self):
         def check_bech32_decode(payload, version):
-            hrp = "tb"
-            self.assertEqual(bech32_to_bytes(encode_segwit_address(hrp, version, payload)), (version, payload))
+            for hrp in QCKS_BECH32_HRPS:
+                self.assertEqual(bech32_to_bytes(encode_segwit_address(hrp, version, payload)), (version, payload))
+            # Another network's human-readable part is not an address here.
+            for hrp in ("bc", "tb", "bcrt"):
+                self.assertEqual(bech32_to_bytes(encode_segwit_address(hrp, version, payload)), (None, None))
 
         check_bech32_decode(bytes.fromhex('36e3e2a33f328de12e4b43c515a75fba2632ecc3'), 0)
         check_bech32_decode(bytes.fromhex('823e9790fc1d1782321140d4f4aa61aabd5e045b'), 0)

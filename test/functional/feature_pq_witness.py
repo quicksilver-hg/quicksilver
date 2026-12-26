@@ -4,7 +4,8 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Witness v2 (SLH-DSA-SHA2-128s) and the secp256k1 sunset (F-724) on sandbox.
 
--testactivationheight=pqfork@N starts the witness v2 rules with block N, and
+A 32-byte witness v2 program is an SLH-DSA public key at every height.
+-testactivationheight=pqfork@N sets the fork at block N, and
 -testactivationheight=secpsunset@M makes secp256k1 signatures invalid from block M.
 Relay policy applies each rule from the block the next transaction would go into.
 From the fork a block may create only witness v2 and OP_RETURN outputs (D8), so
@@ -19,7 +20,7 @@ from test_framework.blocktools import (
     next_congestion_multiplier,
     quicksilver_sandbox_subsidy_sats,
 )
-from test_framework.address import program_to_witness
+from test_framework.address import base58_to_byte, program_to_witness
 from test_framework.cuckatoo import solve_trivial
 from test_framework.key import ECKey
 from test_framework.messages import (
@@ -41,6 +42,7 @@ from test_framework.script import (
     PQSignatureHash,
     SIGHASH_ALL,
     SIGHASH_ANYONECANPAY,
+    sign_input_legacy,
     sign_input_segwitv0,
 )
 from test_framework.script_util import key_to_p2pkh_script, key_to_p2wpkh_script
@@ -72,7 +74,7 @@ class PQWitnessTest(QuicksilverTestFramework):
 
     def spend_coinbase(self, height, scripts):
         """Spend the coinbase of block `height` (paid to the node's deterministic P2PKH key) to `scripts`,
-        splitting the value evenly; signed by the node, then proved at the tip."""
+        splitting the value evenly; signed here with that key, then proved at the tip."""
         node = self.nodes[0]
         outpoint, value = self.coinbase_outpoint(height)
         tx = CTransaction()
@@ -81,9 +83,13 @@ class PQWitnessTest(QuicksilverTestFramework):
         share = value // len(scripts)
         tx.vout = [CTxOut(share, spk) for spk in scripts]
         tx.vout[-1].nValue += value - share * len(scripts)
-        signed = node.signrawtransactionwithkey(tx.serialize().hex(), [node.get_deterministic_priv_key().key])
-        assert signed["complete"]
-        return tx_from_hex(prove_raw_tx_pow(signed["hex"], node))
+        secret, _ = base58_to_byte(node.get_deterministic_priv_key().key)
+        key = ECKey()
+        key.set(secret[:32], compressed=len(secret) == 33)
+        pubkey = key.get_pubkey().get_bytes()
+        tx.vin[0].scriptSig = CScript([pubkey])
+        sign_input_legacy(tx, 0, key_to_p2pkh_script(pubkey), key)
+        return tx_from_hex(prove_raw_tx_pow(tx.serialize().hex(), node))
 
     def v2_spend(self, prev, n, *, hash_type=0, sig=None, spk=None, anchor_height=None):
         """Spend prev:n (a witness v2 output of self.pq_pk) to spk, signed in Python. By default
@@ -117,7 +123,7 @@ class PQWitnessTest(QuicksilverTestFramework):
         """A solved block on the tip with these transactions and a subsidy-only coinbase, paid by
         default to OP_RETURN, which is allowed on both sides of the fork (D8)."""
         node = self.nodes[0]
-        tmpl = node.getblocktemplate({"rules": ["segwit"]})
+        tmpl = node.getblocktemplate({})
         height = tmpl["height"]
         block = CBlock()
         block.nVersion = tmpl["version"]
@@ -158,6 +164,16 @@ class PQWitnessTest(QuicksilverTestFramework):
         assert_equal(len(node.getpeerinfo()), 1)
         node.disconnect_p2ps()
 
+    def relay_from_peer_punished(self, tx, fragment):
+        """A peer relays tx, which fails consensus with `fragment`: the peer is disconnected."""
+        node = self.nodes[0]
+        peer = node.add_p2p_connection(P2PInterface())
+        with node.assert_debug_log(expected_msgs=[fragment, "Misbehaving"]):
+            peer.send_message(msg_tx(tx))
+            peer.wait_for_disconnect()
+        assert tx.rehash() not in node.getrawrelaypool()
+        node.disconnect_p2ps()
+
     def mine(self, n):
         """Mine n blocks paying witness v2: from the fork no other coinbase output is allowed (D8)."""
         self.generatetoaddress(self.nodes[0], n, self.v2_addr)
@@ -187,23 +203,20 @@ class PQWitnessTest(QuicksilverTestFramework):
 
         self.generate(node, 110)
 
-        self.log.info("Before the fork: creating a 32-byte witness v2 output is non-standard")
+        self.log.info("Before the fork: a block may create a 32-byte witness v2 output")
         create = self.spend_coinbase(1, [v2, v2])
-        self.assert_rejected(create, "scriptpubkey")
-        self.log.info("... but valid in a block")
         assert_equal(node.submitblock(self.block_with([create]).serialize().hex()), None)
         assert_equal(node.getblockcount(), 111)
 
-        self.log.info("Before the fork: a valid witness v2 spend is refused by policy")
-        # Paid to P2WPKH: before the fork a new witness v2 output would be refused first.
-        good = self.v2_spend(create, 0, spk=self.p2wpkh)
-        assert_equal(len(good.wit.vtxinwit[0].scriptWitness.stack[0]), slhdsa.SIGNATURE_SIZE)
-        self.assert_rejected(good, "non-mandatory-script-verify-flag (Witness version reserved for soft-fork upgrades)")
-
-        self.log.info("Before the fork: an invalid witness v2 spend in a block is accepted (anyone can spend)")
+        self.log.info("Before the fork: an invalid witness v2 spend is refused by consensus, in the relay pool and in a block")
+        # A witness of the right size, so relay policy's witness shape check passes and the script fails.
+        bad_sig = self.v2_spend(create, 1, sig=bytes([1]) * slhdsa.SIGNATURE_SIZE, spk=self.p2wpkh)
+        self.assert_rejected(bad_sig, "mandatory-script-verify-flag-failed (Invalid SLH-DSA signature)")
+        self.relay_from_peer_punished(bad_sig, "Invalid SLH-DSA signature")
+        assert_equal(node.submitblock(self.block_with([bad_sig]).serialize().hex()), "mandatory-script-verify-flag-failed (Invalid SLH-DSA signature)")
         junk = self.v2_spend(create, 1, sig=b"\x01", spk=self.p2wpkh)
-        assert_equal(node.submitblock(self.block_with([junk]).serialize().hex()), None)
-        assert_equal(node.getblockcount(), 112)
+        assert_equal(node.submitblock(self.block_with([junk]).serialize().hex()), "mandatory-script-verify-flag-failed (Invalid SLH-DSA signature size)")
+        assert_equal(node.getblockcount(), 111)
 
         self.log.info("Fund a P2WPKH output for the sunset checks")
         p2wpkh_fund = self.spend_coinbase(2, [self.p2wpkh])
@@ -244,8 +257,8 @@ class PQWitnessTest(QuicksilverTestFramework):
         self.log.info("After the fork: an invalid witness v2 spend is refused, in the relay pool and in a block")
         # A genuine SLH-DSA signature, but over another transaction.
         stolen = self.v2_spend(create2, 0, sig=good.wit.vtxinwit[0].scriptWitness.stack[0])
-        self.assert_rejected(stolen, "non-mandatory-script-verify-flag (Invalid SLH-DSA signature)")
-        self.relay_from_peer(stolen, "Invalid SLH-DSA signature")
+        self.assert_rejected(stolen, "mandatory-script-verify-flag-failed (Invalid SLH-DSA signature)")
+        self.relay_from_peer_punished(stolen, "Invalid SLH-DSA signature")
         result = node.submitblock(self.block_with([stolen]).serialize().hex())
         assert result is not None and "Invalid SLH-DSA signature" in result, result
         assert_equal(node.getblockcount(), PQ_FORK)
@@ -258,7 +271,7 @@ class PQWitnessTest(QuicksilverTestFramework):
         reground.rehash()
         assert reground.hash != signed.hash
         assert_equal(reground.wit.vtxinwit[0].scriptWitness.stack, signed.wit.vtxinwit[0].scriptWitness.stack)
-        self.assert_rejected(reground, "non-mandatory-script-verify-flag (Invalid SLH-DSA signature)")
+        self.assert_rejected(reground, "mandatory-script-verify-flag-failed (Invalid SLH-DSA signature)")
         result = node.submitblock(self.block_with([reground]).serialize().hex())
         assert result is not None and "Invalid SLH-DSA signature" in result, result
         res = self.accept_result(signed)

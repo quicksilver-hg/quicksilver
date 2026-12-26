@@ -7,7 +7,6 @@
 #define QUICKSILVER_NODE_TXDOWNLOADMAN_H
 
 #include <net.h>
-#include <policy/packages.h>
 #include <txorphanage.h>
 
 #include <chrono>
@@ -57,54 +56,17 @@ struct TxDownloadConnectionInfo {
     /** Whether this peer supports wtxid relay. */
     const bool m_wtxid_relay;
 };
-struct PackageToValidate {
-    Package m_txns;
-    std::vector<NodeId> m_senders;
-    /** Construct a 1-parent-1-child package. */
-    explicit PackageToValidate(const CTransactionRef& parent,
-                               const CTransactionRef& child,
-                               NodeId parent_sender,
-                               NodeId child_sender) :
-        m_txns{parent, child},
-        m_senders{parent_sender, child_sender}
-    {}
-
-    // Move ctor
-    PackageToValidate(PackageToValidate&& other) : m_txns{std::move(other.m_txns)}, m_senders{std::move(other.m_senders)} {}
-    // Copy ctor
-    PackageToValidate(const PackageToValidate& other) = default;
-
-    // Move assignment
-    PackageToValidate& operator=(PackageToValidate&& other) {
-        this->m_txns = std::move(other.m_txns);
-        this->m_senders = std::move(other.m_senders);
-        return *this;
-    }
-
-    std::string ToString() const {
-        Assume(m_txns.size() == 2);
-        return strprintf("parent %s (wtxid=%s, sender=%d) + child %s (wtxid=%s, sender=%d)",
-                         m_txns.front()->GetHash().ToString(),
-                         m_txns.front()->GetWitnessHash().ToString(),
-                         m_senders.front(),
-                         m_txns.back()->GetHash().ToString(),
-                         m_txns.back()->GetWitnessHash().ToString(),
-                         m_senders.back());
-    }
-};
 struct RejectedTxTodo
 {
     bool m_should_add_extra_compact_tx;
     std::vector<Txid> m_unique_parents;
-    std::optional<PackageToValidate> m_package_to_validate;
 };
 
 
 /**
  * Class responsible for deciding what transactions to request and, once
- * downloaded, whether and how to validate them. It is also responsible for
- * deciding what transaction packages to validate and how to resolve orphan
- * transactions. Its data structures include TxRequestTracker for scheduling
+ * downloaded, whether to validate them. It is also responsible for
+ * resolving orphan transactions. Its data structures include TxRequestTracker for scheduling
  * requests, rolling bloom filters for remembering transactions that have
  * already been {accepted, rejected, confirmed}, an orphanage, and a registry of
  * each peer's transaction relay-related information.
@@ -112,7 +74,7 @@ struct RejectedTxTodo
  * Caller needs to interact with TxDownloadManager:
  * - ValidationInterface callbacks.
  * - When a potential transaction relay peer connects or disconnects.
- * - When a transaction or package is accepted or rejected from relaypool
+ * - When a transaction is accepted or rejected from relaypool
  * - When a inv, notfound, or tx message is received
  * - To get instructions for which getdata messages to send
  *
@@ -154,13 +116,9 @@ public:
     /** Respond to transaction rejected from relaypool */
     RejectedTxTodo RelayPoolRejectedTx(const CTransactionRef& ptx, const TxValidationState& state, NodeId nodeid, bool first_time_failure);
 
-    /** Respond to package rejected from relaypool */
-    void RelayPoolRejectedPackage(const Package& package);
-
     /** Marks a tx as ReceivedResponse in txrequest and checks whether AlreadyHaveTx.
-     * Return a bool indicating whether this tx should be validated. If false, optionally, a
-     * PackageToValidate. */
-    std::pair<bool, std::optional<PackageToValidate>> ReceivedTx(NodeId nodeid, const CTransactionRef& ptx);
+     * Return a bool indicating whether this tx should be validated. */
+    bool ReceivedTx(NodeId nodeid, const CTransactionRef& ptx);
 
     /** Whether there are any orphans to reconsider for this peer. */
     bool HaveMoreWork(NodeId nodeid) const;

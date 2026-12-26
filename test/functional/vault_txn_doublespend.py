@@ -6,7 +6,7 @@
 """Test the vault accounts properly when there is a double-spend conflict."""
 
 from test_framework.test_framework import QuicksilverTestFramework
-from test_framework.txpow import prove_raw_tx_pow
+from test_framework.txpow import prove_then_sign
 from test_framework.util import (
     assert_equal,
 )
@@ -48,11 +48,12 @@ class TxnMallTest(QuicksilverTestFramework):
 
         node0_starting_balance = self.nodes[0].getbalance()
         node1_starting_balance = self.nodes[1].getbalance()
-        fund_foo_amount = 900
-        fund_bar_amount = 200
-        doublespend_amount = 1000
-        tx1_amount = 400
-        tx2_amount = 100
+        # A hundredth of the upstream amounts: the cache chain's coinbases follow Curve I (at most 5 Hg).
+        fund_foo_amount = 9
+        fund_bar_amount = 2
+        doublespend_amount = 10
+        tx1_amount = 4
+        tx2_amount = 1
 
         # Assign coins to foo and bar addresses:
         node0_address_foo = self.nodes[0].getnewaddress()
@@ -80,10 +81,11 @@ class TxnMallTest(QuicksilverTestFramework):
         outputs[change_address] = fund_foo_amount + fund_bar_amount - doublespend_amount
         rawtx = self.nodes[0].createrawtransaction(inputs, [{address: amount} for address, amount in outputs.items()])
         rawtx = self.nodes[0].fundrawtransaction(rawtx, {"add_inputs": False})["hex"]
-        doublespend = self.nodes[0].signrawtransactionwithvault(rawtx)
+        # The inputs are witness v2 (slhdsa-only outputs from block 1): prove, then sign (F-623).
+        doublespend = prove_then_sign(self.nodes[0], rawtx, node=self.nodes[0])
         assert_equal(doublespend["complete"], True)
 
-        # Create two spends using 1 50 Hg coin each
+        # Create two spends using one coin each
         txid1 = self.spend_utxo(fund_foo_utxo, [{node1_address: tx1_amount}])
         txid2 = self.spend_utxo(fund_bar_utxo, [{node1_address: tx2_amount}])
 
@@ -111,7 +113,7 @@ class TxnMallTest(QuicksilverTestFramework):
         # Now give doublespend and its parents to miner:
         self.nodes[2].sendrawtransaction(fund_foo_tx["hex"])
         self.nodes[2].sendrawtransaction(fund_bar_tx["hex"])
-        doublespend_txid = self.nodes[2].sendrawtransaction(prove_raw_tx_pow(doublespend["hex"], self.nodes[2]))
+        doublespend_txid = self.nodes[2].sendrawtransaction(doublespend["hex"])
         # ... mine a block...
         self.generate(self.nodes[2], 1, sync_fun=self.no_op)
 

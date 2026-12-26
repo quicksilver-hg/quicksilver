@@ -8,11 +8,9 @@
 #include <chainparams.h>
 #include <node/context.h>
 #include <node/relaypool_args.h>
-#include <policy/replacement.h>
 #include <txrelaypool.h>
 #include <util/check.h>
 #include <util/time.h>
-#include <util/translation.h>
 #include <validation.h>
 
 #include <type_traits>
@@ -58,100 +56,6 @@ CTxRelayPoolEntry TestRelayPoolEntryHelper::FromTx(const CMutableTransaction& tx
 CTxRelayPoolEntry TestRelayPoolEntryHelper::FromTx(const CTransactionRef& tx) const
 {
     return CTxRelayPoolEntry{tx, TicksSinceEpoch<std::chrono::seconds>(time), nHeight, m_sequence, spendsCoinbase, sigOpCost, lp, txwork_surplus};
-}
-
-std::optional<std::string> CheckPackageRelayPoolAcceptResult(const Package& txns,
-                                                           const PackageRelayPoolAcceptResult& result,
-                                                           bool expect_valid,
-                                                           const CTxRelayPool* relaypool)
-{
-    if (expect_valid) {
-        if (result.m_state.IsInvalid()) {
-            return strprintf("Package validation unexpectedly failed: %s", result.m_state.ToString());
-        }
-    } else {
-        if (result.m_state.IsValid()) {
-            return strprintf("Package validation unexpectedly succeeded. %s", result.m_state.ToString());
-        }
-    }
-    // A package-wide failure has no per-transaction results, regardless of
-    // which package result type reports it.
-    if (!expect_valid && result.m_tx_results.empty()) return std::nullopt;
-    if (txns.size() != result.m_tx_results.size()) {
-        return strprintf("txns size %u does not match tx results size %u", txns.size(), result.m_tx_results.size());
-    }
-    for (const auto& tx : txns) {
-        const auto& wtxid = tx->GetWitnessHash();
-        if (result.m_tx_results.count(wtxid) == 0) {
-            return strprintf("result not found for tx %s", wtxid.ToString());
-        }
-
-        const auto& atmp_result = result.m_tx_results.at(wtxid);
-        const bool valid{atmp_result.m_result_type == RelayPoolAcceptResult::ResultType::VALID};
-        if (expect_valid && atmp_result.m_state.IsInvalid()) {
-            return strprintf("tx %s unexpectedly failed: %s", wtxid.ToString(), atmp_result.m_state.ToString());
-        }
-
-        // Each subpackage is allowed MAX_REPLACEMENT_CANDIDATES replacements (only checking individually here)
-        if (atmp_result.m_replaced_transactions.size() > MAX_REPLACEMENT_CANDIDATES) {
-            return strprintf("tx %s result replaced too many transactions",
-                                wtxid.ToString());
-        }
-
-        // Replacements can't happen for subpackages larger than 2
-        if (!atmp_result.m_replaced_transactions.empty() &&
-            atmp_result.m_package_wtxids.has_value() && atmp_result.m_package_wtxids.value().size() > 2) {
-             return strprintf("tx %s was part of a too-large package replacement subpackage",
-                                wtxid.ToString());
-        }
-
-        if (!atmp_result.m_replaced_transactions.empty() && relaypool) {
-            LOCK(relaypool->cs);
-            // If replacements occurred and it used 2 transactions, this is a package replacement and should result in a cluster of size 2
-            if (atmp_result.m_package_wtxids.has_value() && atmp_result.m_package_wtxids.value().size() == 2) {
-                const auto cluster = relaypool->GatherClusters({tx->GetHash()});
-                if (cluster.size() != 2) return strprintf("tx %s has too many ancestors or descendants for a package replacement", wtxid.ToString());
-            }
-        }
-
-        // m_vsize should exist iff the result was VALID or RELAYPOOL_ENTRY.
-        const bool relaypool_entry{atmp_result.m_result_type == RelayPoolAcceptResult::ResultType::RELAYPOOL_ENTRY};
-        if (atmp_result.m_vsize.has_value() != (valid || relaypool_entry)) {
-            return strprintf("tx %s result should %shave m_vsize", wtxid.ToString(), valid || relaypool_entry ? "" : "not ");
-        }
-
-        // m_other_wtxid should exist iff the result was DIFFERENT_WITNESS
-        const bool diff_witness{atmp_result.m_result_type == RelayPoolAcceptResult::ResultType::DIFFERENT_WITNESS};
-        if (atmp_result.m_other_wtxid.has_value() != diff_witness) {
-            return strprintf("tx %s result should %shave m_other_wtxid", wtxid.ToString(), diff_witness ? "" : "not ");
-        }
-
-        // m_package_wtxids should exist iff the result was valid.
-        if (atmp_result.m_package_wtxids.has_value() != valid) {
-            return strprintf("tx %s result should %shave m_package_wtxids",
-                                    wtxid.ToString(), valid ? "" : "not ");
-        }
-
-        if (relaypool) {
-            // The tx by txid should be in the relaypool iff the result was not INVALID.
-            const bool txid_in_relaypool{atmp_result.m_result_type != RelayPoolAcceptResult::ResultType::INVALID};
-            if (relaypool->exists(GenTxid::Txid(tx->GetHash())) != txid_in_relaypool) {
-                return strprintf("tx %s should %sbe in relay pool", wtxid.ToString(), txid_in_relaypool ? "" : "not ");
-            }
-            // Additionally, if the result was DIFFERENT_WITNESS, we shouldn't be able to find the tx in relaypool by wtxid.
-            if (tx->HasWitness() && atmp_result.m_result_type == RelayPoolAcceptResult::ResultType::DIFFERENT_WITNESS) {
-                if (relaypool->exists(GenTxid::Wtxid(wtxid))) {
-                    return strprintf("wtxid %s should not be in relay pool", wtxid.ToString());
-                }
-            }
-            for (const auto& tx_ref : atmp_result.m_replaced_transactions) {
-                if (relaypool->exists(GenTxid::Txid(tx_ref->GetHash()))) {
-                    return strprintf("tx %s should not be in relay pool as it was replaced", tx_ref->GetWitnessHash().ToString());
-                }
-            }
-        }
-    }
-    return std::nullopt;
 }
 
 void AddToRelayPool(CTxRelayPool& tx_pool, const CTxRelayPoolEntry& entry)

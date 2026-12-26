@@ -24,7 +24,10 @@
 #include <vault/vault.h>
 
 #include <optional>
+#include <set>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace vault {
 namespace DBKeys {
@@ -221,6 +224,40 @@ bool VaultBatch::ReadAgentAllotmentRecords(std::vector<AgentAllotmentRecord>& re
 }
 
 VaultBatch::AllotmentRecordsRead VaultBatch::ReadAgentAllotmentRecordsClassified(std::vector<AgentAllotmentRecord>& records)
+{
+    const AllotmentRecordsRead status{ReadAllAgentAllotmentRecords(records)};
+    std::erase_if(records, [](const AgentAllotmentRecord& record) { return !IsSLHAllotmentDescriptorText(record.funding_descriptor); });
+    return status;
+}
+
+/**
+ * F-726 (owner ruling 2026-12-23, 8a): the co-sign flow is gone, and its allotments had a tr()
+ * funding descriptor, which the load drops (DropTaprootDescriptors). An allotment whose funding
+ * descriptor is not slh() is dropped with it, with one log line, so no record names a descriptor
+ * the vault no longer holds. slh() allotments are left as they are.
+ */
+void VaultBatch::DropNonSLHAllotments(CVault* pvault)
+{
+    std::vector<AgentAllotmentRecord> records;
+    if (ReadAllAgentAllotmentRecords(records) != AllotmentRecordsRead::OK) return;
+    std::vector<AgentAllotmentRecord> dropped;
+    std::erase_if(records, [&](const AgentAllotmentRecord& record) {
+        if (IsSLHAllotmentDescriptorText(record.funding_descriptor)) return false;
+        dropped.push_back(record);
+        return true;
+    });
+    if (dropped.empty()) return;
+    const bool erased{WriteAgentAllotmentRecords(records)};
+    for (const AgentAllotmentRecord& record : dropped) {
+        if (erased) {
+            pvault->VaultLogPrintf("Removed allotment %s: its funding descriptor %s is not slh()", record.id, record.funding_descriptor);
+        } else {
+            pvault->VaultLogPrintf("Ignored allotment %s: its funding descriptor %s is not slh(); it could not be removed from the vault file", record.id, record.funding_descriptor);
+        }
+    }
+}
+
+VaultBatch::AllotmentRecordsRead VaultBatch::ReadAllAgentAllotmentRecords(std::vector<AgentAllotmentRecord>& records)
 {
     records.clear();
     DataStream raw{};
@@ -484,7 +521,78 @@ static DataStream PrefixStream(const Args&... args)
     return prefix;
 }
 
-static DBErrors LoadDescriptorVaultRecords(CVault* pvault, DatabaseBatch& batch, int last_client) EXCLUSIVE_LOCKS_REQUIRED(pvault->cs_vault)
+/**
+ * F-726 (owner ruling 2026-12-21): this build has no tr() descriptor. A vault made before D5
+ * holds tr() descriptor records, for which no output was ever created. Drop each one on load,
+ * recognised by its text without parsing it: its descriptor record, its key and cache records,
+ * and any active-ScriptPubKeyMan record that names it. Returns the ids of the dropped descriptors;
+ * the loader skips them even when the vault file cannot be written (a read-only open).
+ */
+static std::set<uint256> DropTaprootDescriptors(CVault* pvault, DatabaseBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(pvault->cs_vault)
+{
+    AssertLockHeld(pvault->cs_vault);
+    std::vector<std::pair<uint256, std::string>> found;
+    if (!ForEachRecord(batch, DBKeys::VAULTDESCRIPTOR, [&](DataStream& key, DataStream& value) {
+            uint256 id;
+            key >> id;
+            std::string descriptor_str;
+            DataStream peek{value};
+            peek >> descriptor_str;
+            if (IsTaprootDescriptorText(descriptor_str)) found.emplace_back(id, std::move(descriptor_str));
+        })) {
+        return {};
+    }
+    if (found.empty()) return {};
+
+    std::set<uint256> dropped;
+    for (const auto& [id, descriptor_str] : found) dropped.insert(id);
+
+    std::vector<std::pair<std::string, uint8_t>> active;
+    for (const auto& spk_key : {DBKeys::ACTIVEEXTERNALSPK, DBKeys::ACTIVEINTERNALSPK}) {
+        if (!ForEachRecord(batch, spk_key, [&](DataStream& key, DataStream& value) {
+                uint8_t output_type;
+                key >> output_type;
+                uint256 id;
+                value >> id;
+                if (dropped.contains(id)) active.emplace_back(spk_key, output_type);
+            })) {
+            active.clear();
+        }
+    }
+
+    const bool began{batch.TxnBegin()};
+    bool erased{began};
+    for (const auto& [id, descriptor_str] : found) {
+        for (const auto& type : {DBKeys::VAULTDESCRIPTOR, DBKeys::VAULTDESCRIPTORCACHE, DBKeys::VAULTDESCRIPTORLHCACHE,
+                                 DBKeys::VAULTDESCRIPTORSLHCACHE, DBKeys::VAULTDESCRIPTORKEY, DBKeys::VAULTDESCRIPTORCKEY,
+                                 DBKeys::VAULTDESCRIPTORSLHKEY, DBKeys::VAULTDESCRIPTORSLHCKEY}) {
+            if (!erased) break;
+            DataStream prefix;
+            prefix << type << id;
+            erased = batch.ErasePrefix(prefix);
+        }
+    }
+    for (const auto& [spk_key, output_type] : active) {
+        if (!erased) break;
+        erased = batch.Erase(std::make_pair(spk_key, output_type));
+    }
+    if (erased) {
+        erased = batch.TxnCommit();
+    } else if (began) {
+        batch.TxnAbort();
+    }
+
+    for (const auto& [id, descriptor_str] : found) {
+        if (erased) {
+            pvault->VaultLogPrintf("Removed tr() descriptor %s: tr() descriptors are no longer supported", descriptor_str);
+        } else {
+            pvault->VaultLogPrintf("Ignored tr() descriptor %s: tr() descriptors are no longer supported; it could not be removed from the vault file", descriptor_str);
+        }
+    }
+    return dropped;
+}
+
+static DBErrors LoadDescriptorVaultRecords(CVault* pvault, DatabaseBatch& batch, int last_client, const std::set<uint256>& dropped) EXCLUSIVE_LOCKS_REQUIRED(pvault->cs_vault)
 {
     AssertLockHeld(pvault->cs_vault);
 
@@ -492,11 +600,12 @@ static DBErrors LoadDescriptorVaultRecords(CVault* pvault, DatabaseBatch& batch,
     int num_keys = 0;
     int num_ckeys= 0;
     LoadResult desc_res = LoadRecords(pvault, batch, DBKeys::VAULTDESCRIPTOR,
-        [&batch, &num_keys, &num_ckeys, &last_client] (CVault* pvault, DataStream& key, DataStream& value, std::string& strErr) {
+        [&batch, &num_keys, &num_ckeys, &last_client, &dropped] (CVault* pvault, DataStream& key, DataStream& value, std::string& strErr) {
         DBErrors result = DBErrors::LOAD_OK;
 
         uint256 id;
         key >> id;
+        if (dropped.contains(id)) return DBErrors::LOAD_OK;
         VaultDescriptor desc;
         try {
             value >> desc;
@@ -731,16 +840,67 @@ static DBErrors LoadDescriptorVaultRecords(CVault* pvault, DatabaseBatch& batch,
     return desc_res.m_result;
 }
 
+/**
+ * F-726 (owner ruling 2026-12-23, 8b): an earlier version could hold address book entries for an
+ * address this build cannot decode (P2TR, P2SH, P2WSH, unknown witness). Drop each such address on
+ * load: its name, purpose and destination-data records, with one log line for the address. Returns
+ * the dropped address strings; the loader skips them even when the vault file cannot be written.
+ */
+static std::set<std::string> DropUndecodableAddresses(CVault* pvault, DatabaseBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(pvault->cs_vault)
+{
+    AssertLockHeld(pvault->cs_vault);
+    std::set<std::string> found;
+    for (const auto& type : {DBKeys::NAME, DBKeys::PURPOSE, DBKeys::DESTDATA}) {
+        if (!ForEachRecord(batch, type, [&](DataStream& key, DataStream&) {
+                std::string address;
+                key >> address;
+                if (!IsValidDestination(DecodeDestination(address))) found.insert(std::move(address));
+            })) {
+            return {};
+        }
+    }
+    if (found.empty()) return {};
+
+    const bool began{batch.TxnBegin()};
+    bool erased{began};
+    for (const std::string& address : found) {
+        for (const auto& type : {DBKeys::NAME, DBKeys::PURPOSE}) {
+            if (!erased) break;
+            erased = batch.Erase(std::make_pair(type, address));
+        }
+        if (!erased) break;
+        DataStream prefix;
+        prefix << DBKeys::DESTDATA << address;
+        erased = batch.ErasePrefix(prefix);
+    }
+    if (erased) {
+        erased = batch.TxnCommit();
+    } else if (began) {
+        batch.TxnAbort();
+    }
+
+    for (const std::string& address : found) {
+        if (erased) {
+            pvault->VaultLogPrintf("Removed address book entry %s: the address no longer decodes", address);
+        } else {
+            pvault->VaultLogPrintf("Ignored address book entry %s: the address no longer decodes; it could not be removed from the vault file", address);
+        }
+    }
+    return found;
+}
+
 static DBErrors LoadAddressBookRecords(CVault* pvault, DatabaseBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(pvault->cs_vault)
 {
     AssertLockHeld(pvault->cs_vault);
     DBErrors result = DBErrors::LOAD_OK;
+    const std::set<std::string> dropped{DropUndecodableAddresses(pvault, batch)};
 
     // Load name record
     LoadResult name_res = LoadRecords(pvault, batch, DBKeys::NAME,
-        [] (CVault* pvault, DataStream& key, DataStream& value, std::string& err) EXCLUSIVE_LOCKS_REQUIRED(pvault->cs_vault) {
+        [&dropped] (CVault* pvault, DataStream& key, DataStream& value, std::string& err) EXCLUSIVE_LOCKS_REQUIRED(pvault->cs_vault) {
         std::string strAddress;
         key >> strAddress;
+        if (dropped.contains(strAddress)) return DBErrors::LOAD_OK;
         std::string label;
         value >> label;
         pvault->m_address_book[DecodeDestination(strAddress)].SetLabel(label);
@@ -750,9 +910,10 @@ static DBErrors LoadAddressBookRecords(CVault* pvault, DatabaseBatch& batch) EXC
 
     // Load purpose record
     LoadResult purpose_res = LoadRecords(pvault, batch, DBKeys::PURPOSE,
-        [] (CVault* pvault, DataStream& key, DataStream& value, std::string& err) EXCLUSIVE_LOCKS_REQUIRED(pvault->cs_vault) {
+        [&dropped] (CVault* pvault, DataStream& key, DataStream& value, std::string& err) EXCLUSIVE_LOCKS_REQUIRED(pvault->cs_vault) {
         std::string strAddress;
         key >> strAddress;
+        if (dropped.contains(strAddress)) return DBErrors::LOAD_OK;
         std::string purpose_str;
         value >> purpose_str;
         std::optional<AddressPurpose> purpose{PurposeFromString(purpose_str)};
@@ -776,9 +937,10 @@ static DBErrors LoadAddressBookRecords(CVault* pvault, DatabaseBatch& batch) EXC
 
     // Load destination data record
     LoadResult dest_res = LoadRecords(pvault, batch, DBKeys::DESTDATA,
-        [] (CVault* pvault, DataStream& key, DataStream& value, std::string& err) EXCLUSIVE_LOCKS_REQUIRED(pvault->cs_vault) {
+        [&dropped] (CVault* pvault, DataStream& key, DataStream& value, std::string& err) EXCLUSIVE_LOCKS_REQUIRED(pvault->cs_vault) {
         std::string strAddress, strKey, strValue;
         key >> strAddress;
+        if (dropped.contains(strAddress)) return DBErrors::LOAD_OK;
         key >> strKey;
         value >> strValue;
         const CTxDestination& dest{DecodeDestination(strAddress)};
@@ -879,7 +1041,7 @@ static DBErrors LoadTxRecords(CVault* pvault, DatabaseBatch& batch) EXCLUSIVE_LO
     return result;
 }
 
-static DBErrors LoadActiveSPKMs(CVault* pvault, DatabaseBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(pvault->cs_vault)
+static DBErrors LoadActiveSPKMs(CVault* pvault, DatabaseBatch& batch, const std::set<uint256>& dropped) EXCLUSIVE_LOCKS_REQUIRED(pvault->cs_vault)
 {
     AssertLockHeld(pvault->cs_vault);
     DBErrors result = DBErrors::LOAD_OK;
@@ -888,11 +1050,12 @@ static DBErrors LoadActiveSPKMs(CVault* pvault, DatabaseBatch& batch) EXCLUSIVE_
     std::set<std::pair<OutputType, bool>> seen_spks;
     for (const auto& spk_key : {DBKeys::ACTIVEEXTERNALSPK, DBKeys::ACTIVEINTERNALSPK}) {
         LoadResult spkm_res = LoadRecords(pvault, batch, spk_key,
-            [&seen_spks, &spk_key] (CVault* pvault, DataStream& key, DataStream& value, std::string& strErr) {
+            [&seen_spks, &spk_key, &dropped] (CVault* pvault, DataStream& key, DataStream& value, std::string& strErr) {
             uint8_t output_type;
             key >> output_type;
             uint256 id;
             value >> id;
+            if (dropped.contains(id)) return DBErrors::LOAD_OK;
 
             bool internal = spk_key == DBKeys::ACTIVEINTERNALSPK;
             const std::optional<OutputType> type{OutputTypeFromStored(output_type)};
@@ -965,8 +1128,9 @@ DBErrors VaultBatch::LoadVault(CVault* pvault)
             return DBErrors::EXTERNAL_SIGNER_SUPPORT_REQUIRED;
         }
 
-        // Load descriptors
-        result = std::max(LoadDescriptorVaultRecords(pvault, *m_batch, last_client), result);
+        // Drop tr() descriptors (F-726), then load descriptors
+        const std::set<uint256> dropped{DropTaprootDescriptors(pvault, *m_batch)};
+        result = std::max(LoadDescriptorVaultRecords(pvault, *m_batch, last_client, dropped), result);
         // Early return if there are unknown descriptors. Later loading of ACTIVEINTERNALSPK and ACTIVEEXTERNALEXPK
         // may reference the unknown descriptor's ID which can result in a misleading corruption error
         // when in reality the vault is simply too new.
@@ -975,11 +1139,14 @@ DBErrors VaultBatch::LoadVault(CVault* pvault)
         // Load address book
         result = std::max(LoadAddressBookRecords(pvault, *m_batch), result);
 
+        // Drop allotments whose funding descriptor is not slh() (F-726)
+        DropNonSLHAllotments(pvault);
+
         // Load tx records
         result = std::max(LoadTxRecords(pvault, *m_batch), result);
 
         // Load SPKMs
-        result = std::max(LoadActiveSPKMs(pvault, *m_batch), result);
+        result = std::max(LoadActiveSPKMs(pvault, *m_batch, dropped), result);
 
         // Load decryption keys
         result = std::max(LoadDecryptionKeys(pvault, *m_batch), result);

@@ -48,7 +48,7 @@ class CongestionMultiplierTest(QuicksilverTestFramework):
     def run_test(self):
         node = self.nodes[0]
         node.createvault(vault_name="cong")
-        addr = node.getnewaddress(address_type="bech32")
+        addr = node.getnewaddress()
 
         # Mature coinbase 1 (COINBASE_MATURITY=100) so we have spendable funds.
         self.generatetoaddress(node, 110, addr)
@@ -58,7 +58,7 @@ class CongestionMultiplierTest(QuicksilverTestFramework):
         assert_equal(self.m_of_tip(node), 1.0)
 
         # --- 2. Rise: one padded tx makes the next block cross target fullness. ---
-        dest = node.getnewaddress(address_type="bech32")
+        dest = node.getnewaddress()
         raw = node.createrawtransaction([], [{dest: 0.01}, {"data": "ab" * PAD_BYTES}])
         funded = node.fundrawtransaction(raw)
         signed = node.signrawtransactionwithvault(funded["hex"])

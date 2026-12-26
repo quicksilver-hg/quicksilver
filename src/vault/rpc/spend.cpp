@@ -16,6 +16,7 @@
 #include <util/translation.h>
 #include <util/vector.h>
 #include <vault/coincontrol.h>
+#include <vault/receive.h>
 #include <vault/rpc/util.h>
 #include <vault/spend.h>
 #include <vault/vault.h>
@@ -97,8 +98,8 @@ static UniValue FinishTransaction(const std::shared_ptr<CVault> pvault, const Un
     bool complete{false};
     const auto sign_proved = [&] {
         psqtx = PartiallySignedQuicksilverTransaction(unsigned_tx);
-        pvault->FillPSQT(psqtx, complete, SIGHASH_DEFAULT, /*sign=*/false, /*bip32derivs=*/true);
-        const auto err{pvault->FillPSQT(psqtx, complete, SIGHASH_DEFAULT, /*sign=*/true, /*bip32derivs=*/false)};
+        pvault->FillPSQT(psqtx, complete, SIGHASH_DEFAULT, /*sign=*/false);
+        const auto err{pvault->FillPSQT(psqtx, complete, SIGHASH_DEFAULT, /*sign=*/true)};
         if (err) {
             throw JSONRPCPSQTError(*err);
         }
@@ -364,19 +365,13 @@ static std::vector<RPCArg> FundTxDoc(bool solving_data = true)
 {
     std::vector<RPCArg> args = {};
     if (solving_data) {
-        args.push_back({"solving_data", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "Keys and scripts needed for producing a final transaction with a dummy signature.\n"
+        args.push_back({"solving_data", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "Public keys and descriptors needed for producing a final transaction with a dummy signature.\n"
         "Used for input sizing during coin selection.",
             {
                 {
                     "pubkeys", RPCArg::Type::ARR, RPCArg::Default{UniValue::VARR}, "Public keys involved in this transaction.",
                     {
                         {"pubkey", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "A public key"},
-                    }
-                },
-                {
-                    "scripts", RPCArg::Type::ARR, RPCArg::Default{UniValue::VARR}, "Scripts involved in this transaction.",
-                    {
-                        {"script", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "A script"},
                     }
                 },
                 {
@@ -454,7 +449,7 @@ CreatedTransactionResult FundTransaction(CVault& vault, const CMutableTransactio
             if (std::optional<OutputType> parsed = ParseOutputType(options["change_type"].get_str())) {
                 coinControl.m_change_type.emplace(parsed.value());
             } else {
-                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Unknown change type '%s'", options["change_type"].get_str()));
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, OnlySLHDSAError().original);
             }
         }
 
@@ -485,22 +480,17 @@ CreatedTransactionResult FundTransaction(CVault& vault, const CMutableTransactio
 
     if (options.exists("solving_data")) {
         const UniValue solving_data = options["solving_data"].get_obj();
+        // F-726 (owner ruling 2026-12-23, 8c): an unknown key, such as the removed `scripts`, is refused.
+        RPCTypeCheckObj(solving_data,
+            {
+                {"pubkeys", UniValueType(UniValue::VARR)},
+                {"descriptors", UniValueType(UniValue::VARR)},
+            },
+            true, true);
         if (solving_data.exists("pubkeys")) {
             for (const UniValue& pk_univ : solving_data["pubkeys"].get_array().getValues()) {
                 const CPubKey pubkey = HexToPubKey(pk_univ.get_str());
                 coinControl.m_external_provider.pubkeys.emplace(pubkey.GetID(), pubkey);
-            }
-        }
-
-        if (solving_data.exists("scripts")) {
-            for (const UniValue& script_univ : solving_data["scripts"].get_array().getValues()) {
-                const std::string& script_str = script_univ.get_str();
-                if (!IsHex(script_str)) {
-                    throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("'%s' is not hex", script_str));
-                }
-                std::vector<unsigned char> script_data(ParseHex(script_str));
-                const CScript script(script_data.begin(), script_data.end());
-                coinControl.m_external_provider.scripts.emplace(CScriptID(script), script);
             }
         }
 
@@ -591,11 +581,10 @@ RPCHelpMan fundrawtransaction()
                 "It will add at most one change output to the outputs.\n"
                 "No existing outputs will be modified.\n"
                 "Note that inputs which were signed may need to be resigned after completion since in/outputs have been added.\n"
-                "The inputs added will not be signed, use signrawtransactionwithkey\n"
-                "or signrawtransactionwithvault for that.\n"
+                "The inputs added will not be signed, use signrawtransactionwithvault for that.\n"
                 "All existing inputs must either have their previous output transaction be in the vault\n"
                 "or be in the UTXO set. Solving data must be provided for non-vault inputs.\n"
-                "Note that all inputs selected must be of standard form and P2SH scripts must be\n"
+                "Note that all inputs selected must be of standard form and their keys must be\n"
                 "available through vault descriptors or the solving_data option.\n"
                 "You can see whether this is the case by checking the \"solvable\" field in the listunspent output.\n"
                 "Funding also solves the transaction's proof-of-work before this call returns.\n",
@@ -612,7 +601,7 @@ RPCHelpMan fundrawtransaction()
                             {"maxconf", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "If add_inputs is specified, require inputs with at most this many confirmations."},
                             {"change_address", RPCArg::Type::STR, RPCArg::DefaultHint{"automatic"}, "The Quicksilver address to receive the change"},
                             {"change_position", RPCArg::Type::NUM, RPCArg::DefaultHint{"random"}, "The index of the change output"},
-                            {"change_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The output type to use. Only valid if change_address is not specified. Options are \"base58\", \"bech32\" and \"slhdsa\"."},
+                            {"change_type", RPCArg::Type::STR, RPCArg::Default{"slhdsa"}, "The output type to use. Only valid if change_address is not specified. The only option is \"slhdsa\"."},
                             {"lock_unspents", RPCArg::Type::BOOL, RPCArg::Default{false}, "Lock selected unspent outputs"},
                             {"input_weights", RPCArg::Type::ARR, RPCArg::Optional::OMITTED, "Inputs and their corresponding weights",
                                 {
@@ -715,14 +704,12 @@ RPCHelpMan signrawtransactionwithvault()
                                     {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The transaction id"},
                                     {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The output number"},
                                     {"output_script", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The output script"},
-                                    {"redeem_script", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "(required for P2SH) redeem script"},
-                                    {"witness_script", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "(required for P2WSH) witness script"},
                                     {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::OMITTED, "(required for Segwit inputs) the amount spent"},
                                 },
                             },
                         },
                     },
-                    {"sighashtype", RPCArg::Type::STR, RPCArg::Default{"DEFAULT for Taproot, ALL otherwise"}, "The signature hash type. Must be one of\n"
+                    {"sighashtype", RPCArg::Type::STR, RPCArg::Default{"DEFAULT for witness v2 (SLH-DSA), ALL otherwise"}, "The signature hash type. Must be one of\n"
             "       \"DEFAULT\"\n"
             "       \"ALL\"\n"
             "       \"NONE\"\n"
@@ -779,7 +766,7 @@ RPCHelpMan signrawtransactionwithvault()
     pvault->chain().findCoins(coins);
 
     // Parse the prevtxs array
-    ParsePrevouts(request.params[1], nullptr, coins);
+    ParsePrevouts(request.params[1], coins);
 
     int nHashType = ParseSighashString(request.params[2]);
 
@@ -836,7 +823,7 @@ RPCHelpMan send()
                     {"add_to_vault", RPCArg::Type::BOOL, RPCArg::Default{true}, "When false, returns a serialized transaction which will not be added to the vault or broadcast"},
                     {"change_address", RPCArg::Type::STR, RPCArg::DefaultHint{"automatic"}, "The Quicksilver address to receive the change"},
                     {"change_position", RPCArg::Type::NUM, RPCArg::DefaultHint{"random"}, "The index of the change output"},
-                    {"change_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The output type to use. Only valid if change_address is not specified. Options are \"base58\", \"bech32\" and \"slhdsa\"."},
+                    {"change_type", RPCArg::Type::STR, RPCArg::Default{"slhdsa"}, "The output type to use. Only valid if change_address is not specified. The only option is \"slhdsa\"."},
                     {"inputs", RPCArg::Type::ARR, RPCArg::Default{UniValue::VARR}, "Specify inputs instead of adding them automatically.",
                         {
                           {"", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "", {
@@ -1047,23 +1034,13 @@ RPCHelpMan sendall()
             {
             LOCK(pvault->cs_vault);
 
-            // F-724: no witness v2 output before the post-quantum fork height (see BuildTransactionForProof).
-            if (auto refusal{pvault->RefuseSLHDSABeforeFork()}) {
-                for (const CTxOut& out : rawTx.vout) {
-                    CTxDestination dest;
-                    if (ExtractDestination(out.scriptPubKey, dest) && std::holds_alternative<WitnessV2SLHDSA>(dest)) {
-                        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, refusal->original);
-                    }
-                }
-            }
             // D8 and F-677: only the outputs the next block may carry and the relay pool takes (see BuildTransactionForProof).
             for (const CTxOut& out : rawTx.vout) {
                 if (auto refusal{pvault->RefuseOutput(out.scriptPubKey)}) {
                     throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, refusal->original);
                 }
             }
-            // F-724: from the secp256k1 sunset height only witness v2 coins can be spent.
-            const bool secp_sunset{pvault->IsSecpSunsetActive()};
+            // D8 (F-724): only witness v2 (slhdsa) coins can be spent, at every height.
 
             CAmount total_input_value(0);
             if (options.exists("inputs") && (options.exists("minconf") || options.exists("maxconf"))) {
@@ -1077,27 +1054,20 @@ RPCHelpMan sendall()
                     if (!tx || input.prevout.n >= tx->tx->vout.size() || !(pvault->IsMine(tx->tx->vout[input.prevout.n]) & ISMINE_SPENDABLE)) {
                         throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Input not found. UTXO (%s:%d) is not part of vault.", input.prevout.hash.ToString(), input.prevout.n));
                     }
-                    if (secp_sunset && !IsSpendableAfterSecpSunset(tx->tx->vout[input.prevout.n].scriptPubKey)) {
-                        throw JSONRPCError(RPC_VAULT_INSUFFICIENT_FUNDS, SecpSunsetError().original);
+                    if (!IsSpendableAfterSecpSunset(tx->tx->vout[input.prevout.n].scriptPubKey)) {
+                        throw JSONRPCError(RPC_VAULT_INSUFFICIENT_FUNDS, OnlySLHDSACoinsError().original);
                     }
                     total_input_value += tx->tx->vout[input.prevout.n].nValue;
                 }
             } else {
                 CoinFilterParams coins_params;
                 coins_params.min_amount = 0;
-                bool skipped_secp{false};
                 for (const COutput& output : AvailableCoins(*pvault, &coin_control, coins_params).All()) {
-                    if (secp_sunset && !IsSpendableAfterSecpSunset(output.txout.scriptPubKey)) {
-                        skipped_secp = true;
-                        continue;
-                    }
+                    if (!IsSpendableAfterSecpSunset(output.txout.scriptPubKey)) continue;
                     CHECK_NONFATAL(output.input_bytes > 0);
                     CTxIn input(output.outpoint.hash, output.outpoint.n, CScript(), CTxIn::MAX_SEQUENCE_NONFINAL);
                     rawTx.vin.push_back(input);
                     total_input_value += output.txout.nValue;
-                }
-                if (skipped_secp && rawTx.vin.empty()) {
-                    throw JSONRPCError(RPC_VAULT_INSUFFICIENT_FUNDS, SecpSunsetError().original);
                 }
             }
 
@@ -1177,7 +1147,7 @@ RPCHelpMan vaultprocesspsqt()
                 {
                     {"psqt", RPCArg::Type::STR, RPCArg::Optional::NO, "The transaction base64 string"},
                     {"sign", RPCArg::Type::BOOL, RPCArg::Default{true}, "Also sign the transaction when updating (requires vault to be unlocked)"},
-                    {"sighashtype", RPCArg::Type::STR, RPCArg::Default{"DEFAULT for Taproot, ALL otherwise"}, "The signature hash type to sign with if not specified by the PSQT. Must be one of\n"
+                    {"sighashtype", RPCArg::Type::STR, RPCArg::Default{"DEFAULT for witness v2 (SLH-DSA), ALL otherwise"}, "The signature hash type to sign with if not specified by the PSQT. Must be one of\n"
             "       \"DEFAULT\"\n"
             "       \"ALL\"\n"
             "       \"NONE\"\n"
@@ -1185,7 +1155,6 @@ RPCHelpMan vaultprocesspsqt()
             "       \"ALL|ANYONECANPAY\"\n"
             "       \"NONE|ANYONECANPAY\"\n"
             "       \"SINGLE|ANYONECANPAY\""},
-                    {"bip32derivs", RPCArg::Type::BOOL, RPCArg::Default{true}, "Include BIP 32 derivation paths for public keys if we know them"},
                     {"finalize", RPCArg::Type::BOOL, RPCArg::Default{true}, "Also finalize inputs if possible"},
                 },
                 RPCResult{
@@ -1221,13 +1190,12 @@ RPCHelpMan vaultprocesspsqt()
 
     // Fill transaction with our data and also sign
     bool sign = request.params[1].isNull() ? true : request.params[1].get_bool();
-    bool bip32derivs = request.params[3].isNull() ? true : request.params[3].get_bool();
-    bool finalize = request.params[4].isNull() ? true : request.params[4].get_bool();
+    bool finalize = request.params[3].isNull() ? true : request.params[3].get_bool();
     bool complete = true;
 
     if (sign) EnsureVaultIsUnlocked(*pvault);
 
-    const auto err{vault.FillPSQT(psqtx, complete, nHashType, sign, bip32derivs, nullptr, finalize)};
+    const auto err{vault.FillPSQT(psqtx, complete, nHashType, sign, nullptr, finalize)};
     if (err) {
         throw JSONRPCPSQTError(*err);
     }
@@ -1292,14 +1260,13 @@ RPCHelpMan vaultcreatefundedpsqt()
                             {"maxconf", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "If add_inputs is specified, require inputs with at most this many confirmations."},
                             {"change_address", RPCArg::Type::STR, RPCArg::DefaultHint{"automatic"}, "The Quicksilver address to receive the change"},
                             {"change_position", RPCArg::Type::NUM, RPCArg::DefaultHint{"random"}, "The index of the change output"},
-                            {"change_type", RPCArg::Type::STR, RPCArg::DefaultHint{"set by -changetype"}, "The output type to use. Only valid if change_address is not specified. Options are \"base58\", \"bech32\" and \"slhdsa\"."},
+                            {"change_type", RPCArg::Type::STR, RPCArg::Default{"slhdsa"}, "The output type to use. Only valid if change_address is not specified. The only option is \"slhdsa\"."},
                             {"lock_unspents", RPCArg::Type::BOOL, RPCArg::Default{false}, "Lock selected unspent outputs"},
                             {"max_tx_weight", RPCArg::Type::NUM, RPCArg::Default{MAX_STANDARD_TX_WEIGHT}, "The maximum acceptable transaction weight.\n"
                                                           "Transaction building will fail if this can not be satisfied."},
                         },
                         FundTxDoc()),
                         RPCArgOptions{.oneline_description="options"}},
-                    {"bip32derivs", RPCArg::Type::BOOL, RPCArg::Default{true}, "Include BIP 32 derivation paths for public keys if we know them"},
                 },
                 RPCResult{
                     RPCResult::Type::OBJ, "", "",
@@ -1343,9 +1310,8 @@ RPCHelpMan vaultcreatefundedpsqt()
     PartiallySignedQuicksilverTransaction psqtx(CMutableTransaction(*txr.tx));
 
     // Fill transaction with out data but don't sign
-    bool bip32derivs = request.params[4].isNull() ? true : request.params[4].get_bool();
     bool complete = true;
-    const auto err{vault.FillPSQT(psqtx, complete, 1, /*sign=*/false, /*bip32derivs=*/bip32derivs)};
+    const auto err{vault.FillPSQT(psqtx, complete, 1, /*sign=*/false)};
     if (err) {
         throw JSONRPCPSQTError(*err);
     }

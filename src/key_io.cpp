@@ -16,9 +16,6 @@
 #include <assert.h>
 #include <string.h>
 
-/// Maximum witness length for Bech32 addresses.
-static constexpr std::size_t BECH32_WITNESS_PROG_MAX_LEN = 40;
-
 namespace {
 class DestinationEncoder
 {
@@ -35,35 +32,12 @@ public:
         return EncodeBase58Check(data);
     }
 
-    std::string operator()(const ScriptHash& id) const
-    {
-        std::vector<unsigned char> data = m_params.Base58Prefix(CChainParams::SCRIPT_ADDRESS);
-        data.insert(data.end(), id.begin(), id.end());
-        return EncodeBase58Check(data);
-    }
-
     std::string operator()(const WitnessV0KeyHash& id) const
     {
         std::vector<unsigned char> data = {0};
         data.reserve(33);
         ConvertBits<8, 5, true>([&](unsigned char c) { data.push_back(c); }, id.begin(), id.end());
         return bech32::Encode(bech32::Encoding::BECH32, m_params.Bech32HRP(), data);
-    }
-
-    std::string operator()(const WitnessV0ScriptHash& id) const
-    {
-        std::vector<unsigned char> data = {0};
-        data.reserve(53);
-        ConvertBits<8, 5, true>([&](unsigned char c) { data.push_back(c); }, id.begin(), id.end());
-        return bech32::Encode(bech32::Encoding::BECH32, m_params.Bech32HRP(), data);
-    }
-
-    std::string operator()(const WitnessV1Taproot& tap) const
-    {
-        std::vector<unsigned char> data = {1};
-        data.reserve(53);
-        ConvertBits<8, 5, true>([&](unsigned char c) { data.push_back(c); }, tap.begin(), tap.end());
-        return bech32::Encode(bech32::Encoding::BECH32M, m_params.Bech32HRP(), data);
     }
 
     std::string operator()(const WitnessV2SLHDSA& pq) const
@@ -74,20 +48,7 @@ public:
         return bech32::Encode(bech32::Encoding::BECH32M, m_params.Bech32HRP(), data);
     }
 
-    std::string operator()(const WitnessUnknown& id) const
-    {
-        const std::vector<unsigned char>& program = id.GetWitnessProgram();
-        if (id.GetWitnessVersion() < 1 || id.GetWitnessVersion() > 16 || program.size() < 2 || program.size() > 40) {
-            return {};
-        }
-        std::vector<unsigned char> data = {(unsigned char)id.GetWitnessVersion()};
-        data.reserve(1 + (program.size() * 8 + 4) / 5);
-        ConvertBits<8, 5, true>([&](unsigned char c) { data.push_back(c); }, program.begin(), program.end());
-        return bech32::Encode(bech32::Encoding::BECH32M, m_params.Bech32HRP(), data);
-    }
-
     std::string operator()(const CNoDestination& no) const { return {}; }
-    std::string operator()(const PubKeyDestination& pk) const { return {}; }
 };
 
 CTxDestination DecodeDestination(const std::string& str, const CChainParams& params, std::string& error_str, std::vector<int>* error_locations)
@@ -101,10 +62,11 @@ CTxDestination DecodeDestination(const std::string& str, const CChainParams& par
 
     // The HRP alone cannot decide the encoding on Quicksilver. Upstream's HRPs
     // ("bc", "tb", "bcrt") cannot prefix a base58 address because those start
-    // '1', '3', 'm', 'n' or '2' -- but Quicksilver's do: sandbox encodes P2SH as
-    // 's...' against HRP "shg", and publictest as 'p...' against "phg". Roughly
-    // one address in 841 has the next two characters spell out the rest of the
-    // HRP, and was then handed to the Bech32 decoder and rejected as invalid.
+    // '1', '3', 'm', 'n' or '2' -- but Quicksilver's can, since the HRP is
+    // compared without case: sandbox encodes P2PKH as 'S...' against HRP "shg",
+    // and publictest as 'P...' against "phg". Roughly one address in 841 has the
+    // next two characters spell out the rest of the HRP, and was then handed to
+    // the Bech32 decoder and rejected as invalid.
     //
     // A valid Base58Check checksum settles it. Misrouting a real address is a
     // ~1-in-841 event; a Bech32 string passing a 4-byte Base58Check checksum by
@@ -122,20 +84,11 @@ CTxDestination DecodeDestination(const std::string& str, const CChainParams& par
             std::copy(data.begin() + pubkey_prefix.size(), data.end(), hash.begin());
             return PKHash(hash);
         }
-        // Script-hash addresses use the network's SCRIPT_ADDRESS prefix.
-        // The data vector contains RIPEMD160(SHA256(cscript)), where cscript is the serialized redemption script.
-        const std::vector<unsigned char>& script_prefix = params.Base58Prefix(CChainParams::SCRIPT_ADDRESS);
-        if (data.size() == hash.size() + script_prefix.size() && std::equal(script_prefix.begin(), script_prefix.end(), data.begin())) {
-            std::copy(data.begin() + script_prefix.size(), data.end(), hash.begin());
-            return ScriptHash(hash);
-        }
 
-        // If the prefix of data matches either the script or pubkey prefix, the length must have been wrong
-        if ((data.size() >= script_prefix.size() &&
-                std::equal(script_prefix.begin(), script_prefix.end(), data.begin())) ||
-            (data.size() >= pubkey_prefix.size() &&
-                std::equal(pubkey_prefix.begin(), pubkey_prefix.end(), data.begin()))) {
-            error_str = "Invalid length for Base58 address (P2PKH or P2SH)";
+        // If the prefix of data matches the pubkey prefix, the length must have been wrong
+        if (data.size() >= pubkey_prefix.size() &&
+            std::equal(pubkey_prefix.begin(), pubkey_prefix.end(), data.begin())) {
+            error_str = "Invalid length for Base58 address (P2PKH)";
         } else {
             error_str = "Invalid or unsupported Base58-encoded address.";
         }
@@ -145,7 +98,7 @@ CTxDestination DecodeDestination(const std::string& str, const CChainParams& par
         if (!DecodeBase58(str, data, 100)) {
             error_str = "Invalid or unsupported Segwit (Bech32) or Base58 encoding.";
         } else {
-            error_str = "Invalid checksum or length of Base58 address (P2PKH or P2SH)";
+            error_str = "Invalid checksum or length of Base58 address (P2PKH)";
         }
         return CNoDestination();
     }
@@ -177,51 +130,33 @@ CTxDestination DecodeDestination(const std::string& str, const CChainParams& par
 
             std::string_view byte_str{data.size() == 1 ? "byte" : "bytes"};
 
+            // F-726: the only witness addresses are v0 key hashes (P2WPKH) and v2 SLH-DSA keys.
             if (version == 0) {
-                {
-                    WitnessV0KeyHash keyid;
-                    if (data.size() == keyid.size()) {
-                        std::copy(data.begin(), data.end(), keyid.begin());
-                        return keyid;
-                    }
+                WitnessV0KeyHash keyid;
+                if (data.size() == keyid.size()) {
+                    std::copy(data.begin(), data.end(), keyid.begin());
+                    return keyid;
                 }
-                {
-                    WitnessV0ScriptHash scriptid;
-                    if (data.size() == scriptid.size()) {
-                        std::copy(data.begin(), data.end(), scriptid.begin());
-                        return scriptid;
-                    }
-                }
-
-                error_str = strprintf("Invalid Bech32 v0 address program size (%d %s), per BIP141", data.size(), byte_str);
+                // A 32-byte v0 program (P2WSH) is valid under BIP141 but has no address here.
+                error_str = data.size() == 32 ?
+                    strprintf("Invalid Bech32 address program size (%d %s)", data.size(), byte_str) :
+                    strprintf("Invalid Bech32 v0 address program size (%d %s), per BIP141", data.size(), byte_str);
                 return CNoDestination();
             }
 
-            if (version == 1 && data.size() == WITNESS_V1_TAPROOT_SIZE) {
-                static_assert(WITNESS_V1_TAPROOT_SIZE == WitnessV1Taproot::size());
-                WitnessV1Taproot tap;
-                std::copy(data.begin(), data.end(), tap.begin());
-                return tap;
-            }
-
-            if (version == 2 && data.size() == WITNESS_V2_SLHDSA_SIZE) {
+            if (version == 2) {
                 static_assert(WITNESS_V2_SLHDSA_SIZE == uint256::size());
-                WitnessV2SLHDSA pq;
-                std::copy(data.begin(), data.end(), pq.begin());
-                return pq;
-            }
-
-            if (version > 16) {
-                error_str = "Invalid Bech32 address witness version";
-                return CNoDestination();
-            }
-
-            if (data.size() < 2 || data.size() > BECH32_WITNESS_PROG_MAX_LEN) {
+                if (data.size() == WITNESS_V2_SLHDSA_SIZE) {
+                    WitnessV2SLHDSA pq;
+                    std::copy(data.begin(), data.end(), pq.begin());
+                    return pq;
+                }
                 error_str = strprintf("Invalid Bech32 address program size (%d %s)", data.size(), byte_str);
                 return CNoDestination();
             }
 
-            return WitnessUnknown{version, data};
+            error_str = "Invalid Bech32 address witness version";
+            return CNoDestination();
         } else {
             error_str = strprintf("Invalid padding in Bech32 data section");
             return CNoDestination();

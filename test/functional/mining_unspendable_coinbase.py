@@ -123,7 +123,7 @@ class UnspendableCoinbaseTest(QuicksilverTestFramework):
         )
 
         self.log.info("Mine past coinbase maturity using spendable coinbases")
-        spendable_address = node0.get_deterministic_priv_key().address
+        spendable_address = node0.get_deterministic_payout_address()
         first_spendable_height = node0.getblockcount() + 1
         spendable_count = COINBASE_MATURITY + 1
         self.generatetoaddress(node0, spendable_count, spendable_address)

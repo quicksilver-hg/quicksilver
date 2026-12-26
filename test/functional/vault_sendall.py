@@ -533,10 +533,11 @@ class SendallTest(QuicksilverTestFramework):
         self.log.info("Test that sendall fails if resulting transaction is too large")
 
         # Force the vault to bulk-generate the addresses we'll need
-        self.vault.keypoolrefill(1600)
+        self.vault.keypoolrefill(120)
 
-        # create many inputs
-        outputs = {self.vault.getnewaddress(): 0.000025 for _ in range(1600)}
+        # create many inputs: 120 witness v2 inputs (about 8 kB of signature each, slhdsa-only
+        # outputs from block 1) are over twice the standard weight, as 1600 P2PKH inputs were
+        outputs = {self.vault.getnewaddress(): 0.000025 for _ in range(120)}
         self.def_vault.sendmany(amounts=outputs)
         self.generate(self.nodes[0], 1)
 
@@ -550,7 +551,9 @@ class SendallTest(QuicksilverTestFramework):
         self.nodes[0].createvault("activevault")
         self.vault = self.nodes[0].get_vault_rpc("activevault")
         self.def_vault = self.nodes[0].get_vault_rpc(self.default_vault_name)
-        self.generate(self.nodes[0], 101)
+        # Ten more mature coinbases than upstream: a Curve I coinbase is at most 5 Hg, and the cases
+        # below send up to 34 Hg at once from the default vault.
+        self.generate(self.nodes[0], 111)
         self.recipient = self.def_vault.getnewaddress() # payee for a specific amount
         self.remainder_target = self.def_vault.getnewaddress() # address that receives everything left after payments
         self.split_target = self.def_vault.getnewaddress() # 2nd target when splitting rest

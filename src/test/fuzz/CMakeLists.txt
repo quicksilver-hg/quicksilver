@@ -55,7 +55,6 @@ add_executable(fuzz
   locale.cpp
   merkleblock.cpp
   message.cpp
-  miniscript.cpp
   muhash.cpp
   multiplication_overflow.cpp
   net.cpp
@@ -68,7 +67,6 @@ add_executable(fuzz
   p2p_headers_presync.cpp
   p2p_transport_serialization.cpp
   pcp.cpp
-  package_eval.cpp
   parse_iso8601.cpp
   parse_numbers.cpp
   parse_script.cpp
@@ -83,6 +81,7 @@ add_executable(fuzz
   protocol.cpp
   psqt.cpp
   random.cpp
+  relaypool_pq.cpp
   replacement.cpp
   rolling_bloom_filter.cpp
   rpc.cpp
@@ -110,12 +109,10 @@ add_executable(fuzz
   txdownloadman.cpp
   tx_in.cpp
   tx_out.cpp
-  tx_pool.cpp
   txorphan.cpp
   txrequest.cpp
-  utxo_total_supply.cpp
+  utxo_supply_pq.cpp
   validation_load_relaypool.cpp
-  versionbits.cpp
 )
 target_link_libraries(fuzz
   core_interface

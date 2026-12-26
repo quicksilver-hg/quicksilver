@@ -24,7 +24,6 @@
 #include <util/result.h>
 #include <util/time.h>
 #include <validation.h>
-#include <versionbits.h>
 #include <vault/coincontrol.h>
 #include <vault/coinselection.h>
 #include <vault/spend.h>
@@ -78,7 +77,7 @@ void generateFakeBlock(const CChainParams& params,
     coinbase_tx.vout[1].nValue = 1 * COIN;
     block.vtx = {MakeTransactionRef(std::move(coinbase_tx))};
 
-    block.nVersion = VERSIONBITS_LAST_OLD_BLOCK_VERSION;
+    block.nVersion = MIN_BLOCK_VERSION;
     block.hashPrevBlock = tip.prev_block_hash;
     block.hashMerkleRoot = BlockMerkleRoot(block);
     block.nTime = ++tip.prev_block_time;
@@ -112,7 +111,11 @@ static void VaultCreateTx(benchmark::Bench& bench, const OutputType output_type,
     SetMockTime(std::chrono::seconds{test_setup->m_node.chainman->GetParams().GenesisBlock().nTime});
     CVault vault{test_setup->m_node.chain.get(), "", CreateMockableVaultDatabase()};
     {
-        LOCK(vault.cs_vault);
+        LOCK2(vault.cs_vault, ::cs_main);
+        // Synced to genesis, so the next block is at the post-quantum fork height and the vault makes
+        // slhdsa addresses (it makes none before the fork, F-724).
+        const CBlockIndex& genesis{*Assert(test_setup->m_node.chainman->ActiveChain().Genesis())};
+        vault.SetLastBlockProcessed(genesis.nHeight, genesis.GetBlockHash());
         vault.SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
         vault.SetupDescriptorScriptPubKeyMans();
     }
@@ -171,7 +174,11 @@ static void AvailableCoins(benchmark::Bench& bench, const std::vector<OutputType
     SetMockTime(std::chrono::seconds{test_setup->m_node.chainman->GetParams().GenesisBlock().nTime});
     CVault vault{test_setup->m_node.chain.get(), "", CreateMockableVaultDatabase()};
     {
-        LOCK(vault.cs_vault);
+        LOCK2(vault.cs_vault, ::cs_main);
+        // Synced to genesis, so the next block is at the post-quantum fork height and the vault makes
+        // slhdsa addresses (it makes none before the fork, F-724).
+        const CBlockIndex& genesis{*Assert(test_setup->m_node.chainman->ActiveChain().Genesis())};
+        vault.SetLastBlockProcessed(genesis.nHeight, genesis.GetBlockHash());
         vault.SetVaultFlag(VAULT_FLAG_DESCRIPTORS);
         vault.SetupDescriptorScriptPubKeyMans();
     }
@@ -203,13 +210,13 @@ static void AvailableCoins(benchmark::Bench& bench, const std::vector<OutputType
     });
 }
 
-static void VaultCreateTxUseOnlyPresetInputs(benchmark::Bench& bench) { VaultCreateTx(bench, OutputType::BECH32, /*allow_other_inputs=*/false,
+static void VaultCreateTxUseOnlyPresetInputs(benchmark::Bench& bench) { VaultCreateTx(bench, OutputType::SLHDSA, /*allow_other_inputs=*/false,
                                                                                         {{/*num_of_internal_inputs=*/4}}); }
 
-static void VaultCreateTxUsePresetInputsAndCoinSelection(benchmark::Bench& bench) { VaultCreateTx(bench, OutputType::BECH32, /*allow_other_inputs=*/true,
+static void VaultCreateTxUsePresetInputsAndCoinSelection(benchmark::Bench& bench) { VaultCreateTx(bench, OutputType::SLHDSA, /*allow_other_inputs=*/true,
                                                                                                     {{/*num_of_internal_inputs=*/4}}); }
 
-static void VaultAvailableCoins(benchmark::Bench& bench) { AvailableCoins(bench, {OutputType::BECH32}); }
+static void VaultAvailableCoins(benchmark::Bench& bench) { AvailableCoins(bench, {OutputType::SLHDSA}); }
 
 BENCHMARK(VaultCreateTxUseOnlyPresetInputs, benchmark::PriorityLevel::LOW)
 BENCHMARK(VaultCreateTxUsePresetInputsAndCoinSelection, benchmark::PriorityLevel::LOW)

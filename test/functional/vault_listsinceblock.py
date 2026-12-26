@@ -5,17 +5,15 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Test the listsinceblock RPC."""
 
-from test_framework.address import key_to_p2wpkh
 from test_framework.blocktools import COINBASE_MATURITY
-from test_framework.descriptors import descsum_create
 from test_framework.test_framework import QuicksilverTestFramework
-from test_framework.txpow import prove_raw_tx_pow
+from test_framework.txpow import prove_then_sign
 from test_framework.util import (
     assert_array_result,
     assert_equal,
     assert_raises_rpc_error,
 )
-from test_framework.vault_util import generate_keypair
+from test_framework.vault import create_deterministic_address_shg1_slhdsa
 
 from decimal import Decimal
 
@@ -247,14 +245,14 @@ class ListSinceBlockTest(QuicksilverTestFramework):
         self.sync_all()
 
         # share utxo between nodes[1] and nodes[2]
-        privkey, pubkey = generate_keypair(wif=True)
-        address = key_to_p2wpkh(pubkey)
+        address, descriptor = create_deterministic_address_shg1_slhdsa("listsinceblock double spend")
         self.nodes[2].sendtoaddress(address, 10)
         self.generate(self.nodes[2], 6)
-        self.nodes[2].importprivkey(privkey)
+        import_request = [{"desc": descriptor, "timestamp": 0}]
+        assert self.nodes[2].importdescriptors(import_request)[0]["success"]
         utxos = self.nodes[2].listunspent()
         utxo = [u for u in utxos if u["address"] == address][0]
-        self.nodes[1].importprivkey(privkey)
+        assert self.nodes[1].importdescriptors(import_request)[0]["success"]
 
         # Split network into two
         self.split_network()
@@ -267,14 +265,12 @@ class ListSinceBlockTest(QuicksilverTestFramework):
             'vout': utxo['vout'],
         }]
         txid1 = self.nodes[1].sendrawtransaction(
-            prove_raw_tx_pow(self.nodes[1].signrawtransactionwithvault(
-                self.nodes[1].createrawtransaction(utxo_dicts, recipient_dict))['hex'], self.nodes[1]))
+            prove_then_sign(self.nodes[1], self.nodes[1].createrawtransaction(utxo_dicts, recipient_dict), node=self.nodes[1])['hex'])
 
         # send from nodes[2] using utxo to nodes[3]
         recipient_dict2 = [{self.nodes[3].getnewaddress(): 1}, {self.nodes[2].getnewaddress(): change}]
         self.nodes[2].sendrawtransaction(
-            prove_raw_tx_pow(self.nodes[2].signrawtransactionwithvault(
-                self.nodes[2].createrawtransaction(utxo_dicts, recipient_dict2))['hex'], self.nodes[2]))
+            prove_then_sign(self.nodes[2], self.nodes[2].createrawtransaction(utxo_dicts, recipient_dict2), node=self.nodes[2])['hex'])
 
         # generate on both sides
         lastblockhash = self.generate(self.nodes[1], 3, sync_fun=self.no_op)[2]
@@ -336,11 +332,11 @@ class ListSinceBlockTest(QuicksilverTestFramework):
             'txid': utxo['txid'],
             'vout': utxo['vout'],
         }]
-        signedtxres = self.nodes[2].signrawtransactionwithvault(
-            self.nodes[2].createrawtransaction(utxo_dicts, recipient_dict))
+        signedtxres = prove_then_sign(self.nodes[2],
+            self.nodes[2].createrawtransaction(utxo_dicts, recipient_dict), node=self.nodes[2])
         assert signedtxres['complete']
 
-        signedtx = prove_raw_tx_pow(signedtxres['hex'], self.nodes[2])
+        signedtx = signedtxres['hex']
 
         # send from nodes[1]; this will end up in aa1
         txid1 = self.nodes[1].sendrawtransaction(signedtx)
@@ -385,38 +381,42 @@ class ListSinceBlockTest(QuicksilverTestFramework):
         """Make sure we can track coins by descriptor."""
         self.log.info("Test descriptor lookup by scriptPubKey.")
 
-        # Create a key-disabled vault tracking two multisig descriptors.
-        multi_a = descsum_create("wsh(multi(1,squb6UShJgvLuWbXjAGqWfJVuMhDXWb6Uj8mkkPSe4TAK34q2RDWJobXkJ2DqGZAw1fF58vWaJBbWo2wZAm2Mx8gfFaxd2ejh1Tdstdq4u5d8ir/*,squb6UShJgvLuWbXjGXKJDKwryb9ytFn99EMa6LUx8bDT78R5knkqyxPkybR85dgu3toZ8M6LfZdo4hmjwUofEi5xrAet3L2Z3uPZUu9MpX8t7F/*))")
-        multi_b = descsum_create("wsh(multi(1,squb6UShJgvLuWbXjGXKJDKwryb9ytFn99EMa6LUx8bDT78R5knkqyxPkybR85dgu3toZ8M6LfZdo4hmjwUofEi5xrAet3L2Z3uPZUu9MpX8t7F/*,squb6UShJgvLuWbXj1KSkmQPxopzXBqeJrjWNQ5uwTtjFGwDXvtjbZQfDLRV44GmKUqoXd9GtyyBWPGW1TdPdBLCTkdXCHvnTGNTCT6QXSo5SHU/*))")
+        # Create a key-disabled vault tracking two watch-only slh() descriptors. Witness v2 is the only
+        # spendable output type from block 1 on this chain (D8), so the tracked coins are slhdsa.
+        addr_a, private_a = create_deterministic_address_shg1_slhdsa("listsinceblock desc a")
+        addr_b, private_b = create_deterministic_address_shg1_slhdsa("listsinceblock desc b")
+        desc_a = self.nodes[0].getdescriptorinfo(private_a)["descriptor"]
+        desc_b = self.nodes[0].getdescriptorinfo(private_b)["descriptor"]
         self.nodes[0].createvault(vault_name="wo", disable_private_keys=True)
         wo_vault = self.nodes[0].get_vault_rpc("wo")
-        wo_vault.importdescriptors([
+        res = wo_vault.importdescriptors([
             {
-                "desc": multi_a,
+                "desc": desc_a,
                 "active": False,
                 "timestamp": "now",
             },
             {
-                "desc": multi_b,
+                "desc": desc_b,
                 "active": False,
                 "timestamp": "now",
             },
         ])
+        assert all(r["success"] for r in res)
+        assert_equal(self.nodes[0].deriveaddresses(desc_a), [addr_a])
+        assert_equal(self.nodes[0].deriveaddresses(desc_b), [addr_b])
 
         # Send a coin to each descriptor.
         assert_equal(len(wo_vault.listsinceblock()["transactions"]), 0)
-        addr_a = self.nodes[0].deriveaddresses(multi_a, 0)[0]
-        addr_b = self.nodes[0].deriveaddresses(multi_b, 0)[0]
-        # The vault pays no P2WSH address (F-677): the coins are mined directly.
-        self.mine_outpoints(self.nodes[2], outputs=[{addr_a: 1}, {addr_b: 2}])
+        self.create_outpoints(self.nodes[2], outputs=[{addr_a: 1}, {addr_b: 2}])
+        self.generate(self.nodes[2], 1)
 
         # We can identify on which descriptor each coin was received.
         coins = wo_vault.listsinceblock()["transactions"]
         assert_equal(len(coins), 2)
         coin_a = next(c for c in coins if c["amount"] == 1)
-        assert_equal(coin_a["parent_descs"][0], multi_a)
+        assert_equal(coin_a["parent_descs"][0], desc_a)
         coin_b = next(c for c in coins if c["amount"] == 2)
-        assert_equal(coin_b["parent_descs"][0], multi_b)
+        assert_equal(coin_b["parent_descs"][0], desc_b)
 
     def test_send_to_self(self):
         """We can make listsinceblock output our change outputs."""
@@ -425,8 +425,7 @@ class ListSinceBlockTest(QuicksilverTestFramework):
         # Create a UTxO paying to one of our change addresses.
         block_hash = self.nodes[2].getbestblockhash()
         addr = self.nodes[2].getrawchangeaddress()
-        # Not 1 Hg: the vault holds a 1-Hg coin (the P2WSH coins of test_desc are mined now, F-677,
-        # so no payment spends it), and an exact match would leave no change.
+        # Not a round amount a vault coin may equal: an exact match would leave no change.
         self.nodes[2].sendtoaddress(addr, 1.5)
 
         # If we don't list change, we won't have an entry for it.
@@ -447,8 +446,8 @@ class ListSinceBlockTest(QuicksilverTestFramework):
 
         raw_tx = self.nodes[2].createrawtransaction([], [{self.nodes[2].getnewaddress(): Decimal("0.001")}, {'data': 'aa'}])
         funded_tx = self.nodes[2].fundrawtransaction(raw_tx)
-        signed_tx = self.nodes[2].signrawtransactionwithvault(funded_tx['hex'])
-        tx_id = self.nodes[2].sendrawtransaction(prove_raw_tx_pow(signed_tx['hex'], self.nodes[2]))
+        signed_tx = prove_then_sign(self.nodes[2], funded_tx['hex'], node=self.nodes[2])
+        tx_id = self.nodes[2].sendrawtransaction(signed_tx['hex'])
 
         op_ret_tx = [tx for tx in self.nodes[2].listsinceblock(blockhash=block_hash)["transactions"] if tx['txid'] == tx_id and 'address' not in tx][0]
 
@@ -456,7 +455,7 @@ class ListSinceBlockTest(QuicksilverTestFramework):
 
     def test_label(self):
         self.log.info('Test passing "label" argument fetches incoming transactions having the specified label')
-        new_addr = self.nodes[1].getnewaddress(label="new_addr", address_type="bech32")
+        new_addr = self.nodes[1].getnewaddress(label="new_addr")
 
         self.nodes[2].sendtoaddress(address=new_addr, amount="0.001")
         self.generate(self.nodes[2], 1)

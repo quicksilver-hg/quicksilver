@@ -9,7 +9,8 @@ from decimal import Decimal
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
 from test_framework.messages import COIN
-from test_framework.vault import MiniVault, MiniVaultMode, getnewdestination
+from test_framework.script import CScript, OP_RETURN
+from test_framework.vault import MiniVault, getnewdestination
 
 
 class GetBlocksActivityTest(QuicksilverTestFramework):
@@ -39,12 +40,12 @@ class GetBlocksActivityTest(QuicksilverTestFramework):
         self.test_no_address(node, vault)
 
     def test_no_activity(self, node):
-        _, _, addr_1 = getnewdestination()
+        _, _, addr_1 = getnewdestination('slhdsa')
         result = node.getdescriptoractivity([], [f"addr({addr_1})"], True)
         assert_equal(len(result['activity']), 0)
 
     def test_activity_in_block(self, node, vault):
-        _, spk_1, addr_1 = getnewdestination(address_type='bech32')
+        _, spk_1, addr_1 = getnewdestination(address_type='slhdsa')
         txid = vault.send_to(from_node=node, scriptPubKey=spk_1, amount=1 * COIN)['txid']
         blockhash = self.generate(node, 1)[0]
 
@@ -65,19 +66,22 @@ class GetBlocksActivityTest(QuicksilverTestFramework):
 
         outspk = activity['output_spk']
 
-        # A P2WPKH output: the relay pool takes no Taproot output (F-677).
-        assert_equal(outspk['asm'][:2], '0 ')
-        assert_equal(outspk['desc'].split('(')[0], 'addr')
+        # F-726: a witness v2 output (it was P2WPKH): from block 1 a block pays only witness v2 and
+        # OP_RETURN outputs (D8).
+        assert_equal(outspk['asm'][:2], '2 ')
+        # A witness v2 program is the SLH-DSA public key itself, so the inferred descriptor is slh()
+        # (a P2WPKH output's hash gave addr()).
+        assert_equal(outspk['desc'].split('(')[0], 'slh')
         assert_equal(outspk['hex'], spk_1.hex())
         assert_equal(outspk['address'], addr_1)
-        assert_equal(outspk['type'], 'witness_v0_keyhash')
+        assert_equal(outspk['type'], 'witness_v2_slhdsa')
 
 
     def test_no_relaypool_inclusion(self, node, vault):
-        _, spk_1, addr_1 = getnewdestination()
+        _, spk_1, addr_1 = getnewdestination('slhdsa')
         vault.send_to(from_node=node, scriptPubKey=spk_1, amount=1 * COIN)
 
-        _, spk_2, addr_2 = getnewdestination()
+        _, spk_2, addr_2 = getnewdestination('slhdsa')
         vault.send_to(
             from_node=node, scriptPubKey=spk_2, amount=1 * COIN)
 
@@ -88,8 +92,8 @@ class GetBlocksActivityTest(QuicksilverTestFramework):
         assert_equal(len(result['activity']), 0)
 
     def test_multiple_addresses(self, node, vault):
-        _, spk_1, addr_1 = getnewdestination()
-        _, spk_2, addr_2 = getnewdestination()
+        _, spk_1, addr_1 = getnewdestination('slhdsa')
+        _, spk_2, addr_2 = getnewdestination('slhdsa')
         vault.send_to(from_node=node, scriptPubKey=spk_1, amount=1 * COIN)
         vault.send_to(from_node=node, scriptPubKey=spk_2, amount=2 * COIN)
 
@@ -122,7 +126,7 @@ class GetBlocksActivityTest(QuicksilverTestFramework):
     def test_invalid_blockhash(self, node, vault):
         self.generate(node, 20) # Generate more mature coinbase
 
-        _, spk_1, addr_1 = getnewdestination()
+        _, spk_1, addr_1 = getnewdestination('slhdsa')
         vault.send_to(from_node=node, scriptPubKey=spk_1, amount=1 * COIN)
 
         invalid_blockhash = "0000000000000000000000000000000000000000000000000000000000000000"
@@ -133,7 +137,7 @@ class GetBlocksActivityTest(QuicksilverTestFramework):
 
     def test_invalid_descriptor(self, node, vault):
         blockhash = self.generate(node, 1)[0]
-        _, _, addr_1 = getnewdestination()
+        _, _, addr_1 = getnewdestination('slhdsa')
 
         assert_raises_rpc_error(
             -5, "is not a valid descriptor",
@@ -142,12 +146,12 @@ class GetBlocksActivityTest(QuicksilverTestFramework):
     def test_confirmed_and_unconfirmed(self, node, vault):
         self.generate(node, 20) # Generate more mature coinbase
 
-        _, spk_1, addr_1 = getnewdestination()
+        _, spk_1, addr_1 = getnewdestination('slhdsa')
         txid_1 = vault.send_to(
             from_node=node, scriptPubKey=spk_1, amount=1 * COIN)['txid']
         blockhash = self.generate(node, 1)[0]
 
-        _, spk_2, to_addr = getnewdestination()
+        _, spk_2, to_addr = getnewdestination('slhdsa')
         txid_2 = vault.send_to(
             from_node=node, scriptPubKey=spk_2, amount=1 * COIN)['txid']
 
@@ -202,36 +206,29 @@ class GetBlocksActivityTest(QuicksilverTestFramework):
             [blockhash_1, blockhash_2, blockhash_2], [vault.get_descriptor()], True))
 
     def test_no_address(self, node, vault):
-        # A bare OP_TRUE script has no address. The relay pool takes no such output (F-677), so the
-        # spend is mined directly.
-        raw_vault = MiniVault(self.nodes[0], mode=MiniVaultMode.RAW_OP_TRUE)
-        self.generate(raw_vault, 100)
+        # F-726: from block 1 a block pays only witness v2 and OP_RETURN outputs (D8), and every
+        # witness v2 output has an address, so the output without one is an OP_RETURN output (it was
+        # a bare OP_TRUE script). An OP_RETURN output cannot be spent, so the spend half of this case
+        # (a spend whose prevout_spk lacks an address) goes with the bare scripts.
+        no_addr_spk = CScript([OP_RETURN, b"no address"])
+        no_addr_tx = vault.create_to(scriptPubKey=no_addr_spk, amount=1 * COIN)
+        raw_desc = f"raw({no_addr_spk.hex()})"
 
-        no_addr_tx = raw_vault.create_self_transfer()
-        raw_desc = raw_vault.get_descriptor()
-
-        blockhash = self.generateblock(node, output=node.get_deterministic_priv_key().address, transactions=[no_addr_tx["hex"]])["hash"]
-        raw_vault.scan_tx(node.decoderawtransaction(no_addr_tx["hex"]))
+        blockhash = self.generateblock(node, output=node.get_deterministic_payout_address(), transactions=[no_addr_tx["hex"]])["hash"]
+        vault.scan_tx(node.decoderawtransaction(no_addr_tx["hex"]))
 
         result = node.getdescriptoractivity([blockhash], [raw_desc], False)
 
-        assert_equal(len(result['activity']), 2)
+        assert_equal(len(result['activity']), 1)
 
-        a1 = result['activity'][0]
-        a2 = result['activity'][1]
-
-        assert a1['type'] == "spend"
-        assert a1['blockhash'] == blockhash
-        # sPK lacks address.
-        assert_equal(list(a1['prevout_spk'].keys()), ['asm', 'desc', 'hex', 'type'])
-        assert "fee" not in no_addr_tx
-        assert a1['amount'] == Decimal(no_addr_tx["tx"].vout[0].nValue) / COIN
+        a2 = result['activity'][0]
 
         assert a2['type'] == "receive"
         assert a2['blockhash'] == blockhash
         # sPK lacks address.
         assert_equal(list(a2['output_spk'].keys()), ['asm', 'desc', 'hex', 'type'])
-        assert a2['amount'] == Decimal(no_addr_tx["tx"].vout[0].nValue) / COIN
+        assert "fee" not in no_addr_tx
+        assert a2['amount'] == Decimal(no_addr_tx["tx"].vout[no_addr_tx["sent_vout"]].nValue) / COIN
 
 
 if __name__ == '__main__':

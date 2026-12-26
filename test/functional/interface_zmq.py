@@ -10,13 +10,13 @@ import tempfile
 from io import BytesIO
 
 from test_framework.address import (
-    ADDRESS_SHG1_P2WSH_OP_TRUE,
-    ADDRESS_SHG1_UNSPENDABLE,
+    ADDRESS_SHG1_V2_UNSPENDABLE,
 )
 from test_framework.blocktools import (
     add_witness_commitment,
     create_block,
     create_coinbase,
+    rederive_block_congestion,
 )
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.messages import (
@@ -232,7 +232,7 @@ class ZMQTest (QuicksilverTestFramework):
 
         num_blocks = 5
         self.log.info(f"Generate {num_blocks} blocks (and {num_blocks} coinbase txes)")
-        genhashes = self.generatetoaddress(self.nodes[0], num_blocks, ADDRESS_SHG1_UNSPENDABLE)
+        genhashes = self.generatetoaddress(self.nodes[0], num_blocks, ADDRESS_SHG1_V2_UNSPENDABLE)
 
         for x in range(num_blocks):
             # Should receive the coinbase txid.
@@ -273,7 +273,7 @@ class ZMQTest (QuicksilverTestFramework):
 
         # Mining the block with this tx should result in second notification
         # after coinbase tx notification
-        self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_UNSPENDABLE)
+        self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_V2_UNSPENDABLE)
         hashtx.receive()
         txid = hashtx.receive()
         assert_equal(payment_txid, txid.hex())
@@ -303,14 +303,15 @@ class ZMQTest (QuicksilverTestFramework):
 
         # Generate 1 block in nodes[0] with 1 relaypool tx and receive all notifications
         payment_txid = self.vault.send_self_transfer(from_node=self.nodes[0])['txid']
-        disconnect_block = self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_UNSPENDABLE, sync_fun=self.no_op)[0]
+        disconnect_block = self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_V2_UNSPENDABLE, sync_fun=self.no_op)[0]
         disconnect_cb = self.nodes[0].getblock(disconnect_block)["tx"][0]
         assert_equal(self.nodes[0].getbestblockhash(), hashblock.receive().hex())
         assert_equal(hashtx.receive().hex(), payment_txid)
         assert_equal(hashtx.receive().hex(), disconnect_cb)
 
-        # Generate 2 blocks in nodes[1] to a different address to ensure split
-        connect_blocks = self.generatetoaddress(self.nodes[1], 2, ADDRESS_SHG1_P2WSH_OP_TRUE, sync_fun=self.no_op)
+        # Generate 2 blocks in nodes[1] to a different address to ensure split (a witness v2 one,
+        # was P2WSH OP_TRUE: from block 1 outputs are witness v2 or OP_RETURN only)
+        connect_blocks = self.generatetoaddress(self.nodes[1], 2, self.nodes[1].get_deterministic_payout_address(), sync_fun=self.no_op)
 
         # nodes[0] will reorg chain after connecting back nodes[1]
         self.connect_nodes(0, 1)
@@ -354,13 +355,13 @@ class ZMQTest (QuicksilverTestFramework):
         seq_num = 1
 
         # Generate 1 block in nodes[0] and receive all notifications
-        dc_block = self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_UNSPENDABLE, sync_fun=self.no_op)[0]
+        dc_block = self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_V2_UNSPENDABLE, sync_fun=self.no_op)[0]
 
         # Note: We are not notified of any block transactions, coinbase or mined
         assert_equal((self.nodes[0].getbestblockhash(), "C", None), seq.receive_sequence())
 
-        # Generate 2 blocks in nodes[1] to a different address to ensure a chain split
-        self.generatetoaddress(self.nodes[1], 2, ADDRESS_SHG1_P2WSH_OP_TRUE, sync_fun=self.no_op)
+        # Generate 2 blocks in nodes[1] to a different (witness v2) address to ensure a chain split
+        self.generatetoaddress(self.nodes[1], 2, self.nodes[1].get_deterministic_payout_address(), sync_fun=self.no_op)
 
         # nodes[0] will reorg chain after connecting back nodes[1]
         self.connect_nodes(0, 1)
@@ -399,7 +400,7 @@ class ZMQTest (QuicksilverTestFramework):
         # though the relaypool sequence number does go up by the number of transactions
         # removed from the relaypool by the block mining it.
         relaypool_size = len(self.nodes[0].getrawrelaypool())
-        c_block = self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_UNSPENDABLE)[0]
+        c_block = self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_V2_UNSPENDABLE)[0]
         # Make sure the number of mined transactions matches the number of txs out of relaypool
         relaypool_size_delta = relaypool_size - len(self.nodes[0].getrawrelaypool())
         assert_equal(len(self.nodes[0].getblock(c_block)["tx"])-1, relaypool_size_delta)
@@ -437,7 +438,7 @@ class ZMQTest (QuicksilverTestFramework):
 
         # Other things may happen but aren't vault-deterministic so we don't test for them currently
         self.nodes[0].reconsiderblock(best_hash)
-        self.generatetoaddress(self.nodes[1], 1, ADDRESS_SHG1_UNSPENDABLE)
+        self.generatetoaddress(self.nodes[1], 1, ADDRESS_SHG1_V2_UNSPENDABLE)
 
         self.log.info("Evict relaypool transaction by block conflict")
         # confirmed_only: a feeless self-transfer returns the same value it spent, so its
@@ -459,6 +460,10 @@ class ZMQTest (QuicksilverTestFramework):
         txs_to_add = [orig_tx['hex']] + [tx['hex'] for tx in more_tx]
         block = create_block(int(self.nodes[0].getbestblockhash(), 16), create_coinbase(self.nodes[0].getblockcount()+1), txlist=txs_to_add)
         add_witness_commitment(block)
+        # Witness v2 spends (about 9,000 WU each) put the earlier blocks over the sandbox
+        # fullness target, so the parent's congestion multiplier is above the floor that
+        # create_block assumes: derive this block's from the parent's real value.
+        rederive_block_congestion(block, self.nodes[0])
         block.solve()
         assert_equal(self.nodes[0].submitblock(block.serialize().hex()), None)
         tip = self.nodes[0].getbestblockhash()
@@ -490,7 +495,7 @@ class ZMQTest (QuicksilverTestFramework):
         # Last tx
         assert_equal((orig_txid_2, "A", relaypool_seq), seq.receive_sequence())
         relaypool_seq += 1
-        self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_UNSPENDABLE)
+        self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_V2_UNSPENDABLE)
         self.sync_all()  # want to make sure we didn't break "consensus" for other tests
 
     def test_relaypool_sync(self):
@@ -537,7 +542,7 @@ class ZMQTest (QuicksilverTestFramework):
         self.sync_all()
         # As above: the replacement's txid differs, so resync MiniVault's utxo view.
         self.vault.rescan_utxos()
-        self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_UNSPENDABLE)
+        self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_V2_UNSPENDABLE)
         final_txid = self.vault.send_self_transfer(from_node=self.nodes[0])['txid']
 
         # 3) Consume ZMQ backlog until we get to "now" for the relaypool snapshot
@@ -593,7 +598,7 @@ class ZMQTest (QuicksilverTestFramework):
 
         # 5) If you miss a zmq/relaypool sequence number, go back to step (2)
 
-        self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_UNSPENDABLE)
+        self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_V2_UNSPENDABLE)
 
     def test_multiple_interfaces(self):
         # Set up two subscribers with different addresses
@@ -606,7 +611,7 @@ class ZMQTest (QuicksilverTestFramework):
         ], sync_blocks=False)
 
         # Generate 1 block in nodes[0] and receive all notifications
-        self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_UNSPENDABLE, sync_fun=self.no_op)
+        self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_V2_UNSPENDABLE, sync_fun=self.no_op)
 
         # Should receive the same block hash on both subscribers
         assert_equal(self.nodes[0].getbestblockhash(), subscribers[0].receive().hex())
@@ -623,7 +628,7 @@ class ZMQTest (QuicksilverTestFramework):
         ], ipv6=True)
 
         # Generate 1 block in nodes[0]
-        self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_UNSPENDABLE)
+        self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_V2_UNSPENDABLE)
 
         # Should receive the same block hash
         assert_equal(self.nodes[0].getbestblockhash(), subscribers[0].receive().hex())

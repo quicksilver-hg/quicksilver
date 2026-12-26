@@ -113,7 +113,6 @@ class ConfArgsTest(QuicksilverTestFramework):
             ('-dbbatchsize=-1', '-dbbatchsize must be a positive value within the supported range'),
             ('-dbcrashratio=-1', '-dbcrashratio must be between 0 and 2147483647'),
             ('-datacarriersize=-1', '-datacarriersize must be between 0 and 4294967295'),
-            ('-bytespersigop=-1', '-bytespersigop is outside the supported range'),
             ('-maxsendbuffer=-1', '-maxsendbuffer and -maxreceivebuffer must be between 0 and 4294967'),
             ('-maxreceivebuffer=-1', '-maxsendbuffer and -maxreceivebuffer must be between 0 and 4294967'),
         ):
@@ -572,6 +571,29 @@ class ConfArgsTest(QuicksilverTestFramework):
         self.nodes[0].chain = 'sandbox'
         self.nodes[0].replace_in_config([('publictest=', 'sandbox='), ('[publictest]', '[sandbox]')])
 
+    def test_removed_address_type_options(self):
+        self.log.info("Test removed options are gone: unknown in the conf file, refused on the command line")
+        # F-726: the vault makes only slhdsa addresses and change, so -addresstype and -changetype
+        # went; the -permitbaremultisig (F-677) and -rest (F-643) tombstones went too. An old
+        # quicksilver.conf that still sets them must not stop the node.
+        conf_file = self.nodes[0].datadir_path / "quicksilver.conf"
+        with open(conf_file, encoding='utf8') as f:
+            conf_file_contents = f.read()
+        with open(conf_file, 'w', encoding='utf8') as f:
+            f.write("addresstype=bech32\nchangetype=base58\npermitbaremultisig=1\nrest=1\n" + conf_file_contents)
+        with self.nodes[0].assert_debug_log(expected_msgs=['Ignoring unknown configuration value addresstype',
+                                                           'Ignoring unknown configuration value changetype',
+                                                           'Ignoring unknown configuration value permitbaremultisig',
+                                                           'Ignoring unknown configuration value rest']):
+            self.start_node(0)
+        self.stop_node(0)
+        with open(conf_file, 'w', encoding='utf8') as f:
+            f.write(conf_file_contents)
+        for arg in ['-addresstype=bech32', '-changetype=base58', '-permitbaremultisig=1', '-rest']:
+            self.nodes[0].assert_start_raises_init_error(
+                [arg],
+                f'Error: Error parsing command line arguments: Invalid parameter {arg}')
+
     def test_mocktime_startup(self):
         node = self.nodes[0]
         node.chain = 'publictest'
@@ -609,6 +631,7 @@ class ConfArgsTest(QuicksilverTestFramework):
         self.test_ignored_default_conf()
         self.test_removed_legacy_network_options()
         self.test_upnp_is_not_an_option()
+        self.test_removed_address_type_options()
 
         # Remove the -datadir argument so it doesn't override the config file
         self.nodes[0].args = [arg for arg in self.nodes[0].args if not arg.startswith("-datadir")]

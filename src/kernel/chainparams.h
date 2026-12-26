@@ -17,7 +17,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -53,7 +52,6 @@ class CChainParams
 public:
     enum Base58Type {
         PUBKEY_ADDRESS,
-        SCRIPT_ADDRESS,
         SECRET_KEY,
         EXT_PUBLIC_KEY,
         EXT_SECRET_KEY,
@@ -107,23 +105,13 @@ public:
     const std::vector<TrustAnchor>& TrustAnchors() const { return m_trust_anchors; }
 
     /**
-     * VersionBitsParameters holds activation parameters
-     */
-    struct VersionBitsParameters {
-        int64_t start_time;
-        int64_t timeout;
-        int min_activation_height;
-    };
-
-    /**
      * SandboxOptions holds configurations for creating a sandbox CChainParams.
      */
     struct SandboxOptions {
-        std::unordered_map<Consensus::DeploymentPos, VersionBitsParameters> version_bits_parameters{};
-        std::unordered_map<Consensus::BuriedDeployment, int> activation_heights{};
-        //! Curve I fork height (F-724); unset means the fork never activates.
+        //! Curve I fork height (F-724). With both heights unset the fork is at 1 and the sunset
+        //! at 2 (F-726); with either one set, an unset one means never.
         std::optional<int> pq_fork_height{};
-        //! secp256k1 sunset height (F-724); unset means never. Must be above pq_fork_height.
+        //! secp256k1 sunset height (F-724); see pq_fork_height. Must be above pq_fork_height.
         std::optional<int> secp_sunset_height{};
         bool fastprune{false};
         bool tx_pow_no_cycle{false};

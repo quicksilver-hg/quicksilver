@@ -8,35 +8,34 @@
 import base64
 from decimal import Decimal
 from io import BytesIO
-from random import randbytes
 
 from test_framework.blocktools import (
     MAX_STANDARD_TX_WEIGHT,
 )
 from test_framework.address import address_to_scriptpubkey
 from test_framework.descriptors import descsum_create
-from test_framework.key import H_POINT
 from test_framework.messages import (
     COIN,
     COutPoint,
     CTransaction,
     CTxIn,
+    CTxInWitness,
     CTxOut,
     deser_compact_size,
     SEQUENCE_NONFINAL,
     ser_compact_size,
+    tx_from_hex,
     WITNESS_SCALE_FACTOR,
 )
+from test_framework import slhdsa
+from test_framework.slhdsa import SIGNATURE_SIZE as SLHDSA_SIGNATURE_SIZE
+from test_framework.txpow import prove_tx_pow
 from test_framework.psqt import (
     PSQT,
     PSQTMap,
     PSQT_GLOBAL_UNSIGNED_TX,
-    PSQT_IN_RIPEMD160,
-    PSQT_IN_SHA256,
-    PSQT_IN_HASH160,
-    PSQT_IN_HASH256,
+    PSQT_IN_SLHDSA_SIG,
     PSQT_IN_WITNESS_UTXO,
-    PSQT_OUT_TAP_TREE,
 )
 from test_framework.script import CScript, OP_TRUE
 from test_framework.script_util import MIN_STANDARD_TX_NONWITNESS_SIZE
@@ -51,7 +50,6 @@ from test_framework.vault import MiniVault
 from test_framework.vault_util import (
     calculate_input_weight,
     generate_keypair,
-    get_generate_key,
 )
 
 import json
@@ -64,13 +62,11 @@ class PSQTTest(QuicksilverTestFramework):
 
     def set_test_params(self):
         self.num_nodes = 3
-        self.extra_args = [
-            ["-addresstype=bech32", "-changetype=bech32"], #TODO: Remove address type restrictions once taproot has psqt extensions
-            ["-changetype=base58"],
-            []
-        ]
+        # F-726: no -addresstype/-changetype (were bech32/bech32 on node 0 and base58 change on node 1):
+        # from the fork the vault accepts only slhdsa addresses, so the default type is used.
+        self.extra_args = [[], [], []]
         # whitelist peers to speed up tx relay / relaypool sync
-        # MiniVault mines the P2WSH and Taproot coins with the trivial sandbox proof.
+        # MiniVault mines its coins with the trivial sandbox proof.
         for args in self.extra_args:
             args.append("-whitelist=noban@127.0.0.1")
             args.append("-txpownocycle=1")
@@ -89,7 +85,9 @@ class PSQTTest(QuicksilverTestFramework):
 
         utxos = vault.listunspent(addresses=[address])
         psqt = vault.createpsqt([{"txid": utxos[0]["txid"], "vout": utxos[0]["vout"]}], [{vault.getnewaddress(): 0.9999}])
-        signed_psqt = vault.vaultprocesspsqt(psqt)["psqt"]
+        # F-726: proved before it is signed, and the substitute below too (F-623: the vault signs a
+        # witness v2 input only once the transaction has its proof of work)
+        signed_psqt = vault.vaultprocesspsqt(self.prove_psqt(psqt))["psqt"]
 
         # Modify the raw transaction by changing the output address, so the signature is no longer valid
         signed_psqt_obj = PSQT.from_base64(signed_psqt)
@@ -98,8 +96,92 @@ class PSQTTest(QuicksilverTestFramework):
         signed_psqt_obj.g.map[PSQT_GLOBAL_UNSIGNED_TX] = bytes.fromhex(raw)
 
         # Check that the vaultprocesspsqt call succeeds but also recognizes that the transaction is not complete
-        signed_psqt_incomplete = vault.vaultprocesspsqt(signed_psqt_obj.to_base64(), finalize=False)
+        signed_psqt_incomplete = vault.vaultprocesspsqt(self.prove_psqt(signed_psqt_obj.to_base64()), finalize=False)
         assert signed_psqt_incomplete["complete"] is False
+
+    def test_secp_key_fields_are_unknown(self):
+        self.log.info("Check that secp partial signatures and pubkey derivation paths are kept as unknown fields")
+        # F-726: PSQT no longer reads the input partial signature (0x02), the input BIP32
+        # derivation (0x06) or the output BIP32 derivation (0x02). A PSQT that carries them
+        # decodes, and the records are passed through like any other unknown field.
+        node = self.nodes[0]
+        _, pubkey = generate_keypair()
+        psqt = PSQT.from_base64(node.createpsqt([{"txid": "11" * 32, "vout": 0}], [{"data": "00"}]))
+        partial_sig = (bytes([0x02]) + pubkey, bytes(range(71)))
+        in_derivation = (bytes([0x06]) + pubkey, bytes(range(12)))
+        out_derivation = (bytes([0x02]) + pubkey, bytes(range(12)))
+        psqt.i[0].map.update([partial_sig, in_derivation])
+        psqt.o[0].map.update([out_derivation])
+        expected_in = {k.hex(): v.hex() for k, v in (partial_sig, in_derivation)}
+        expected_out = {out_derivation[0].hex(): out_derivation[1].hex()}
+
+        decoded = node.decodepsqt(psqt.to_base64())
+        assert_equal(decoded["inputs"][0]["unknown"], expected_in)
+        assert_equal(decoded["outputs"][0]["unknown"], expected_out)
+        combined = node.decodepsqt(node.combinepsqt([psqt.to_base64()]))
+        assert_equal(combined["inputs"][0]["unknown"], expected_in)
+        assert_equal(combined["outputs"][0]["unknown"], expected_out)
+
+    def test_script_and_taproot_fields_are_unknown(self):
+        self.log.info("Check that script, preimage and Taproot fields are kept as unknown fields")
+        # F-726: PSQT no longer reads the input redeemScript (0x04) or witnessScript (0x05), the four
+        # hash preimages (0x0a-0x0d), the input Taproot fields (0x13-0x18), or the output redeemScript
+        # (0x00), witnessScript (0x01) and Taproot fields (0x05-0x07). A PSQT that carries them
+        # decodes, and the records are passed through like any other unknown field. Several values
+        # here were refused when the fields were read (a 10-byte Taproot key signature, an empty
+        # Taproot tree, keys of the wrong length), so they also show that nothing parses them now.
+        node = self.nodes[0]
+        psqt = PSQT.from_base64(node.createpsqt([{"txid": "11" * 32, "vout": 0}], [{"data": "00"}]))
+        in_records = [
+            (bytes([0x04]), bytes([0x51])),  # redeemScript
+            (bytes([0x05]), bytes([0x51])),  # witnessScript
+            (bytes([0x0a]) + bytes(20), bytes(range(5))),  # ripemd160 preimage
+            (bytes([0x0b]) + bytes(32), bytes(range(5))),  # sha256 preimage
+            (bytes([0x0c]) + bytes(20), bytes(range(5))),  # hash160 preimage
+            (bytes([0x0d]) + bytes(32), bytes(range(5))),  # hash256 preimage
+            (bytes([0x13]), bytes(range(10))),  # Taproot key path signature
+            (bytes([0x14]) + bytes(64), bytes(range(10))),  # Taproot script path signature
+            (bytes([0x15]) + bytes(3), bytes(range(10))),  # Taproot leaf script
+            (bytes([0x16]) + bytes(31), bytes(range(10))),  # Taproot BIP32 derivation
+            (bytes([0x17]), bytes(range(10))),  # Taproot internal key
+            (bytes([0x18]), bytes(range(10))),  # Taproot merkle root
+        ]
+        out_records = [
+            (bytes([0x00]), bytes([0x51])),  # redeemScript
+            (bytes([0x01]), bytes([0x51])),  # witnessScript
+            (bytes([0x05]), bytes(range(10))),  # Taproot internal key
+            (bytes([0x06]), b""),  # Taproot tree
+            (bytes([0x07]) + bytes(31), bytes(range(10))),  # Taproot BIP32 derivation
+        ]
+        psqt.i[0].map.update(in_records)
+        psqt.o[0].map.update(out_records)
+        expected_in = {k.hex(): v.hex() for k, v in in_records}
+        expected_out = {k.hex(): v.hex() for k, v in out_records}
+
+        decoded = node.decodepsqt(psqt.to_base64())
+        assert_equal(decoded["inputs"][0], {"unknown": expected_in})
+        assert_equal(decoded["outputs"][0], {"unknown": expected_out})
+        combined = node.decodepsqt(node.combinepsqt([psqt.to_base64()]))
+        assert_equal(combined["inputs"][0], {"unknown": expected_in})
+        assert_equal(combined["outputs"][0], {"unknown": expected_out})
+
+    def test_stored_slhdsa_signature(self, psqt_b64):
+        self.log.info("Check the stored PSQT with an SLH-DSA signature")
+        # F-726: the vector was made once by descriptorprocesspsqt (finalize=False) with an slh()
+        # key. It carries the input's witness UTXO and its signature, and nothing else.
+        node = self.nodes[0]
+        decoded = node.decodepsqt(psqt_b64)
+        assert_equal(sorted(decoded["inputs"][0].keys()), ["slhdsa_sig", "witness_utxo"])
+        assert_equal(len(bytes.fromhex(decoded["inputs"][0]["slhdsa_sig"])), SLHDSA_SIGNATURE_SIZE + 1)
+        assert_equal(decoded["outputs"], [{}])
+        # The stored signature verifies, so the PSQT finalizes; with one bit of it flipped it does not.
+        assert_equal(node.analyzepsqt(psqt_b64)["next"], "finalizer")
+        assert_equal(node.finalizepsqt(psqt_b64)["complete"], True)
+        psqt = PSQT.from_base64(psqt_b64)
+        sig = bytearray(psqt.i[0].map[PSQT_IN_SLHDSA_SIG])
+        sig[0] ^= 1
+        psqt.i[0].map[PSQT_IN_SLHDSA_SIG] = bytes(sig)
+        assert_equal(node.finalizepsqt(psqt.to_base64())["complete"], False)
 
     def mine_to(self, address, amount):
         """Mine a coin of amount (in Hg) at address. The vault pays no P2WSH or Taproot address and the
@@ -107,6 +189,21 @@ class PSQTTest(QuicksilverTestFramework):
         funding = self.minivault.create_to(scriptPubKey=address_to_scriptpubkey(address), amount=int(amount * COIN))
         self.generateblock(self.nodes[0], self.nodes[0].getnewaddress(), [funding["hex"]])
         return {"txid": funding["txid"], "vout": funding["sent_vout"]}
+
+    def prove_psqt(self, psqt_b64, sig_size=SLHDSA_SIGNATURE_SIZE):
+        """Prove a PSQT's unsigned transaction, all of whose inputs are witness v2 (F-726, F-623): a
+        DEFAULT slhdsa signature covers the PoW tail, so the vault signs only a proved transaction. The
+        proof is ground with a placeholder of a DEFAULT signature's exact size on each input, so the
+        signed transaction still meets its size-priced target. A signature with an explicit sighash
+        type (e.g. ALL) is one byte longer: pass sig_size=SLHDSA_SIGNATURE_SIZE + 1."""
+        psqt = PSQT.from_base64(psqt_b64)
+        tx = tx_from_hex(psqt.g.map[PSQT_GLOBAL_UNSIGNED_TX].hex())
+        tx.wit.vtxinwit = [CTxInWitness() for _ in tx.vin]
+        for wit in tx.wit.vtxinwit:
+            wit.scriptWitness.stack = [bytes(sig_size)]
+        prove_tx_pow(tx, anchor_height=self.nodes[0].getblockcount())
+        psqt.g.map[PSQT_GLOBAL_UNSIGNED_TX] = tx.serialize_without_witness()
+        return psqt.to_base64()
 
     def assert_change_type(self, psqtx, expected_type):
         """Assert that the given PSQT has a change output with the given type."""
@@ -137,11 +234,12 @@ class PSQTTest(QuicksilverTestFramework):
         # = 176 vbytes, none of it witness (F-714). The witness marker and flag are not here: selection counts them
         # with the inputs, and only when an input spends a witness program.
         base_tx_vsize = 9 + 176
-        # One P2WPKH output vsize: outpoint (31 vbytes)
-        p2wpkh_output_vsize = 31
+        # One witness v2 output vsize: value (8) + script length (1) + OP_2 and a 32-byte push (34) = 43 vbytes.
+        # F-726: the vault pays only witness v2 outputs from the fork (it was a 31-vbyte P2WPKH output).
+        v2_output_vsize = 43
         # 1 vbyte for output count
         output_count = 1
-        tx_weight_without_inputs = (base_tx_vsize + output_count + p2wpkh_output_vsize) * WITNESS_SCALE_FACTOR
+        tx_weight_without_inputs = (base_tx_vsize + output_count + v2_output_vsize) * WITNESS_SCALE_FACTOR
         # The PoW tail puts every transaction's weight without inputs above min_tx_weight, the policy floor
         # the option is range-checked against (F-714).
         assert_greater_than(tx_weight_without_inputs, min_tx_weight)
@@ -149,7 +247,7 @@ class PSQTTest(QuicksilverTestFramework):
         # In order to test for when the passed max weight is less than the transaction weight without inputs
         # Define destination with two outputs.
         dest_arg_large = [{self.nodes[0].getnewaddress(): 1}, {self.nodes[0].getnewaddress(): 1}]
-        large_tx_vsize_without_inputs = base_tx_vsize + output_count + (p2wpkh_output_vsize * 2)
+        large_tx_vsize_without_inputs = base_tx_vsize + output_count + (v2_output_vsize * 2)
         large_tx_weight_without_inputs = large_tx_vsize_without_inputs * WITNESS_SCALE_FACTOR
         assert_greater_than(large_tx_weight_without_inputs, min_tx_weight)
         # Test for max_tx_weight less than Transaction weight without inputs
@@ -159,11 +257,13 @@ class PSQTTest(QuicksilverTestFramework):
         # Test for max_tx_weight high enough for the bare transaction, but not selected inputs.
         assert_raises_rpc_error(-4, "The inputs size exceeds the maximum weight", self.nodes[0].vaultcreatefundedpsqt, [], dest_arg_large, 0, {"max_tx_weight": (large_tx_vsize_without_inputs + 1) * WITNESS_SCALE_FACTOR})
         self.log.info("Test that a funded PSQT is always faithful to max_tx_weight option")
-        large_tx_vsize_with_change = large_tx_vsize_without_inputs + p2wpkh_output_vsize
+        large_tx_vsize_with_change = large_tx_vsize_without_inputs + v2_output_vsize
         # It's enough but won't accommodate selected input size
         assert_raises_rpc_error(-4, "The inputs size exceeds the maximum weight", self.nodes[0].vaultcreatefundedpsqt, [], dest_arg_large, 0, {"max_tx_weight": (large_tx_vsize_with_change) * WITNESS_SCALE_FACTOR})
 
-        max_tx_weight_sufficient = 2000
+        # F-726: 10000 (was 2000): one witness v2 input weighs about 8,000 WU, its SLH-DSA signature
+        # alone 7,857 witness bytes.
+        max_tx_weight_sufficient = 10000
         psqt = self.nodes[0].vaultcreatefundedpsqt(outputs=dest_arg,locktime=0, options={"max_tx_weight": max_tx_weight_sufficient})["psqt"]
         weight = self.nodes[0].decodepsqt(psqt)["tx"]["weight"]
         # ensure the transaction's weight is below the specified max_tx_weight.
@@ -220,32 +320,17 @@ class PSQTTest(QuicksilverTestFramework):
         # Locks are ignored for manually selected inputs
         self.nodes[0].vaultcreatefundedpsqt([{"txid": utxo1['txid'], "vout": utxo1['vout']}], [{self.nodes[2].getnewaddress():1}], 0)
 
-        # Create native key-witness and script-witness addresses.
-        pubkey0 = self.nodes[0].getaddressinfo(self.nodes[0].getnewaddress())['pubkey']
-        pubkey1 = self.nodes[1].getaddressinfo(self.nodes[1].getnewaddress())['pubkey']
-        pubkey2 = self.nodes[2].getaddressinfo(self.nodes[2].getnewaddress())['pubkey']
-
-        # Setup key-disabled tracking vaults
-        self.nodes[2].createvault(vault_name='wmulti', disable_private_keys=True)
-        wmulti = self.nodes[2].get_vault_rpc('wmulti')
-
-        # Create all the addresses. The multisig one is the tracking vault's imported descriptor
-        # (createmultisig and addmultisigaddress are gone, F-677).
-        multi_desc = descsum_create(f"wsh(multi(2,{pubkey0},{pubkey1},{pubkey2}))")
-        assert wmulti.importdescriptors([{"desc": multi_desc, "timestamp": "now"}])[0]["success"]
-        p2wsh = self.nodes[0].deriveaddresses(multi_desc)[0]
-        p2wpkh = self.nodes[1].getnewaddress("", "bech32")
+        # F-726: the 2-of-3 wsh(multi()) coin and its tracking vault went: the plan removes multisig,
+        # P2WSH and the wsh()/multi() descriptors, and from block 1 a block pays only witness v2 and
+        # OP_RETURN outputs (D8). The single-key coin pays the vault's default (slhdsa) address (it
+        # was bech32).
+        p2wpkh = self.nodes[1].getnewaddress()
 
         # fund those addresses
         rawtx = self.nodes[0].createrawtransaction([], [{p2wpkh:10}])
         rawtx = self.nodes[0].fundrawtransaction(rawtx, {"change_position":1})
         signed_tx = self.nodes[0].signrawtransactionwithvault(rawtx['hex'])['hex']
         txid = self.nodes[0].sendrawtransaction(signed_tx)
-        # The vault pays no P2WSH address and the relay pool takes no such output (F-677): the multisig
-        # coin is mined directly.
-        p2wsh_outpoint = self.mine_to(p2wsh, 10)
-        p2wsh_txid = p2wsh_outpoint["txid"]
-        p2wsh_pos = p2wsh_outpoint["vout"]
         self.generate(self.nodes[0], 6)
 
         # Find the output pos
@@ -261,9 +346,12 @@ class PSQTTest(QuicksilverTestFramework):
         # spend single key from node 1
         created_psqt = self.nodes[1].vaultcreatefundedpsqt(inputs, outputs)
         vaultprocesspsqt_out = self.nodes[1].vaultprocesspsqt(created_psqt['psqt'])
-        # The updater supplies both UTXO representations for this input.
+        # F-726: the input is witness v2 (it was P2WPKH, for which the updater kept both UTXO
+        # representations). A witness v2 signature commits to every spent amount and script, so with
+        # no non-segwit or v0 input the signer drops the full previous transaction
+        # (RemoveUnnecessaryTransactions) and keeps the witness UTXO.
         decoded = self.nodes[1].decodepsqt(vaultprocesspsqt_out['psqt'])
-        assert 'non_witness_utxo' in decoded['inputs'][0]
+        assert 'non_witness_utxo' not in decoded['inputs'][0]
         assert 'witness_utxo' in decoded['inputs'][0]
         assert 'fee' not in decoded
         assert 'fee' not in created_psqt
@@ -276,20 +364,6 @@ class PSQTTest(QuicksilverTestFramework):
             assert "fee" not in psqt
 
         self.log.info("Test various PSQT operations")
-        # partially sign multisig things with node 1
-        psqtx = wmulti.vaultcreatefundedpsqt(inputs=[{"txid":p2wsh_txid,"vout":p2wsh_pos}], outputs=[{self.nodes[1].getnewaddress():9.99}], change_address=self.nodes[1].getrawchangeaddress())['psqt']
-        vaultprocesspsqt_out = self.nodes[1].vaultprocesspsqt(psqtx)
-        psqtx = vaultprocesspsqt_out['psqt']
-        assert_equal(vaultprocesspsqt_out['complete'], False)
-
-        # Unload wmulti, we don't need it anymore
-        wmulti.unloadvault()
-
-        # partially sign with node 2. This should be complete and sendable
-        vaultprocesspsqt_out = self.nodes[2].vaultprocesspsqt(psqtx)
-        assert_equal(vaultprocesspsqt_out['complete'], True)
-        self.nodes[2].sendrawtransaction(vaultprocesspsqt_out['hex'])
-
         # check that vaultprocesspsqt fails to decode a non-psqt
         rawtx = self.nodes[1].createrawtransaction([{"txid":txid,"vout":p2wpkh_pos}], [{self.nodes[1].getnewaddress():9.99}])
         assert_raises_rpc_error(-22, "TX decode failed", self.nodes[1].vaultprocesspsqt, rawtx)
@@ -317,53 +391,57 @@ class PSQTTest(QuicksilverTestFramework):
         #  utxos, see "should only have data for one input" test below)
         node1_addr = self.nodes[1].getnewaddress()
         node2_addr = self.nodes[2].getnewaddress()
-        utxo1 = self.create_outpoints(self.nodes[0], outputs=[{node1_addr: 13}])[0]
-        utxo2 = self.create_outpoints(self.nodes[0], outputs=[{node2_addr: 13}])[0]
+        # F-726: 3 Hg each, spent as 6 (were 13 and 25.999): with the Curve I subsidy from block 1
+        # node 0's coinbases hold at most 5 Hg (they held up to 50), and it paid 100 Hg above. The spend
+        # pays out exactly what it takes in: a transaction is feeless (bad-txns-not-feeless otherwise).
+        utxo1 = self.create_outpoints(self.nodes[0], outputs=[{node1_addr: 3}])[0]
+        utxo2 = self.create_outpoints(self.nodes[0], outputs=[{node2_addr: 3}])[0]
         self.generate(self.nodes[0], 6)[0]
 
         # Create a psqt spending outputs from nodes 1 and 2
-        psqt_orig = self.nodes[0].createpsqt([utxo1, utxo2], [{self.nodes[0].getnewaddress():25.999}])
+        psqt_orig = self.nodes[0].createpsqt([utxo1, utxo2], [{self.nodes[0].getnewaddress():6}])
+        # F-726: proved before it is signed (F-623: the vault signs a witness v2 input only once the
+        # transaction has its proof of work)
+        psqt_orig = self.prove_psqt(psqt_orig)
 
         # Update psqts, should only have data for one input and not the other
         psqt1 = self.nodes[1].vaultprocesspsqt(psqt_orig, False, "ALL")['psqt']
         psqt1_decoded = self.nodes[0].decodepsqt(psqt1)
         assert psqt1_decoded['inputs'][0] and not psqt1_decoded['inputs'][1]
-        # Check that BIP32 path was added
-        assert "bip32_derivs" in psqt1_decoded['inputs'][0]
-        psqt2 = self.nodes[2].vaultprocesspsqt(psqt_orig, False, "ALL", False)['psqt']
+        psqt2 = self.nodes[2].vaultprocesspsqt(psqt_orig, False, "ALL")['psqt']
         psqt2_decoded = self.nodes[0].decodepsqt(psqt2)
         assert not psqt2_decoded['inputs'][0] and psqt2_decoded['inputs'][1]
-        # Check that BIP32 paths were not added
-        assert "bip32_derivs" not in psqt2_decoded['inputs'][1]
 
-        # Sign PSQTs (workaround issue #18039)
-        psqt1 = self.nodes[1].vaultprocesspsqt(psqt_orig)['psqt']
-        psqt2 = self.nodes[2].vaultprocesspsqt(psqt_orig)['psqt']
+        # Sign PSQTs (workaround issue #18039). F-726: a witness v2 (SLH-DSA) signature commits to every
+        # spent output, as a Taproot one does, so a node holding only its own input's UTXO cannot sign;
+        # each node signs the PSQT that combines both nodes' updates above.
+        psqt_updated = self.nodes[0].combinepsqt([psqt1, psqt2])
+        psqt1 = self.nodes[1].vaultprocesspsqt(psqt_updated)['psqt']
+        psqt2 = self.nodes[2].vaultprocesspsqt(psqt_updated)['psqt']
 
-        # Combine and finalize the psqts. This hand-built PSQT has no Quicksilver
-        # per-transaction PoW anchor, so it is not broadcastable.
+        # Combine and finalize the psqts. F-726: the PSQT was proved before it was signed (it had no
+        # Quicksilver per-transaction PoW anchor and was refused bad-txns-pow-anchor), so the
+        # finalized transaction is broadcast.
         combined = self.nodes[0].combinepsqt([psqt1, psqt2])
         finalized = self.nodes[0].finalizepsqt(combined)['hex']
-        assert_raises_rpc_error(-26, "bad-txns-pow-anchor", self.nodes[0].sendrawtransaction, finalized)
+        assert_equal(self.nodes[0].sendrawtransaction(finalized), tx_from_hex(finalized).rehash())
 
         # Test additional args in vaultcreatepsqt. Every input -- pre-included or
         # funded -- now comes back at the single non-final sequence; there is no
         # longer an argument that varies it.
         block_height = self.nodes[0].getblockcount()
         unspent = self.nodes[0].listunspent()[0]
-        psqtx_info = self.nodes[0].vaultcreatefundedpsqt([{"txid":unspent["txid"], "vout":unspent["vout"]}], [{self.nodes[2].getnewaddress():unspent["amount"]+1}], block_height+2, {"add_inputs": True}, False)
+        psqtx_info = self.nodes[0].vaultcreatefundedpsqt([{"txid":unspent["txid"], "vout":unspent["vout"]}], [{self.nodes[2].getnewaddress():unspent["amount"]+1}], block_height+2, {"add_inputs": True})
         decoded_psqt = self.nodes[0].decodepsqt(psqtx_info["psqt"])
         for tx_in, psqt_in in zip(decoded_psqt["tx"]["vin"], decoded_psqt["inputs"]):
             assert_equal(tx_in["sequence"], SEQUENCE_NONFINAL)
-            assert "bip32_derivs" not in psqt_in
         assert_equal(decoded_psqt["tx"]["locktime"], block_height+2)
 
         # Same construction with only locktime set
-        psqtx_info = self.nodes[0].vaultcreatefundedpsqt([{"txid":unspent["txid"], "vout":unspent["vout"]}], [{self.nodes[2].getnewaddress():unspent["amount"]+1}], block_height, {"add_inputs": True}, True)
+        psqtx_info = self.nodes[0].vaultcreatefundedpsqt([{"txid":unspent["txid"], "vout":unspent["vout"]}], [{self.nodes[2].getnewaddress():unspent["amount"]+1}], block_height, {"add_inputs": True})
         decoded_psqt = self.nodes[0].decodepsqt(psqtx_info["psqt"])
         for tx_in, psqt_in in zip(decoded_psqt["tx"]["vin"], decoded_psqt["inputs"]):
             assert_equal(tx_in["sequence"], SEQUENCE_NONFINAL)
-            assert "bip32_derivs" in psqt_in
         assert_equal(decoded_psqt["tx"]["locktime"], block_height)
 
         # Same construction without optional arguments
@@ -371,7 +449,6 @@ class PSQTTest(QuicksilverTestFramework):
         decoded_psqt = self.nodes[0].decodepsqt(psqtx_info["psqt"])
         for tx_in, psqt_in in zip(decoded_psqt["tx"]["vin"], decoded_psqt["inputs"]):
             assert_equal(tx_in["sequence"], SEQUENCE_NONFINAL)
-            assert "bip32_derivs" in psqt_in
         assert_equal(decoded_psqt["tx"]["locktime"], 0)
 
         # Same construction without optional arguments, on the second node
@@ -380,25 +457,28 @@ class PSQTTest(QuicksilverTestFramework):
         decoded_psqt = self.nodes[1].decodepsqt(psqtx_info["psqt"])
         for tx_in, psqt_in in zip(decoded_psqt["tx"]["vin"], decoded_psqt["inputs"]):
             assert_equal(tx_in["sequence"], SEQUENCE_NONFINAL)
-            assert "bip32_derivs" in psqt_in
 
         # Make sure a change address from a vault without P2SH innerscript access still succeeds
         # when automatic coin selection adds inputs.
-        self.nodes[0].vaultcreatefundedpsqt([], [{self.nodes[2].getnewaddress():unspent["amount"]+1}], block_height+2, {"change_address":self.nodes[1].getnewaddress()}, False)
+        self.nodes[0].vaultcreatefundedpsqt([], [{self.nodes[2].getnewaddress():unspent["amount"]+1}], block_height+2, {"change_address":self.nodes[1].getnewaddress()})
 
-        # Make sure the vault's change type is respected by default
+        # Make sure the vault's change type is respected by default. F-726: from the fork a spend pays
+        # only witness v2 (D8), so every vault's change is slhdsa (it was bech32 on node 0 and base58
+        # on node 1, set by -changetype, which went with the address types).
         small_output = {self.nodes[0].getnewaddress():0.1}
         psqtx_native = self.nodes[0].vaultcreatefundedpsqt([], [small_output])
-        self.assert_change_type(psqtx_native, "witness_v0_keyhash")
+        self.assert_change_type(psqtx_native, "witness_v2_slhdsa")
         psqtx_p2sh = self.nodes[1].vaultcreatefundedpsqt([], [small_output])
-        self.assert_change_type(psqtx_p2sh, "pubkeyhash")
+        self.assert_change_type(psqtx_p2sh, "witness_v2_slhdsa")
 
-        # Make sure the change type of the vault can also be overwritten
-        psqtx_np2wkh = self.nodes[1].vaultcreatefundedpsqt([], [small_output], 0, {"change_type":"base58"})
-        self.assert_change_type(psqtx_np2wkh, "pubkeyhash")
+        # The change type asked for in the call is used; F-726: only slhdsa may be asked for (D8),
+        # and a base58 change type is refused (it was taken and gave pubkeyhash change).
+        psqtx_slhdsa = self.nodes[1].vaultcreatefundedpsqt([], [small_output], 0, {"change_type":"slhdsa"})
+        self.assert_change_type(psqtx_slhdsa, "witness_v2_slhdsa")
+        assert_raises_rpc_error(-4, "Error: Only slhdsa addresses are accepted.", self.nodes[1].vaultcreatefundedpsqt, [], [small_output], 0, {"change_type":"base58"})
 
         # Make sure the change type cannot be specified if a change address is given
-        invalid_options = {"change_type":"bech32","change_address":self.nodes[0].getnewaddress()}
+        invalid_options = {"change_type":"slhdsa","change_address":self.nodes[0].getnewaddress()}
         assert_raises_rpc_error(-8, "both change address and address type options", self.nodes[0].vaultcreatefundedpsqt, [], [small_output], 0, invalid_options)
 
         # Regression test for 14473 (mishandling of already-signed witness transaction):
@@ -444,33 +524,37 @@ class PSQTTest(QuicksilverTestFramework):
         # Open the data file
         with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), 'data/rpc_psqt.json'), encoding='utf-8') as f:
             d = json.load(f)
-            invalids = d['invalid']
             invalid_with_msgs = d["invalid_with_msg"]
-            # NOTE: data/rpc_psqt.json also carries populated 'valid' (20), 'creator' (1),
-            # 'signer' (6), 'combiner' (2), 'finalizer' (1) and 'extractor' (1) sections
-            # that nothing below exercises. That round-trip coverage was dropped and has
-            # not been restored for Quicksilver's PSQT magic.
+            valids = d["valid"]
 
-        # Invalid PSQTs
-        for invalid in invalids:
-            assert_raises_rpc_error(-22, "TX decode failed", self.nodes[0].decodepsqt, invalid)
-        for invalid in invalid_with_msgs:
-            psqt, msg = invalid
-            assert_raises_rpc_error(-22, "TX decode failed", self.nodes[0].decodepsqt, psqt)
+        # Invalid PSQTs: each fails at the defect its message names. F-726: every vector is built on a
+        # Quicksilver unsigned transaction, which carries its proof-of-work tail, so that decoding
+        # reaches the defect.
+        for psqt, msg, description in invalid_with_msgs:
+            self.log.debug(f"Invalid PSQT: {description}")
+            assert_raises_rpc_error(-22, f"TX decode failed {msg}", self.nodes[0].decodepsqt, psqt)
 
-        self.log.info("Skip upstream static PSQT vectors that embed stock transaction serialization")
+        # Valid PSQTs decode, and combinepsqt re-encodes each byte for byte.
+        for psqt, description in valids:
+            self.log.debug(f"Valid PSQT: {description}")
+            self.nodes[0].decodepsqt(psqt)
+            assert_equal(self.nodes[0].combinepsqt([psqt]), psqt)
+        self.test_stored_slhdsa_signature(valids[0][0])
 
         # Empty combiner test
         assert_raises_rpc_error(-8, "Parameter 'txs' cannot be empty", self.nodes[0].combinepsqt, [])
 
         self.test_psqt_incomplete_after_invalid_modification()
+        self.test_secp_key_fields_are_unknown()
+        self.test_script_and_taproot_fields_are_unknown()
 
         # Test decoding error: invalid base64
         assert_raises_rpc_error(-22, "TX decode failed invalid base64", self.nodes[0].decodepsqt, ";definitely not base64;")
 
-        # Send to the native witness and Base58 address types.
-        addr1 = self.nodes[1].getnewaddress("", "bech32")
-        addr2 = self.nodes[1].getnewaddress("", "base58")
+        # Send to two of node 1's addresses. F-726: both are slhdsa (D8); the plan removes the
+        # address types, so the native witness and Base58 pair (bech32, base58) went.
+        addr1 = self.nodes[1].getnewaddress()
+        addr2 = self.nodes[1].getnewaddress()
         utxo1, utxo2 = self.create_outpoints(self.nodes[1], outputs=[{addr1: 11}, {addr2: 11}])
         self.sync_all()
 
@@ -485,29 +569,34 @@ class PSQTTest(QuicksilverTestFramework):
         test_psqt_input_keys(decoded['inputs'][1], [])
 
         # Update a PSQT with UTXOs from the node
-        # Bech32 inputs should be filled with witness UTXO. Other inputs should not be filled because they are non-witness
+        # Witness inputs should be filled with witness UTXO. F-726: both inputs are witness v2 now (the
+        # second was base58, non-witness, and got only non_witness_utxo), and with no input below
+        # witness v1 the updater drops every non_witness_utxo (RemoveUnnecessaryTransactions), so each
+        # input holds only its witness UTXO (the first also held non_witness_utxo).
         updated = self.nodes[1].utxoupdatepsqt(psqt)
         decoded = self.nodes[1].decodepsqt(updated)
-        test_psqt_input_keys(decoded['inputs'][0], ['witness_utxo', 'non_witness_utxo'])
-        test_psqt_input_keys(decoded['inputs'][1], ['non_witness_utxo'])
+        test_psqt_input_keys(decoded['inputs'][0], ['witness_utxo'])
+        test_psqt_input_keys(decoded['inputs'][1], ['witness_utxo'])
 
-        # Try again with descriptors so key derivation data is filled in.
+        # Try again with descriptors so key derivation data is filled in (F-726: a PSQT has no
+        # SLH-DSA key derivation field, so none is).
         descs = [self.nodes[1].getaddressinfo(addr)['desc'] for addr in [addr1, addr2]]
         updated = self.nodes[1].utxoupdatepsqt(psqt=psqt, descriptors=descs)
         decoded = self.nodes[1].decodepsqt(updated)
-        test_psqt_input_keys(decoded['inputs'][0], ['witness_utxo', 'non_witness_utxo', 'bip32_derivs'])
-        test_psqt_input_keys(decoded['inputs'][1], ['non_witness_utxo', 'bip32_derivs'])
+        test_psqt_input_keys(decoded['inputs'][0], ['witness_utxo'])
+        test_psqt_input_keys(decoded['inputs'][1], ['witness_utxo'])
 
         # Two PSQTs with a common input should not be joinable
         psqt1 = self.nodes[1].createpsqt([utxo1], [{self.nodes[0].getnewaddress():Decimal('10.999')}])
         assert_raises_rpc_error(-8, "exists in multiple PSQTs", self.nodes[1].joinpsqts, [psqt1, updated])
 
         # Join two distinct PSQTs
-        addr4 = self.nodes[1].getnewaddress("", "bech32")
+        addr4 = self.nodes[1].getnewaddress()
         utxo4 = self.create_outpoints(self.nodes[0], outputs=[{addr4: 5}])[0]
         self.generate(self.nodes[0], 6)
         psqt2 = self.nodes[1].createpsqt([utxo4], [{self.nodes[0].getnewaddress():Decimal('4.999')}])
-        psqt2 = self.nodes[1].vaultprocesspsqt(psqt2)['psqt']
+        # F-726: proved before it is signed (F-623)
+        psqt2 = self.nodes[1].vaultprocesspsqt(self.prove_psqt(psqt2))['psqt']
         psqt2_decoded = self.nodes[0].decodepsqt(psqt2)
         assert "final_scriptwitness" in psqt2_decoded['inputs'][0] and "final_scriptSig" not in psqt2_decoded['inputs'][0]
         joined = self.nodes[0].joinpsqts([psqt, psqt2])
@@ -525,21 +614,22 @@ class PSQTTest(QuicksilverTestFramework):
         assert shuffled
 
         # Newly created PSQT needs UTXOs and updating
-        addr = self.nodes[1].getnewaddress("", "bech32")
+        addr = self.nodes[1].getnewaddress()
         utxo = self.create_outpoints(self.nodes[0], outputs=[{addr: 7}])[0]
         addrinfo = self.nodes[1].getaddressinfo(addr)
         self.generate(self.nodes[0], 6)[0]
-        destination = self.nodes[0].getnewaddress("", "bech32")
+        destination = self.nodes[0].getnewaddress()
         invalid_amount_psqt = self.nodes[1].createpsqt([utxo], [{destination: Decimal('6.999')}])
-        invalid_amount_psqt = self.nodes[1].vaultprocesspsqt(invalid_amount_psqt, False, 'ALL', True)['psqt']
+        invalid_amount_psqt = self.nodes[1].vaultprocesspsqt(invalid_amount_psqt, False, 'ALL')['psqt']
         assert_equal(self.nodes[0].analyzepsqt(invalid_amount_psqt)['error'],
                      'PSQT is not valid. Input and output amounts differ')
-        psqt = self.nodes[1].createpsqt([utxo], [{destination: Decimal('7')}])
+        # F-726: proved, so that it can be signed below (F-623)
+        psqt = self.prove_psqt(self.nodes[1].createpsqt([utxo], [{destination: Decimal('7')}]))
         analyzed = self.nodes[0].analyzepsqt(psqt)
         assert not analyzed['inputs'][0]['has_utxo'] and not analyzed['inputs'][0]['is_final'] and analyzed['inputs'][0]['next'] == 'updater' and analyzed['next'] == 'updater'
 
         # After update with vault, only needs signing
-        updated = self.nodes[1].vaultprocesspsqt(psqt, False, 'ALL', True)['psqt']
+        updated = self.nodes[1].vaultprocesspsqt(psqt, False, 'ALL')['psqt']
         analyzed = self.nodes[0].analyzepsqt(updated)
         assert analyzed['inputs'][0]['has_utxo'] and not analyzed['inputs'][0]['is_final'] and analyzed['inputs'][0]['next'] == 'signer' and analyzed['next'] == 'signer' and analyzed['inputs'][0]['missing']['signatures'][0] == addrinfo['witness_program']
 
@@ -553,7 +643,7 @@ class PSQTTest(QuicksilverTestFramework):
         assert analyzed['inputs'][0]['has_utxo'] and analyzed['inputs'][0]['is_final'] and analyzed['next'] == 'extractor'
 
         self.log.info("PSQT with signed, but not finalized, inputs should have Finalizer as next")
-        signed_unfinalized = self.nodes[1].vaultprocesspsqt(updated, True, 'ALL', True, False)['psqt']
+        signed_unfinalized = self.nodes[1].vaultprocesspsqt(updated, True, 'ALL', False)['psqt']
         analysis = self.nodes[0].analyzepsqt(signed_unfinalized)
         assert_equal(analysis['next'], 'finalizer')
 
@@ -565,37 +655,44 @@ class PSQTTest(QuicksilverTestFramework):
 
         self.log.info("Test that we can fund psqts with external inputs specified")
 
-        privkey, _ = generate_keypair(wif=True)
+        # F-726: the external coin is a single-key slh() address (D8; it was a P2WSH wsh(pkh()) script,
+        # which the plan removes). Node 0 holds the key; the extfund vault has only its public form.
+        ext_seed = bytes(range(slhdsa.SEED_SIZE))
+        ext_pubkey, _ = slhdsa.keygen(ext_seed)
+        priv_desc = descsum_create(f"slh({ext_seed.hex()})")
+        desc = descsum_create(f"slh({ext_pubkey.hex()})")
 
         self.nodes[1].createvault("extfund")
         vault = self.nodes[1].get_vault_rpc("extfund")
 
-        # Make a weird but signable native P2WSH script.
-        desc = descsum_create("wsh(pkh({}))".format(privkey))
-        res = self.nodes[0].importdescriptors([{"desc": desc, "timestamp": "now"}])
+        res = self.nodes[0].importdescriptors([{"desc": priv_desc, "timestamp": "now"}])
         assert res[0]["success"]
         addr = self.nodes[0].deriveaddresses(desc)[0]
-        addr_info = self.nodes[0].getaddressinfo(addr)
 
-        self.mine_to(addr, 10)
-        self.nodes[0].sendtoaddress(vault.getnewaddress(), 10)
+        # F-726: 2 Hg each and 3 Hg out (were 10, 10 and 15): with the Curve I subsidy from block 1 a
+        # MiniVault coin holds at most about 2.2 Hg. The output still needs the vault's coin as well.
+        self.mine_to(addr, 2)
+        self.nodes[0].sendtoaddress(vault.getnewaddress(), 2)
         self.generate(self.nodes[0], 6)
         ext_utxo = self.nodes[0].listunspent(addresses=[addr])[0]
 
-        # An external input without solving data should result in an error
-        assert_raises_rpc_error(-4, "Not solvable pre-selected input COutPoint(%s, %s)" % (ext_utxo["txid"][0:10], ext_utxo["vout"]), vault.vaultcreatefundedpsqt, [ext_utxo], [{self.nodes[0].getnewaddress(): 15}])
+        # F-726: the check that an external input without solving data is refused ("Not solvable
+        # pre-selected input") went with the P2WSH script: a witness v2 program is the SLH-DSA public
+        # key itself, so an slh() coin is solvable from its output script alone, and funding works.
+        vault.vaultcreatefundedpsqt([ext_utxo], [{self.nodes[0].getnewaddress(): 3}], 0, {"add_inputs": True})
 
-        # But funding should work when the solving data is provided
-        psqt = vault.vaultcreatefundedpsqt([ext_utxo], [{self.nodes[0].getnewaddress(): 15}], 0, {"add_inputs": True, "solving_data": {"pubkeys": [addr_info['pubkey']], "scripts": [addr_info["embedded"]["output_script"]]}})
+        # But funding should work when the solving data is provided. F-726: as a descriptor; the
+        # pubkeys-and-scripts form went with the P2WSH script (solving data for an slh() coin is its
+        # descriptor).
+        psqt = vault.vaultcreatefundedpsqt([ext_utxo], [{self.nodes[0].getnewaddress(): 3}], 0, {"add_inputs": True, "solving_data":{"descriptors": [desc]}})
         signed = vault.vaultprocesspsqt(psqt['psqt'])
         assert not signed['complete']
         signed = self.nodes[0].vaultprocesspsqt(signed['psqt'])
-        assert signed['complete']
-
-        psqt = vault.vaultcreatefundedpsqt([ext_utxo], [{self.nodes[0].getnewaddress(): 15}], 0, {"add_inputs": True, "solving_data":{"descriptors": [desc]}})
-        signed = vault.vaultprocesspsqt(psqt['psqt'])
+        # F-726: node 0 adds the external input's UTXO and signs that input; the vault signs its own
+        # input only now, as a witness v2 signature commits to every spent output (it signed first,
+        # when the PSQT lacked the external input's UTXO).
         assert not signed['complete']
-        signed = self.nodes[0].vaultprocesspsqt(signed['psqt'])
+        signed = vault.vaultprocesspsqt(signed['psqt'])
         assert signed['complete']
         final = signed['hex']
 
@@ -617,161 +714,62 @@ class PSQTTest(QuicksilverTestFramework):
             "Input weights should be specified in inputs rather than in options.",
             vault.vaultcreatefundedpsqt,
             inputs=[ext_utxo],
-            outputs=[{self.nodes[0].getnewaddress(): 15}],
+            outputs=[{self.nodes[0].getnewaddress(): 3}],
             options={"input_weights": [{"txid": ext_utxo["txid"], "vout": ext_utxo["vout"], "weight": 1000}]}
         )
 
         # Funding should also work if the input weight is provided
         psqt = vault.vaultcreatefundedpsqt(
             inputs=[{"txid": ext_utxo["txid"], "vout": ext_utxo["vout"], "weight": input_weight}],
-            outputs=[{self.nodes[0].getnewaddress(): 15}],
+            outputs=[{self.nodes[0].getnewaddress(): 3}],
             add_inputs=True,
         )
         signed = vault.vaultprocesspsqt(psqt["psqt"])
         signed = self.nodes[0].vaultprocesspsqt(signed["psqt"])
+        signed = vault.vaultprocesspsqt(signed["psqt"])  # F-726: as above, the vault signs once every spent output is in
         final = signed["hex"]
         assert self.nodes[0].testrelaypoolaccept([final])[0]["allowed"]
         assert "fee" not in psqt
         # Different provided weights are accepted but do not create fee fields.
         psqt2 = vault.vaultcreatefundedpsqt(
             inputs=[{"txid": ext_utxo["txid"], "vout": ext_utxo["vout"], "weight": low_input_weight}],
-            outputs=[{self.nodes[0].getnewaddress(): 15}],
+            outputs=[{self.nodes[0].getnewaddress(): 3}],
             add_inputs=True,
         )
         assert "fee" not in psqt2
         psqt2 = vault.vaultcreatefundedpsqt(
             inputs=[{"txid": ext_utxo["txid"], "vout": ext_utxo["vout"], "weight": high_input_weight}],
-            outputs=[{self.nodes[0].getnewaddress(): 15}],
+            outputs=[{self.nodes[0].getnewaddress(): 3}],
             add_inputs=True,
         )
         assert "fee" not in psqt2
         # The provided weight should override the calculated weight when solving data is provided
         psqt3 = vault.vaultcreatefundedpsqt(
             inputs=[{"txid": ext_utxo["txid"], "vout": ext_utxo["vout"], "weight": high_input_weight}],
-            outputs=[{self.nodes[0].getnewaddress(): 15}],
+            outputs=[{self.nodes[0].getnewaddress(): 3}],
             add_inputs=True, solving_data={"descriptors": [desc]},
         )
         assert "fee" not in psqt3
 
         # Import the external utxo descriptor so that we can sign for it from the test vault
-        res = vault.importdescriptors([{"desc": desc, "timestamp": "now"}])
+        res = vault.importdescriptors([{"desc": priv_desc, "timestamp": "now"}])
         assert res[0]["success"]
         # The provided weight should override the calculated weight for a vault input
         psqt3 = vault.vaultcreatefundedpsqt(
             inputs=[{"txid": ext_utxo["txid"], "vout": ext_utxo["vout"], "weight": high_input_weight}],
-            outputs=[{self.nodes[0].getnewaddress(): 15}],
+            outputs=[{self.nodes[0].getnewaddress(): 3}],
             add_inputs=True,
         )
         assert "fee" not in psqt3
 
-        self.log.info("Test signing inputs that the vault has keys for but is not watching the scripts")
-        self.nodes[1].createvault(vault_name="scripttracking", disable_private_keys=True)
-        tracking_vault = self.nodes[1].get_vault_rpc("scripttracking")
-
-        privkey, pubkey = generate_keypair(wif=True)
-
-        desc = descsum_create("wsh(pkh({}))".format(pubkey.hex()))
-        res = tracking_vault.importdescriptors([{"desc": desc, "timestamp": "now"}])
-        assert res[0]["success"]
-        addr = self.nodes[0].deriveaddresses(desc)[0]
-        self.mine_to(addr, 10)
-        self.nodes[0].importprivkey(privkey)
-
-        psqt = tracking_vault.sendall([vault.getnewaddress()])["psqt"]
-        signed_tx = self.nodes[0].vaultprocesspsqt(psqt)
-        assert signed_tx["complete"]
-        # sendall grinds the proof into a PSQT it cannot sign, against the
-        # maximum signed size, so the signer's transaction relays as is.
-        txid = self.nodes[0].sendrawtransaction(signed_tx["hex"])
-        assert_equal(txid, self.nodes[0].decoderawtransaction(signed_tx["hex"])["txid"])
-
-        # Same test but for taproot
-        privkey, pubkey = generate_keypair(wif=True)
-
-        desc = descsum_create("tr({},pk({}))".format(H_POINT, pubkey.hex()))
-        res = tracking_vault.importdescriptors([{"desc": desc, "timestamp": "now"}])
-        assert res[0]["success"]
-        addr = self.nodes[0].deriveaddresses(desc)[0]
-        self.mine_to(addr, 10)
-        self.nodes[0].importdescriptors([{"desc": descsum_create("tr({})".format(privkey)), "timestamp":"now"}])
-
-        # The vault pays no Taproot output (F-677), so the Taproot coin goes to a P2WPKH address.
-        assert_raises_rpc_error(-5, f"Error: Only base58, bech32 and slhdsa addresses are accepted. {addr} is not one.", tracking_vault.sendall, [vault.getnewaddress(), addr])
-        psqt = tracking_vault.sendall([vault.getnewaddress()])["psqt"]
-        processed_psqt = self.nodes[0].vaultprocesspsqt(psqt)
-        assert processed_psqt["complete"]
-        txid = self.nodes[0].sendrawtransaction(processed_psqt["hex"])
-        assert_equal(txid, self.nodes[0].decoderawtransaction(processed_psqt["hex"])["txid"])
-
-        # The tap tree of a Taproot output is checked on a PSQT made by createpsqt and updated by the
-        # vault that tracks the address.
-        psqt = self.nodes[0].createpsqt([{"txid": "00" * 32, "vout": 0}], [{addr: 1}])
-        psqt = tracking_vault.vaultprocesspsqt(psqt, sign=False)["psqt"]
-        vout = 0
-
-        # Make sure tap tree is in psqt
-        parsed_psqt = PSQT.from_base64(psqt)
-        assert_greater_than(len(parsed_psqt.o[vout].map[PSQT_OUT_TAP_TREE]), 0)
-        assert "taproot_tree" in self.nodes[0].decodepsqt(psqt)["outputs"][vout]
-        parsed_psqt.make_blank()
-        comb_psqt = self.nodes[0].combinepsqt([psqt, parsed_psqt.to_base64()])
-        assert_equal(comb_psqt, psqt)
-
-        self.log.info("Test that vaultprocesspsqt both updates and signs a non-updated psqt containing Taproot inputs")
-        # A new vault has no tr() descriptor (D5) and the vault makes none (F-677); import a receiving
-        # one for the Taproot input, as a vault from an earlier release may hold, and mine the coin.
-        qprv = self.nodes[0].gethdkeys(private=True)[0]["qprv"]
-        tr_desc = descsum_create(f"tr({qprv}/86h/1h/0h/0/*)")
-        assert self.nodes[0].importdescriptors([{"desc": tr_desc, "timestamp": "now", "active": True}])[0]["success"]
-        addr = self.nodes[0].deriveaddresses(tr_desc, [0, 0])[0]
-        utxo = self.mine_to(addr, 1)
-        psqt = self.nodes[0].createpsqt([utxo], [{self.nodes[0].getnewaddress(): 0.9999}])
-        signed = self.nodes[0].vaultprocesspsqt(psqt)
-        assert signed["complete"]
-        rawtx = signed["hex"]
-        assert_raises_rpc_error(-26, "bad-txns-pow-anchor", self.nodes[0].sendrawtransaction, rawtx)
-
-        # Make sure tap tree is not in psqt
-        parsed_psqt = PSQT.from_base64(psqt)
-        assert PSQT_OUT_TAP_TREE not in parsed_psqt.o[0].map
-        assert "taproot_tree" not in self.nodes[0].decodepsqt(psqt)["outputs"][0]
-        parsed_psqt.make_blank()
-        comb_psqt = self.nodes[0].combinepsqt([psqt, parsed_psqt.to_base64()])
-        assert_equal(comb_psqt, psqt)
+        # F-726: the checks that a vault signs inputs whose scripts it does not watch (a WIF key from
+        # importprivkey for a wsh(pkh()) coin, then a tr() coin), that sendall leaves a Taproot address
+        # unpaid, that the tap tree is kept in a PSQT output, and that vaultprocesspsqt updates and signs
+        # a Taproot input all went: the plan removes secp WIF signing, P2WSH and Taproot.
 
         self.log.info("Test vaultprocesspsqt raises if an invalid sighashtype is passed")
+        psqt = self.nodes[0].createpsqt([], [{"data": "00"}])
         assert_raises_rpc_error(-8, "'all' is not a valid sighash parameter.", self.nodes[0].vaultprocesspsqt, psqt, sighashtype="all")
-
-        self.log.info("Test decoding PSQT with per-input preimage types")
-        # note that the decodepsqt RPC doesn't check whether preimages and hashes match
-        hash_ripemd160, preimage_ripemd160 = randbytes(20), randbytes(50)
-        hash_sha256, preimage_sha256 = randbytes(32), randbytes(50)
-        hash_hash160, preimage_hash160 = randbytes(20), randbytes(50)
-        hash_hash256, preimage_hash256 = randbytes(32), randbytes(50)
-
-        tx = CTransaction()
-        tx.vin = [CTxIn(outpoint=COutPoint(hash=int('aa' * 32, 16), n=0), scriptSig=b""),
-                  CTxIn(outpoint=COutPoint(hash=int('bb' * 32, 16), n=0), scriptSig=b""),
-                  CTxIn(outpoint=COutPoint(hash=int('cc' * 32, 16), n=0), scriptSig=b""),
-                  CTxIn(outpoint=COutPoint(hash=int('dd' * 32, 16), n=0), scriptSig=b"")]
-        tx.vout = [CTxOut(nValue=0, scriptPubKey=b"")]
-        psqt = PSQT()
-        psqt.g = PSQTMap({PSQT_GLOBAL_UNSIGNED_TX: tx.serialize()})
-        psqt.i = [PSQTMap({bytes([PSQT_IN_RIPEMD160]) + hash_ripemd160: preimage_ripemd160}),
-                  PSQTMap({bytes([PSQT_IN_SHA256]) + hash_sha256: preimage_sha256}),
-                  PSQTMap({bytes([PSQT_IN_HASH160]) + hash_hash160: preimage_hash160}),
-                  PSQTMap({bytes([PSQT_IN_HASH256]) + hash_hash256: preimage_hash256})]
-        psqt.o = [PSQTMap()]
-        res_inputs = self.nodes[0].decodepsqt(psqt.to_base64())["inputs"]
-        assert_equal(len(res_inputs), 4)
-        preimage_keys = ["ripemd160_preimages", "sha256_preimages", "hash160_preimages", "hash256_preimages"]
-        expected_hashes = [hash_ripemd160, hash_sha256, hash_hash160, hash_hash256]
-        expected_preimages = [preimage_ripemd160, preimage_sha256, preimage_hash160, preimage_hash256]
-        for res_input, preimage_key, hash, preimage in zip(res_inputs, preimage_keys, expected_hashes, expected_preimages):
-            assert preimage_key in res_input
-            assert_equal(len(res_input[preimage_key]), 1)
-            assert hash.hex() in res_input[preimage_key]
-            assert_equal(res_input[preimage_key][hash.hex()], preimage.hex())
 
         self.log.info("Test that combining PSQTs with different transactions fails")
         tx = CTransaction()
@@ -809,42 +807,47 @@ class PSQTTest(QuicksilverTestFramework):
         self.connect_nodes(0, 2)
         self.connect_nodes(1, 2)
 
-        key_info = get_generate_key()
-        key = key_info.privkey
-        address = key_info.p2wpkh_addr
-
-        descriptor = descsum_create(f"wpkh({key})")
+        # F-726: the key is an slh() key (D8; it was a wpkh() key, and secp signing went), and the
+        # spend pays out exactly its 1 Hg input (was 0.99999): a transaction is feeless.
+        seed = bytes(range(1, slhdsa.SEED_SIZE + 1))
+        descriptor = descsum_create(f"slh({seed.hex()})")
+        address = self.nodes[2].deriveaddresses(descriptor)[0]
 
         utxo = self.create_outpoints(self.nodes[0], outputs=[{address: 1}])[0]
         self.sync_all()
 
-        psqt = self.nodes[2].createpsqt([utxo], [{self.nodes[0].getnewaddress(): 0.99999}])
+        psqt = self.nodes[2].createpsqt([utxo], [{self.nodes[0].getnewaddress(): 1}])
         decoded = self.nodes[2].decodepsqt(psqt)
         test_psqt_input_keys(decoded['inputs'][0], [])
 
         # Test that even if the wrong descriptor is given, `witness_utxo` and `non_witness_utxo`
-        # are still added to the psqt
-        alt_descriptor = descsum_create(f"wpkh({get_generate_key().privkey})")
+        # are still added to the psqt. F-726: the input is witness v2, so the updater then drops
+        # `non_witness_utxo` again (RemoveUnnecessaryTransactions); only `witness_utxo` stays, here
+        # and below.
+        alt_descriptor = descsum_create(f"slh({bytes(range(2, slhdsa.SEED_SIZE + 2)).hex()})")
         alt_psqt = self.nodes[2].descriptorprocesspsqt(psqt=psqt, descriptors=[alt_descriptor], sighashtype="ALL")["psqt"]
         decoded = self.nodes[2].decodepsqt(alt_psqt)
-        test_psqt_input_keys(decoded['inputs'][0], ['witness_utxo', 'non_witness_utxo'])
+        test_psqt_input_keys(decoded['inputs'][0], ['witness_utxo'])
 
-        # Test that the psqt is not finalized and does not have bip32_derivs unless specified
-        processed_psqt = self.nodes[2].descriptorprocesspsqt(psqt=psqt, descriptors=[descriptor], sighashtype="ALL", bip32derivs=True, finalize=False)
+        # Test that the psqt is not finalized unless specified. F-726: the PSQT is proved first (F-623:
+        # an ALL slhdsa signature covers the PoW tail), with an ALL signature's size.
+        psqt = self.prove_psqt(psqt, sig_size=SLHDSA_SIGNATURE_SIZE + 1)
+        processed_psqt = self.nodes[2].descriptorprocesspsqt(psqt=psqt, descriptors=[descriptor], sighashtype="ALL", finalize=False)
         decoded = self.nodes[2].decodepsqt(processed_psqt['psqt'])
-        test_psqt_input_keys(decoded['inputs'][0], ['witness_utxo', 'non_witness_utxo', 'partial_signatures', 'bip32_derivs'])
+        test_psqt_input_keys(decoded['inputs'][0], ['witness_utxo', 'slhdsa_sig'])  # F-726: an SLH-DSA signature (was a secp partial_signatures)
 
         # If psqt not finalized, test that result does not have hex
         assert "hex" not in processed_psqt
 
-        processed_psqt = self.nodes[2].descriptorprocesspsqt(psqt=psqt, descriptors=[descriptor], sighashtype="ALL", bip32derivs=False, finalize=True)
+        processed_psqt = self.nodes[2].descriptorprocesspsqt(psqt=psqt, descriptors=[descriptor], sighashtype="ALL", finalize=True)
         decoded = self.nodes[2].decodepsqt(processed_psqt['psqt'])
-        test_psqt_input_keys(decoded['inputs'][0], ['witness_utxo', 'non_witness_utxo', 'final_scriptwitness'])
+        test_psqt_input_keys(decoded['inputs'][0], ['witness_utxo', 'final_scriptwitness'])
 
         # Test psqt is complete
         assert_equal(processed_psqt['complete'], True)
 
-        assert_raises_rpc_error(-26, "bad-txns-pow-anchor", self.nodes[2].sendrawtransaction, processed_psqt['hex'])
+        # F-726: proved, so the transaction is broadcast (it had no proof and was refused bad-txns-pow-anchor)
+        assert_equal(self.nodes[2].sendrawtransaction(processed_psqt['hex']), tx_from_hex(processed_psqt['hex']).rehash())
 
         self.log.info("Test descriptorprocesspsqt raises if an invalid sighashtype is passed")
         assert_raises_rpc_error(-8, "'all' is not a valid sighash parameter.", self.nodes[2].descriptorprocesspsqt, psqt, [descriptor], sighashtype="all")

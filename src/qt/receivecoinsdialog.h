@@ -58,15 +58,8 @@ private:
     bool valuesHidden() const;
     void copyColumnToClipboard(int column);
     void finishReceiveRequest(const QString& address, const QString& label, OutputType address_type);
-    //! Rebuilds the offered address types and the request button from the vault.
-    void updateAddressTypes();
-    //! Whether the last rebuild offered slhdsa: when that changes (the post-quantum fork height
-    //! was reached), the vault's default is selected instead of the earlier choice (F-724).
-    bool m_slhdsa_offered{false};
-
-protected:
-    //! The fork height can pass while the page is hidden, so the choice is rebuilt when it is shown (F-724).
-    void showEvent(QShowEvent* event) override;
+    //! Enables the request button when the vault can hand out an slhdsa address.
+    void updateReceiveButton();
 
 private Q_SLOTS:
     void on_receiveButton_clicked();

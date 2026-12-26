@@ -97,8 +97,10 @@ class ListTransactionsTest(QuicksilverTestFramework):
         """Test behavior when receiving address is not in the address book."""
 
         self.log.info("Setup the same vault on two nodes")
-        # refill keypool otherwise the second node wouldn't recognize addresses generated on the first nodes
-        self.nodes[0].keypoolrefill(1000)
+        # refill keypool otherwise the second node wouldn't recognize addresses generated on the first nodes.
+        # Ten keys cover the three addresses below. Deriving slhdsa keys is slow: the upstream 1000
+        # took about 265 s once the vault holds the slhdsa pair (post-quantum from block 1).
+        self.nodes[0].keypoolrefill(10)
         self.stop_nodes()
         vault0 = self.nodes[0].vaults_path / self.default_vault_name / self.vault_data_filename
         vault2 = self.nodes[2].vaults_path / self.default_vault_name / self.vault_data_filename
@@ -109,9 +111,9 @@ class ListTransactionsTest(QuicksilverTestFramework):
         self.connect_nodes(1, 2)
         self.connect_nodes(2, 0)
 
-        addr1 = self.nodes[0].getnewaddress("pizza1", 'bech32')
-        addr2 = self.nodes[0].getnewaddress("pizza2", 'base58')
-        addr3 = self.nodes[0].getnewaddress("pizza3", 'bech32')
+        addr1 = self.nodes[0].getnewaddress("pizza1")
+        addr2 = self.nodes[0].getnewaddress("pizza2")
+        addr3 = self.nodes[0].getnewaddress("pizza3")
 
         self.log.info("Send to externally generated addresses")
         # send to an address beyond the next to be generated to test the keypool gap

@@ -15,16 +15,17 @@ import sys
 sys.path.append(os.path.join(os.path.dirname(__file__), '../../test/functional'))
 
 from test_framework.address import base58_to_byte, byte_to_base58, b58chars  # noqa: E402
-from test_framework.script import OP_0, OP_1, OP_2, OP_3, OP_16, OP_DUP, OP_EQUAL, OP_EQUALVERIFY, OP_HASH160, OP_CHECKSIG  # noqa: E402
+from test_framework.script import OP_0, OP_2, OP_DUP, OP_EQUALVERIFY, OP_HASH160, OP_CHECKSIG  # noqa: E402
 from test_framework.segwit_addr import bech32_encode, decode_segwit_address, convertbits, CHARSET, Encoding  # noqa: E402
 
 # key types
 PUBKEY_ADDRESS = 58
-SCRIPT_ADDRESS = 50
 PUBKEY_ADDRESS_TEST = 55
-SCRIPT_ADDRESS_TEST = 117
 PUBKEY_ADDRESS_SANDBOX = 63
-SCRIPT_ADDRESS_SANDBOX = 125
+# F-726: the version bytes the P2SH address forms used; such an address is invalid now
+FORMER_SCRIPT_ADDRESS = 50
+FORMER_SCRIPT_ADDRESS_TEST = 117
+FORMER_SCRIPT_ADDRESS_SANDBOX = 125
 PRIVKEY = 166
 PRIVKEY_TEST = 149
 PRIVKEY_SANDBOX = 170
@@ -32,11 +33,8 @@ PRIVKEY_SANDBOX = 170
 # script
 pubkey_prefix = (OP_DUP, OP_HASH160, 20)
 pubkey_suffix = (OP_EQUALVERIFY, OP_CHECKSIG)
-script_prefix = (OP_HASH160, 20)
-script_suffix = (OP_EQUAL,)
 p2wpkh_prefix = (OP_0, 20)
-p2wsh_prefix = (OP_0, 32)
-p2tr_prefix = (OP_1, 32)
+slhdsa_prefix = (OP_2, 32)
 
 metadata_keys = ['isPrivkey', 'chain', 'isCompressed', 'tryCaseFlip']
 # templates for valid sequences
@@ -44,11 +42,8 @@ templates = [
   # prefix, payload_size, suffix, metadata, output_prefix, output_suffix
   #                                  None = N/A
   ((PUBKEY_ADDRESS,),         20, (),   (False, 'main',    None,  None), pubkey_prefix, pubkey_suffix),
-  ((SCRIPT_ADDRESS,),         20, (),   (False, 'main',    None,  None), script_prefix, script_suffix),
   ((PUBKEY_ADDRESS_TEST,),    20, (),   (False, 'publictest', None, None), pubkey_prefix, pubkey_suffix),
-  ((SCRIPT_ADDRESS_TEST,),    20, (),   (False, 'publictest', None, None), script_prefix, script_suffix),
   ((PUBKEY_ADDRESS_SANDBOX,), 20, (),   (False, 'sandbox', None,  None), pubkey_prefix, pubkey_suffix),
-  ((SCRIPT_ADDRESS_SANDBOX,), 20, (),   (False, 'sandbox', None,  None), script_prefix, script_suffix),
   ((PRIVKEY,),                32, (),   (True,  'main',    False, None), (),            ()),
   ((PRIVKEY,),                32, (1,), (True,  'main',    True,  None), (),            ()),
   ((PRIVKEY_TEST,),           32, (),   (True,  'publictest', False, None), (),           ()),
@@ -56,21 +51,21 @@ templates = [
   ((PRIVKEY_SANDBOX,),        32, (),   (True,  'sandbox', False, None), (),            ()),
   ((PRIVKEY_SANDBOX,),        32, (1,), (True,  'sandbox', True,  None), (),            ())
 ]
-# templates for valid bech32 sequences
+# templates for base58 sequences that are not addresses any more (F-726: P2SH)
+base58_ng_templates = [
+  ((FORMER_SCRIPT_ADDRESS,),         20, (), None, (), ()),
+  ((FORMER_SCRIPT_ADDRESS_TEST,),    20, (), None, (), ()),
+  ((FORMER_SCRIPT_ADDRESS_SANDBOX,), 20, (), None, (), ()),
+]
+# templates for valid bech32 sequences: P2WPKH (v0, 20 bytes) and SLH-DSA (v2, 32 bytes) only (F-726)
 bech32_templates = [
   # hrp, version, witprog_size, metadata, encoding, output_prefix
   ('hg',    0, 20, (False, 'main',    None, True), Encoding.BECH32,  p2wpkh_prefix),
-  ('hg',    0, 32, (False, 'main',    None, True), Encoding.BECH32,  p2wsh_prefix),
-  ('hg',    1, 32, (False, 'main',    None, True), Encoding.BECH32M, p2tr_prefix),
-  ('hg',    2,  2, (False, 'main',    None, True), Encoding.BECH32M, (OP_2, 2)),
+  ('hg',    2, 32, (False, 'main',    None, True), Encoding.BECH32M, slhdsa_prefix),
   ('phg',   0, 20, (False, 'publictest', None, True), Encoding.BECH32,  p2wpkh_prefix),
-  ('phg',   0, 32, (False, 'publictest', None, True), Encoding.BECH32,  p2wsh_prefix),
-  ('phg',   1, 32, (False, 'publictest', None, True), Encoding.BECH32M, p2tr_prefix),
-  ('phg',   3, 16, (False, 'publictest', None, True), Encoding.BECH32M, (OP_3, 16)),
+  ('phg',   2, 32, (False, 'publictest', None, True), Encoding.BECH32M, slhdsa_prefix),
   ('shg',   0, 20, (False, 'sandbox', None, True), Encoding.BECH32,  p2wpkh_prefix),
-  ('shg',   0, 32, (False, 'sandbox', None, True), Encoding.BECH32,  p2wsh_prefix),
-  ('shg',   1, 32, (False, 'sandbox', None, True), Encoding.BECH32M, p2tr_prefix),
-  ('shg',  16, 40, (False, 'sandbox', None, True), Encoding.BECH32M, (OP_16, 40))
+  ('shg',   2, 32, (False, 'sandbox', None, True), Encoding.BECH32M, slhdsa_prefix),
 ]
 # templates for invalid bech32 sequences
 bech32_ng_templates = [
@@ -91,6 +86,12 @@ bech32_ng_templates = [
   ('bc',    1, 32, Encoding.BECH32,  False, False, False),
   ('tb',    2, 16, Encoding.BECH32,  False, False, False),
   ('bcrt', 16, 20, Encoding.BECH32,  False, False, False),
+  # F-726: well-formed for BIP 173/350, but not an address on Quicksilver
+  ('hg',    0, 32, Encoding.BECH32,  False, False, False),  # P2WSH
+  ('phg',   1, 32, Encoding.BECH32M, False, False, False),  # P2TR
+  ('shg',   2, 20, Encoding.BECH32M, False, False, False),  # v2 of the wrong size
+  ('hg',    3, 16, Encoding.BECH32M, False, False, False),
+  ('shg',  16, 40, Encoding.BECH32M, False, False, False),
 ]
 
 def is_valid(v):
@@ -111,9 +112,10 @@ def is_valid(v):
     return is_valid_bech32(v)
 
 def is_valid_bech32(v):
-    '''Check vector v for bech32 validity'''
-    for hrp in ['hg', 'phg', 'shg', 'bc', 'tb', 'bcrt']:
-        if decode_segwit_address(hrp, v) != (None, None):
+    '''Check vector v for bech32 validity: a Quicksilver P2WPKH or SLH-DSA address (F-726)'''
+    for hrp in ['hg', 'phg', 'shg']:
+        version, program = decode_segwit_address(hrp, v)
+        if (version, len(program or [])) in {(0, 20), (2, 32)}:
             return True
     return False
 
@@ -231,8 +233,8 @@ def gen_invalid_vectors():
     # start with some manual edge-cases
     yield "",
     yield "x",
-    glist = [gen_invalid_base58_vector, gen_invalid_bech32_vector]
-    tlist = [templates, bech32_ng_templates]
+    glist = [gen_invalid_base58_vector, gen_invalid_base58_vector, gen_invalid_bech32_vector]
+    tlist = [templates, base58_ng_templates, bech32_ng_templates]
     while True:
         for template, invalid_vector_generator in [(t, g) for g, l in zip(glist, tlist) for t in l]:
             val = invalid_vector_generator(template)

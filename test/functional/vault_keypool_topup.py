@@ -8,10 +8,11 @@
 Two nodes. Node1 is under test. Node0 is providing transactions and generating blocks.
 
 - Start node1, shutdown and backup vault.
-- Generate 110 keys (enough to drain the keypool). Store key 90 (in the initial keypool) and key 110 (beyond the initial keypool). Send funds to key 90 and key 110.
+- Generate 30 keys (enough to drain the slhdsa look-ahead of 20). Store key 15 (in the initial look-ahead) and key 30 (beyond it). Send funds to key 15 and key 30.
 - Stop node1, clear the datadir, move vault file back into the datadir and restart node1.
 - connect node1 to node0. Verify that they sync and node1 receives its funds."""
 import shutil
+from decimal import Decimal
 
 from test_framework.blocktools import COINBASE_MATURITY
 from test_framework.test_framework import QuicksilverTestFramework
@@ -26,7 +27,7 @@ class KeypoolRestoreTest(QuicksilverTestFramework):
 
     def set_test_params(self):
         self.setup_clean_chain = True
-        self.num_nodes = 5
+        self.num_nodes = 2
         self.extra_args = [[]]
         for _ in range(self.num_nodes - 1):
             self.extra_args.append(['-keypool=100'])
@@ -43,48 +44,42 @@ class KeypoolRestoreTest(QuicksilverTestFramework):
         self.stop_node(1)
         shutil.copyfile(vault_path, vault_backup_path)
         self.start_node(1, self.extra_args[1])
-        for i in [1, 2, 3, 4]:
-            self.connect_nodes(0, i)
+        self.connect_nodes(0, 1)
 
-        # The vault makes no bech32m addresses (F-677), so node 3 is not used for them.
-        output_types = ["base58", "bech32"]
-        for i, output_type in enumerate(output_types):
-            self.log.info("Generate keys for vault with address type: {}".format(output_type))
-            idx = i+1
-            for _ in range(90):
-                addr_oldpool = self.nodes[idx].getnewaddress(address_type=output_type)
-            for _ in range(20):
-                addr_extpool = self.nodes[idx].getnewaddress(address_type=output_type)
+        # From block 1 the vault hands out only slhdsa addresses (D8); the base58 and bech32 cases went
+        # with getnewaddress's other address types. The slhdsa look-ahead is min(-keypool, 20) = 20 keys,
+        # so key 15 is in the initial look-ahead and key 30 is beyond it.
+        idx = 1
+        self.log.info("Generate keys for vault with address type: slhdsa")
+        for _ in range(15):
+            addr_oldpool = self.nodes[idx].getnewaddress()
+        for _ in range(15):
+            addr_extpool = self.nodes[idx].getnewaddress()
 
-            # Make sure we're creating the outputs we expect
-            address_details = self.nodes[idx].validateaddress(addr_extpool)
-            if output_type == "base58":
-                assert not address_details["isscript"] and not address_details["iswitness"]
-            elif output_type == "bech32":
-                assert not address_details["isscript"] and address_details["iswitness"]
+        # Make sure we're creating the outputs we expect
+        address_details = self.nodes[idx].validateaddress(addr_extpool)
+        # F-726: the isscript field went with P2SH and P2WSH.
+        assert "isscript" not in address_details and address_details["iswitness"]
+        assert_equal(address_details["witness_version"], 2)
 
-            self.log.info("Send funds to vault")
-            self.nodes[0].sendtoaddress(addr_oldpool, 10)
-            self.generate(self.nodes[0], 1)
-            self.nodes[0].sendtoaddress(addr_extpool, 5)
-            self.generate(self.nodes[0], 1)
+        self.log.info("Send funds to vault")
+        self.nodes[0].sendtoaddress(addr_oldpool, 1)
+        self.generate(self.nodes[0], 1)
+        self.nodes[0].sendtoaddress(addr_extpool, Decimal("0.5"))
+        self.generate(self.nodes[0], 1)
 
-            self.log.info("Restart node with vault backup")
-            self.stop_node(idx)
-            shutil.copyfile(vault_backup_path, vault_path)
-            self.start_node(idx, self.extra_args[idx])
-            self.connect_nodes(0, idx)
-            self.sync_all()
+        self.log.info("Restart node with vault backup")
+        self.stop_node(idx)
+        shutil.copyfile(vault_backup_path, vault_path)
+        self.start_node(idx, self.extra_args[idx])
+        self.connect_nodes(0, idx)
+        self.sync_all()
 
-            self.log.info("Verify keypool is restored and balance is correct")
-            assert_equal(self.nodes[idx].getbalance(), 15)
-            assert_equal(self.nodes[idx].listtransactions()[0]['category'], "receive")
-            # Check that we have marked all keys up to the used keypool key as used
-            if output_type == 'base58':
-                assert_equal(self.nodes[idx].getaddressinfo(self.nodes[idx].getnewaddress(address_type=output_type))['hdkeypath'], "m/44h/1h/0h/0/110")
-            elif output_type == 'bech32':
-                assert_equal(self.nodes[idx].getaddressinfo(self.nodes[idx].getnewaddress(address_type=output_type))['hdkeypath'], "m/84h/1h/0h/0/110")
-
+        self.log.info("Verify keypool is restored and balance is correct")
+        assert_equal(self.nodes[idx].getbalance(), Decimal("1.5"))
+        assert_equal(self.nodes[idx].listtransactions()[0]['category'], "receive")
+        # Check that we have marked all keys up to the used keypool key as used
+        assert_equal(self.nodes[idx].getaddressinfo(self.nodes[idx].getnewaddress())['hdkeypath'], "m/360h/1h/0h/0h/30h")
 
 if __name__ == '__main__':
     KeypoolRestoreTest(__file__).main()

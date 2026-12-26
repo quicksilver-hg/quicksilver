@@ -111,7 +111,6 @@ private:
     QValidatedLineEdit* m_script_edit{nullptr};
     QPushButton* m_saved_script_button{nullptr};
     QLabel* m_script_note{nullptr};
-    QLabel* m_script_warning{nullptr};
     QLabel* m_script_wins_note{nullptr};
     QString m_saved_payout_script;
     //! 5h's text after a conversion; kept until the next edit of either field.

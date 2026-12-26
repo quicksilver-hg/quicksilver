@@ -40,15 +40,14 @@ from test_framework.util import (
 from test_framework.vault import MiniVault
 
 
-VERSIONBITS_TOP_BITS = 0x20000000
-VERSIONBITS_DEPLOYMENT_TESTDUMMY_BIT = 28
+# Every block this node builds carries this version (node::BLOCK_VERSION).
+BLOCK_VERSION = 0x20000000
 def assert_template(node, block, expect, rehash=True):
     if rehash:
         block.hashMerkleRoot = block.calc_merkle_root()
     rsp = node.getblocktemplate(template_request={
         'data': block.serialize().hex(),
         'mode': 'proposal',
-        'rules': ['segwit'],
     })
     assert_equal(rsp, expect)
 
@@ -80,7 +79,7 @@ class MiningTest(QuicksilverTestFramework):
         assert_equal(1337, self.nodes[0].getblocktemplate(NORMAL_GBT_REQUEST_PARAMS)['version'])
         self.restart_node(0, extra_args=[f'-mocktime={t}', '-txpownocycle=1'])
         self.connect_nodes(0, 1)
-        assert_equal(VERSIONBITS_TOP_BITS + (1 << VERSIONBITS_DEPLOYMENT_TESTDUMMY_BIT), self.nodes[0].getblocktemplate(NORMAL_GBT_REQUEST_PARAMS)['version'])
+        assert_equal(BLOCK_VERSION, self.nodes[0].getblocktemplate(NORMAL_GBT_REQUEST_PARAMS)['version'])
         self.restart_node(0)
         self.connect_nodes(0, 1)
 
@@ -147,15 +146,17 @@ class MiningTest(QuicksilverTestFramework):
         assert_equal(witness_commitment, script.hex())
 
         # Mine a block to leave initial block download and clear the relaypool
-        self.generatetoaddress(node, 1, node.get_deterministic_priv_key().address)
+        self.generatetoaddress(node, 1, node.get_deterministic_payout_address())
         assert_raises_rpc_error(-8, "maxtries", self.generatetoaddress,
-                                node, 1, node.get_deterministic_priv_key().address, -1)
+                                node, 1, node.get_deterministic_payout_address(), -1)
         tmpl = node.getblocktemplate(NORMAL_GBT_REQUEST_PARAMS)
         self.log.info("getblocktemplate: Test capability advertised")
         assert 'proposal' in tmpl['capabilities']
         assert 'coinbasetxn' not in tmpl
         assert 'coinbaseaux' not in tmpl
         assert 'vbrequired' not in tmpl
+        assert 'vbavailable' not in tmpl
+        assert 'rules' not in tmpl
 
         next_height = int(tmpl["height"])
         coinbase_tx = create_coinbase(height=next_height)
@@ -176,8 +177,13 @@ class MiningTest(QuicksilverTestFramework):
         block.nNonce = 0
         block.vtx = [coinbase_tx]
 
-        self.log.info("getblocktemplate: segwit rule must be set")
-        assert_raises_rpc_error(-8, "getblocktemplate must be called with the segwit rule set", node.getblocktemplate, {})
+        self.log.info("getblocktemplate: a bare call, or a request with or without a rules list, returns the template")
+        # Mining software written for upstream still sends {"rules": ["segwit"]}; the key is ignored.
+        # No option is required, so the argument itself may be left out.
+        for args in ((), ({},), ({"rules": ["segwit"]},)):
+            other = node.getblocktemplate(*args)
+            for key in ("version", "previousblockhash", "height", "bits", "coinbasevalue"):
+                assert_equal(other[key], tmpl[key])
 
         self.log.info("getblocktemplate: Test valid block")
         assert_template(node, block, None)
@@ -209,7 +215,6 @@ class MiningTest(QuicksilverTestFramework):
         assert_raises_rpc_error(-22, "Block decode failed", node.getblocktemplate, {
             'data': block.serialize()[:-1].hex(),
             'mode': 'proposal',
-            'rules': ['segwit'],
         })
 
         self.log.info("getblocktemplate: Test duplicate transaction")
@@ -243,7 +248,6 @@ class MiningTest(QuicksilverTestFramework):
         assert_raises_rpc_error(-22, "Block decode failed", node.getblocktemplate, {
             'data': bad_block_sn.hex(),
             'mode': 'proposal',
-            'rules': ['segwit'],
         })
 
         self.log.info("getblocktemplate: Test bad bits")
@@ -330,7 +334,7 @@ class MiningTest(QuicksilverTestFramework):
         assert chain_tip(block.hash, status='active', branchlen=0) in node.getchaintips()
 
         # Building a few blocks should give the same results
-        self.generatetoaddress(node, 10, node.get_deterministic_priv_key().address)
+        self.generatetoaddress(node, 10, node.get_deterministic_payout_address())
         assert_raises_rpc_error(-25, 'time-too-old', lambda: node.submitheader(hexdata=CBlockHeader(bad_block_time).serialize().hex()))
         assert_raises_rpc_error(-25, 'bad-prevblk', lambda: node.submitheader(hexdata=CBlockHeader(bad_block2).serialize().hex()))
         node.submitheader(hexdata=CBlockHeader(block).serialize().hex())

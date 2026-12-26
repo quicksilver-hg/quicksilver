@@ -25,7 +25,7 @@ class QuicksilverFeelessTest(QuicksilverTestFramework):
     def run_test(self):
         node = self.nodes[0]
         node.createvault(vault_name="w")
-        addr = node.getnewaddress(address_type="bech32")
+        addr = node.getnewaddress()
         self.generatetoaddress(node, 101, addr)  # mature block 1's coinbase
 
         # 1. A normal send is feeless (in == out), with no fee-shaped RPC data.

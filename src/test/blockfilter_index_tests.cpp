@@ -3,7 +3,6 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#include <addresstype.h>
 #include <blockfilter.h>
 #include <chainparams.h>
 #include <test/util/mining.h>
@@ -16,6 +15,7 @@
 #include <pow.h>
 #include <test/util/blockfilter.h>
 #include <test/util/index.h>
+#include <test/util/pq.h>
 #include <test/util/setup_common.h>
 #include <validation.h>
 
@@ -183,10 +183,9 @@ BOOST_FIXTURE_TEST_CASE(blockfilter_index_initial_sync, BuildChainTestingSetup)
         LOCK(cs_main);
         tip = m_node.chainman->ActiveChain().Tip();
     }
-    CKey coinbase_key_A = GenerateRandomKey();
-    CKey coinbase_key_B = GenerateRandomKey();
-    CScript coinbase_script_pub_key_A = GetScriptForDestination(PKHash(coinbase_key_A.GetPubKey()));
-    CScript coinbase_script_pub_key_B = GetScriptForDestination(PKHash(coinbase_key_B.GetPubKey()));
+    // Two SLH-DSA keys make the two chains' coinbases differ; outputs are witness v2 from the fork (D8).
+    CScript coinbase_script_pub_key_A = pq_test::V2Script(pq_test::MakePQKey(/*tweak=*/2));
+    CScript coinbase_script_pub_key_B = pq_test::V2Script(pq_test::MakePQKey(/*tweak=*/3));
     std::vector<std::shared_ptr<CBlock>> chainA, chainB;
     BOOST_REQUIRE(BuildChain(tip, coinbase_script_pub_key_A, 10, chainA));
     BOOST_REQUIRE(BuildChain(tip, coinbase_script_pub_key_B, 10, chainB));

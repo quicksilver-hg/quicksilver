@@ -284,20 +284,7 @@ FUZZ_TARGET(coins_view, .init = initialize_coins_view)
                     // The check below requires unspent prevouts.
                     return;
                 }
-                (void)GetP2SHSigOpCount(transaction, coins_view_cache);
-            },
-            [&] {
-                const CTransaction transaction{random_mutable_transaction};
-                if (ContainsSpentInput(transaction, coins_view_cache)) {
-                    // The check below requires unspent prevouts.
-                    return;
-                }
                 const auto flags{fuzzed_data_provider.ConsumeIntegral<uint32_t>()};
-                if (!transaction.vin.empty() && (flags & SCRIPT_VERIFY_WITNESS) != 0 && (flags & SCRIPT_VERIFY_P2SH) == 0) {
-                    // Avoid:
-                    // script/interpreter.cpp:1705: size_t CountWitnessSigOps(const CScript &, const CScript &, const CScriptWitness *, unsigned int): Assertion `(flags & SCRIPT_VERIFY_P2SH) != 0' failed.
-                    return;
-                }
                 (void)GetTransactionSigOpCost(transaction, coins_view_cache, flags);
             },
             [&] {

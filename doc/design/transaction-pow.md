@@ -43,15 +43,15 @@ txid open: anyone holding the signed transaction can grind a new anchor, nonce
 and cycle and get a new txid, with every signature still valid. That orphans the
 unconfirmed descendants that spend the old txid.
 
-Witness v2 (SLH-DSA, from the post-quantum fork height) closes this for its
+Witness v2 (SLH-DSA) closes this for its
 `SIGHASH_DEFAULT` and `SIGHASH_ALL` signatures. Their message is BIP341's
 key-path message under the `QSPQ/SigHash` tag, followed by `sha_powtail`: the
 SHA256 of the 176 bytes the txid serialization ends with, `nAnchorHeight`,
 `nPowNonce` and `nCycle[0..41]`, each a little-endian uint32. With one such
 signature on a transaction, only a holder of its key can change its txid.
 `ANYONECANPAY`, `NONE` and `SINGLE` signatures leave the tail out, since adding
-inputs or outputs changes the preimage and needs a new proof. Taproot,
-segwit v0 and legacy signatures never cover it.
+inputs or outputs changes the preimage and needs a new proof. Segwit v0 and
+legacy signatures never cover it.
 
 So a witness v2 signer proves first and signs second. Nothing is circular: the
 preimage excludes the witness. A signed witness v2 transaction lives as long as
@@ -62,9 +62,9 @@ unproved transaction.
 Relay policy adds one rule for every transaction, whatever its signatures: a
 replacement that differs from its conflict only in the proof is refused (see
 [work-based-relay.md](work-based-relay.md)). That is policy, not consensus: a
-miner can still mine a re-ground transaction where its signatures stay valid,
-which is every transaction before the fork, and secp256k1 spends until the
-sunset.
+miner can still mine a re-ground transaction where its signatures stay valid:
+a secp256k1 spend before the sunset, or a witness v2 spend whose signatures
+are all `ANYONECANPAY`, `NONE` or `SINGLE`.
 
 ## Anchors
 

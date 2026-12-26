@@ -1,5 +1,4 @@
 // Copyright (c) 2026 The Quicksilver developers / Distributed under the MIT software license.
-#include <addresstype.h>
 #include <chainparams.h>
 #include <consensus/amount.h>
 #include <key.h>
@@ -10,6 +9,7 @@
 #include <crypto/cuckatoo/cuckatoo.h>
 #include <rpc/mining.h>
 #include <univalue.h>
+#include <test/util/pq.h>
 #include <test/util/setup_common.h>
 #include <test/util/txrelaypool.h>
 #include <validation.h>
@@ -45,7 +45,17 @@ struct MiningAnchorSetup : public TestChain100Setup {
         while (UintToArith256(cuckatoo::CuckatooProofHash(mtx.nCycle)) > UintToArith256(target)) {
             mtx.nCycle[0] += static_cast<uint32_t>(mtx.nCycle.size());
         }
+        // The witness v2 signature commits the PoW tail just set: sign again.
+        assert(SignPQInputs(mtx, {{COutPoint(input_tx->GetHash(), 0), Coin{input_tx->vout[0], /*nHeightIn=*/0, input_tx->IsCoinBase()}}}).size() == 1);
         return MakeTransactionRef(mtx);
+    }
+
+    //! A block template whose coinbase pays coinbasePQKey (outputs are witness v2 from the fork, D8).
+    std::unique_ptr<node::CBlockTemplate> NewTemplate() EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        BlockAssembler::Options options;
+        options.coinbase_output_script = pq_test::V2Script(coinbasePQKey);
+        return BlockAssembler{m_node.chainman->ActiveChainstate(), m_node.relaypool.get(), options}.CreateNewBlock();
     }
 };
 } // namespace
@@ -59,8 +69,8 @@ BOOST_AUTO_TEST_CASE(stale_anchor_excluded_from_block)
     LOCK(cs_main);
     const int W{Params().GetConsensus().nMaxAnchorAge};
     const int tip_height{m_node.chainman->ActiveChain().Height()}; // 100
-    CKey key; key.MakeNewKey(true);
-    CScript spk{GetScriptForDestination(WitnessV0KeyHash(key.GetPubKey()))};
+    // Outputs are witness v2 from the post-quantum fork (D8), to coinbasePQKey so a child can spend them.
+    CScript spk{pq_test::V2Script(coinbasePQKey)};
 
     // Fresh: anchored at the tip (valid for this candidate height).
     CTransactionRef fresh{MakeProvenTxAtAnchor(m_coinbase_txns[0], coinbaseKey, spk, tip_height)};
@@ -74,7 +84,7 @@ BOOST_AUTO_TEST_CASE(stale_anchor_excluded_from_block)
         AddToRelayPool(*m_node.relaypool, entry.FromTx(stale));
     }
 
-    auto tmpl = BlockAssembler{m_node.chainman->ActiveChainstate(), m_node.relaypool.get(), {}}.CreateNewBlock();
+    auto tmpl = NewTemplate();
     BOOST_REQUIRE(tmpl);
     std::set<Txid> in_block;
     for (const auto& tx : tmpl->block.vtx) in_block.insert(tx->GetHash());
@@ -91,8 +101,8 @@ BOOST_AUTO_TEST_CASE(mint_claim_matches_anchor_valid_set)
     const Consensus::Params& params{Params().GetConsensus()};
     const int W{params.nMaxAnchorAge};
     const int tip_height{m_node.chainman->ActiveChain().Height()};
-    CKey key; key.MakeNewKey(true);
-    CScript spk{GetScriptForDestination(WitnessV0KeyHash(key.GetPubKey()))};
+    // Outputs are witness v2 from the post-quantum fork (D8), to coinbasePQKey so a child can spend them.
+    CScript spk{pq_test::V2Script(coinbasePQKey)};
 
     CTransactionRef fresh{MakeProvenTxAtAnchor(m_coinbase_txns[0], coinbaseKey, spk, tip_height)};
     CTransactionRef stale{MakeProvenTxAtAnchor(m_coinbase_txns[1], coinbaseKey, spk, tip_height - (W + 1))};
@@ -103,7 +113,7 @@ BOOST_AUTO_TEST_CASE(mint_claim_matches_anchor_valid_set)
         AddToRelayPool(*m_node.relaypool, entry.FromTx(stale));
     }
 
-    auto tmpl = BlockAssembler{m_node.chainman->ActiveChainstate(), m_node.relaypool.get(), {}}.CreateNewBlock();
+    auto tmpl = NewTemplate();
     BOOST_REQUIRE(tmpl);
     // Exactly one relaypool transaction (fresh) adds one transaction-work mint to the subsidy.
     const CAmount expected{GetBlockSubsidy(tip_height + 1, params) + params.nTxPowMint};
@@ -119,11 +129,11 @@ BOOST_AUTO_TEST_CASE(stale_anchor_relaypool_eviction_cascades)
     const Consensus::Params& params{Params().GetConsensus()};
     const int W{params.nMaxAnchorAge};
     const int tip_height{m_node.chainman->ActiveChain().Height()};
-    CKey key; key.MakeNewKey(true);
-    CScript spk{GetScriptForDestination(WitnessV0KeyHash(key.GetPubKey()))};
+    // Outputs are witness v2 from the post-quantum fork (D8), to coinbasePQKey so a child can spend them.
+    CScript spk{pq_test::V2Script(coinbasePQKey)};
 
     CTransactionRef stale_parent{MakeProvenTxAtAnchor(m_coinbase_txns[0], coinbaseKey, spk, tip_height - (W + 1))};
-    CTransactionRef child{MakeProvenTxAtAnchor(stale_parent, key, spk, tip_height)};       // fresh, but spends stale_parent
+    CTransactionRef child{MakeProvenTxAtAnchor(stale_parent, coinbaseKey, spk, tip_height)};       // fresh, but spends stale_parent
     CTransactionRef fresh{MakeProvenTxAtAnchor(m_coinbase_txns[1], coinbaseKey, spk, tip_height)};
     TestRelayPoolEntryHelper entry;
     AddToRelayPool(*m_node.relaypool, entry.FromTx(stale_parent));

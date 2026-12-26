@@ -124,7 +124,7 @@ AddressBookPage::AddressBookPage(const PlatformStyle *platformStyle, Mode _mode,
         ui->newAddress->setVisible(true);
         break;
     case ReceivingTab:
-        ui->labelExplanation->setText(tr("These are your Quicksilver receiving addresses. Use the 'Generate receiving address' button on the Request page to create new addresses.\nMessage signing is only possible with Base58 addresses."));
+        ui->labelExplanation->setText(tr("These are your Quicksilver receiving addresses. Use the 'Generate receiving address' button on the Request page to create new addresses."));
         ui->deleteAddress->setVisible(false);
         ui->newAddress->setVisible(false);
         break;

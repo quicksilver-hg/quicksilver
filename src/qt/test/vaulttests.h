@@ -43,7 +43,6 @@ private Q_SLOTS:
     void agentAllotmentSetupAsksToUnlock();
     void agentAllotmentStatusNeverPromisesEnforcementLater();
     void agentAllotmentRiskTextSaysTheAgentSpendsAlone();
-    void agentAllotmentRetiredAllotmentOffersNoFunding();
     void vaultTests();
     void consoleFollowsTheMainWindowVault();
     void vaultSelectorSitsInTheHeader();
@@ -153,8 +152,8 @@ private Q_SLOTS:
     void transferPrecheckDefersUncertainBalance();
     void transferPreparationFailureWithoutGraphsHidesProgress();
     void transferRefusesNonPostQuantumAddressFromFork();
-    void receivePageOffersOnlySlhdsaFromFork();
-    void requestPageNamesFormatsAndShowsGeneratedFormat();
+    void receivePageHasNoAddressTypeChoice();
+    void requestPageShowsGeneratedFormat();
     void signVerifyMessageRejectsNonBase58WithoutBitcoinVocabulary();
     void sendEntryAddressBookFillsDestinationWithoutNestedEventLoop();
     void signVerifyAddressBookDoesNotNestEventLoop();
@@ -210,13 +209,12 @@ private Q_SLOTS:
     void mineInvalidScriptDisablesStart();
     void mineScriptNoteNamesTheScript();
     void mineAddressScriptMovesToThePayoutField();
-    void mineAnyoneCanSpendAddressScriptStaysAScript();
     void mineSavedScriptNeedsConfiguredMinescript();
     void mineStartWithScriptReachesTheScriptOverload();
     // Slice GN
     void banTableUnbanFollowsTheSelectedSubnetAcrossRefresh();
     void peerAndBanTablesPassTheModelTester();
-    void signChooserLeavesTheSharedAddressTableWhole();
+    void verifyChooserLeavesTheSharedAddressTableWhole();
     void messageChoosersListOnlyKeyHashAddresses();
     void agentSaveReceiptsAsksToUnlock();
     void receiveRequestRefusesAnUnparseableAmount();

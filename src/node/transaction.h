@@ -19,8 +19,8 @@ namespace node {
 class BlockManager;
 struct NodeContext;
 
-/** Default burn limit for sendrawtransaction and submitpackage.
- * Both RPCs accept a maxburnamount override.
+/** Default burn limit for sendrawtransaction.
+ * The RPC accepts a maxburnamount override.
  */
 static const CAmount DEFAULT_MAX_BURN_AMOUNT{0};
 

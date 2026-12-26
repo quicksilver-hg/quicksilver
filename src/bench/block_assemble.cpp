@@ -15,6 +15,7 @@
 #include <txrelaypool.h>
 #include <util/check.h>
 #include <test/util/mining.h>
+#include <test/util/pq.h>
 #include <test/util/script.h>
 #include <test/util/setup_common.h>
 #include <validation.h>
@@ -31,8 +32,11 @@ using node::BlockAssembler;
 
 static void AssembleBlock(benchmark::Bench& bench)
 {
-    // The fixture pays anyone-can-spend P2WSH, which the relay rule refuses (F-677); the subject is block assembly.
-    const auto test_setup = MakeNoLogFileContext<const TestingSetup>(ChainType::SANDBOX, {.extra_args = {"-acceptnonstdtxn=1"}});
+    // Outputs are witness v2 or OP_RETURN from the post-quantum fork (D8): the coinbases and the
+    // transactions pay one SLH-DSA key's witness v2 script, and each spend is signed with it.
+    const auto test_setup = MakeNoLogFileContext<const TestingSetup>();
+    const pq_test::PQKey key{pq_test::MakePQKey(/*tweak=*/1)};
+    const CScript script{pq_test::V2Script(key)};
 
     // Skip real Cuckatoo cycle solving and verification, as functional tests using
     // -txpownocycle do.
@@ -40,19 +44,22 @@ static void AssembleBlock(benchmark::Bench& bench)
     // solve, which this benchmark does not measure and which would dominate its runtime.
     const_cast<Consensus::Params&>(Params().GetConsensus()).fTxPowNoCycle = true;
 
+    // The work is priced on the transaction's bytes, so each is proven over a placeholder witness
+    // of the signature's size, then signed: a SIGHASH_DEFAULT signature commits the PoW tail (F-623).
     CScriptWitness witness;
-    witness.stack.push_back(WITNESS_STACK_ELEM_OP_TRUE);
+    witness.stack.emplace_back(slhdsa::SIGNATURE_SIZE);
     BlockAssembler::Options options;
-    options.coinbase_output_script = P2WSH_OP_TRUE;
+    options.coinbase_output_script = script;
 
     // Collect some loose transactions that spend the coinbases of our mined blocks
-    constexpr size_t NUM_BLOCKS{200};
+    // Ten mature coinbases, so ten spends: SLH-DSA signing cost (F-726); 101 signings took 68 s.
+    constexpr size_t NUM_BLOCKS{COINBASE_MATURITY + 9};
     std::array<CMutableTransaction, NUM_BLOCKS - COINBASE_MATURITY + 1> mutable_txs;
     for (size_t b{0}; b < NUM_BLOCKS; ++b) {
         CMutableTransaction tx;
         tx.vin.emplace_back(MineBlock(test_setup->m_node, options));
         tx.vin.back().scriptWitness = witness;
-        tx.vout.emplace_back(0, P2WSH_OP_TRUE); // value set at submission, below
+        tx.vout.emplace_back(0, script); // value set at submission, below
         if (NUM_BLOCKS - b >= COINBASE_MATURITY)
             mutable_txs.at(b) = std::move(tx);
     }
@@ -61,7 +68,7 @@ static void AssembleBlock(benchmark::Bench& bench)
 
         // Quicksilver transactions carry their own proof of work, so prove each one
         // before submitting. The anchor has to be the tip we submit against, not the
-        // tip each transaction was built on: these span 200 blocks and sandbox's
+        // tip each transaction was built on: these span NUM_BLOCKS blocks and sandbox's
         // nMaxAnchorAge is 20, so anchoring at build time would leave most of them too old.
         const CBlockIndex& anchor{*Assert(test_setup->m_node.chainman->ActiveChain().Tip())};
         const Consensus::Params& consensus{Params().GetConsensus()};
@@ -71,9 +78,11 @@ static void AssembleBlock(benchmark::Bench& bench)
         for (auto& tx : mutable_txs) {
             // Quicksilver is feeless: value in must equal value out, so pay the whole
             // coinbase forward. The inherited code sent 1337 and burned the rest as fee.
-            tx.vout.at(0).nValue = coins.AccessCoin(tx.vin.at(0).prevout).out.nValue;
+            const CTxOut spent{coins.AccessCoin(tx.vin.at(0).prevout).out};
+            tx.vout.at(0).nValue = spent.nValue;
             // Prove after setting the value: the proof pre-image commits to the outputs.
             ProveTxPowForTest(tx, anchor, consensus);
+            tx.vin.at(0).scriptWitness.stack = {pq_test::PQSign(key, pq_test::PQSighash(tx, spent, SIGHASH_DEFAULT), SIGHASH_DEFAULT)};
             const RelayPoolAcceptResult res =
                 test_setup->m_node.chainman->ProcessTransaction(MakeTransactionRef(tx));
             if (res.m_result_type != RelayPoolAcceptResult::ResultType::VALID) {

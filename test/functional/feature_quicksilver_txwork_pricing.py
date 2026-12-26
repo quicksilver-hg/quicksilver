@@ -123,8 +123,10 @@ class TxWorkPricingTest(QuicksilverTestFramework):
         self.generate(self.vault, 1)
         utxos = [self.vault.get_utxo(confirmed_only=True) for _ in range(20)]
 
+        # 50,000 vB (was 20,000): twenty witness v2 inputs, about 2,000 vB each with their
+        # SLH-DSA signatures, already weigh about 40,000 vB.
         built = self.vault.create_self_transfer_multi(
-            utxos_to_spend=utxos, num_outputs=1, target_vsize=20_000)
+            utxos_to_spend=utxos, num_outputs=1, target_vsize=50_000)
         tx = built["tx"]
         size = len(tx.serialize())
         nin, nout = len(tx.vin), len(tx.vout)
@@ -160,12 +162,17 @@ class TxWorkPricingTest(QuicksilverTestFramework):
             built = self.vault.create_self_transfer()
             tx = built["tx"]
             need = required_work(len(tx.serialize()), len(tx.vout), len(tx.vin))
-            assert_equal(need, 1)  # a small payment still costs one cycle
+            # A small payment still costs the least a one-input transaction can: two cycles, as
+            # its one SLH-DSA signature (7,857 bytes) puts it between R_b and 2 * R_b bytes
+            # (it was one cycle with a P2WPKH input).
+            assert_greater_than(len(tx.serialize()), R_B)
+            assert_greater_than(2 * R_B, len(tx.serialize()))
+            assert_equal(need, 2)
             self.prove(tx, need)
             self.vault.sendrawtransaction(from_node=self.node, tx_hex=tx.serialize().hex())
 
         # The template must exceed the cap, or this case measures nothing.
-        template = self.node.getblocktemplate({"rules": ["segwit"]})
+        template = self.node.getblocktemplate({})
         uncapped = sum(entry["mintvalue"] for entry in template["transactions"])
         assert_equal(uncapped, n_txs * SANDBOX_TX_POW_MINT)
         assert_greater_than(uncapped, MAX_BLOCK_MINT)

@@ -142,11 +142,12 @@ class VaultBackupTest(QuicksilverTestFramework):
         self.log.info("Test loading backup on a pruned node when the backup was created close to the prune height of the restoring node")
         node = self.nodes[3]
         self.restart_node(3, ["-prune=1", "-fastprune=1"])
-        # Ensure the chain tip is at height 214, because this test assume it is.
-        assert_equal(node.getchaintips()[0]["height"], 214)
+        # Ensure the chain tip is at height 226 (3 x 5 funding blocks, maturity,
+        # ten rounds, maturity + 1), because this test assumes it is.
+        assert_equal(node.getchaintips()[0]["height"], 226)
         # We need a few more blocks so we can actually get above an realistic
         # minimal prune height
-        self.generate(node, 50, sync_fun=self.no_op)
+        self.generate(node, 38, sync_fun=self.no_op)
         # Backup created at block height 264
         node.backupvault(node.datadir_path / 'vault_pruned.bak')
         # Generate more blocks so we can actually prune the older blocks
@@ -229,9 +230,12 @@ class VaultBackupTest(QuicksilverTestFramework):
 
     def run_test(self):
         self.log.info("Generating initial blockchain")
-        self.generate(self.nodes[0], 1)
-        self.generate(self.nodes[1], 1)
-        self.generate(self.nodes[2], 1)
+        # Ten rounds of do_one_round() send at most 2 x 1.0 Hg per round from each
+        # of nodes 0-2, 20 Hg in all. A sandbox coinbase pays 5 Hg, so one block each
+        # (the upstream setup, sized for a 50-coin reward) can run a node dry on an
+        # unlucky seed. Five blocks each cover the most any node can send.
+        for node_num in range(3):
+            self.generate(self.nodes[node_num], 5)
         self.generate(self.nodes[3], COINBASE_MATURITY)
 
         assert self.nodes[0].getbalance() > 0

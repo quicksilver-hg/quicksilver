@@ -38,14 +38,11 @@ enum class TxValidationResult {
     TX_WITNESS_STRIPPED,
     /**
      * The transaction is already known or has the same non-witness data as
-     * a relay pool entry. Replacements may fail with TX_RELAYPOOL_POLICY
-     * for policy limits or TX_RECONSIDERABLE if the replacement has
-     * insufficient surplus work.
+     * a relay pool entry. Failed replacements are TX_RELAYPOOL_POLICY.
      */
     TX_CONFLICT,
     TX_RELAYPOOL_POLICY,        //!< violated relaypool policy limits
     TX_NO_RELAYPOOL,            //!< this node does not have a relaypool so can't validate the transaction
-    TX_RECONSIDERABLE,        //!< fails some policy, but might be acceptable if submitted in a (different) package
 };
 
 /** A "reason" why a block was invalid, suitable for determining whether the

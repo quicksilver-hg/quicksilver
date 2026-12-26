@@ -3,12 +3,12 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#include <addresstype.h>
 #include <arith_uint256.h>
 #include <chainparams.h>
 #include <coins.h>
 #include <common/system.h>
 #include <crypto/cuckatoo/cuckatoo.h>
+#include <crypto/slhdsa/slhdsa.h>
 #include <consensus/consensus.h>
 #include <consensus/merkle.h>
 #include <consensus/tx_verify.h>
@@ -19,6 +19,7 @@
 #include <consensus/validation.h>
 #include <pow.h>
 #include <test/util/mining.h>
+#include <test/util/pq.h>
 #include <test/util/random.h>
 #include <test/util/transaction_utils.h>
 #include <test/util/txrelaypool.h>
@@ -29,7 +30,6 @@
 #include <util/time.h>
 #include <util/translation.h>
 #include <validation.h>
-#include <versionbits.h>
 
 #include <test/util/setup_common.h>
 
@@ -38,7 +38,6 @@
 
 #include <boost/test/unit_test.hpp>
 
-using namespace util::hex_literals;
 using interfaces::BlockTemplate;
 using interfaces::Mining;
 using node::BlockAssembler;
@@ -57,17 +56,6 @@ struct MinerTestingSetup : public SandboxingSetup {
         // apply (see ProveTxPow); real CuckatooVerify stays on in txpow/mint/frame_b.
         Consensus::Params& params{const_cast<Consensus::Params&>(Params().GetConsensus())};
         params.fTxPowNoCycle = true;
-
-        // The sequence-lock sub-cases in TestBasicMining were written for a chain BELOW
-        // CSV/BIP68 activation: upstream runs miner_tests on the mainnet TestingSetup
-        // (CSVHeight=419328, far above the ~110-block test chain), so BIP68 is never
-        // enforced and the relative-locked txs "still generate a valid template until
-        // BIP68 soft fork" (the test's own words). Sandbox buries CSV at height 1, which
-        // would enforce BIP68 and reject those txs as non-final. Push CSV activation above
-        // every height this suite reaches (the subsidy ramp climbs to nBootstrapBlocks-1 =
-        // 149) to restore the precondition the assertions were authored against — this
-        // preserves the original 3U/5U expectations rather than weakening them.
-        params.CSVHeight = 100000;
     }
 
     // Give a tx a valid per-tx PoW under fTxPowNoCycle: anchor it to the current tip
@@ -81,6 +69,35 @@ struct MinerTestingSetup : public SandboxingSetup {
         for (uint32_t i = 0; i < tx.nCycle.size(); ++i) tx.nCycle[i] = i + 1;
         while (UintToArith256(cuckatoo::CuckatooProofHash(tx.nCycle)) > UintToArith256(target)) {
             tx.nCycle[0] += static_cast<uint32_t>(tx.nCycle.size());
+        }
+    }
+
+    //! F-726: on the test chain every output is a witness v2 SLH-DSA program or OP_RETURN from block 1
+    //! (D8), so the coinbases and every spend in this suite pay m_spk, and each input is signed with m_key.
+    const pq_test::PQKey m_key{pq_test::MakePQKey(/*tweak=*/1)};
+    const CScript m_spk{pq_test::V2Script(m_key)};
+    //! A second witness v2 script, for a transaction that must differ from another only by its output.
+    const CScript m_other_spk{pq_test::V2Script(pq_test::MakePQKey(/*tweak=*/2))};
+
+    //! Prove tx (ProveTxPow), then sign each input, which spends an m_spk output of in_values[i], with
+    //! SLH-DSA (SIGHASH_DEFAULT). The proof is taken over a placeholder witness of the signature's size,
+    //! because the work owed depends on the size; the signature then commits the final PoW tail (F-623).
+    void ProveAndSign(CMutableTransaction& tx, const std::vector<CAmount>& in_values) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        assert(in_values.size() == tx.vin.size());
+        for (auto& txin : tx.vin) {
+            txin.scriptSig.clear();
+            txin.scriptWitness.stack = {std::vector<unsigned char>(slhdsa::SIGNATURE_SIZE)};
+        }
+        ProveTxPow(tx);
+        std::vector<CTxOut> spent;
+        for (const CAmount value : in_values) spent.emplace_back(value, m_spk);
+        PrecomputedTransactionData txdata;
+        txdata.Init(tx, std::vector<CTxOut>{spent}, /*force=*/true);
+        for (unsigned int i = 0; i < tx.vin.size(); ++i) {
+            uint256 hash;
+            assert(SignatureHashPQ(hash, tx, i, SIGHASH_DEFAULT, txdata, MissingDataBehavior::FAIL));
+            tx.vin[i].scriptWitness.stack = {pq_test::PQSign(m_key, hash, SIGHASH_DEFAULT)};
         }
     }
 
@@ -157,7 +174,8 @@ static std::unique_ptr<CBlockIndex> CreateBlockIndex(int nHeight, CBlockIndex* a
 // Each entry carries a REAL anchored proof (ProveTxPow → passes per-tx PoW validation) and
 // an explicit surplus override (TxWorkSurplus → drives relaypool/miner ordering). All txs are
 // structurally identical (1 input spending an anyone-can-spend output, 1 output), so vsizes
-// match and rate is monotonic in the surplus value.
+// match and rate is monotonic in the surplus value. (F-726: each input spends an m_spk witness v2
+// output and is signed with SLH-DSA; the anyone-can-spend scripts it used are refused from the fork.)
 void MinerTestingSetup::TestNoPackageBoost(const CScript& scriptPubKey, const std::vector<CTransactionRef>& txFirst)
 {
     CTxRelayPool& tx_relaypool{MakeRelayPool()};
@@ -175,13 +193,12 @@ void MinerTestingSetup::TestNoPackageBoost(const CScript& scriptPubKey, const st
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main) -> Txid {
         CMutableTransaction tx;
         tx.vin.resize(1);
-        tx.vin[0].scriptSig = CScript() << OP_1;
         tx.vin[0].prevout.hash = prevhash;
         tx.vin[0].prevout.n = prevn;
         tx.vout.resize(1);
         tx.vout[0].nValue = in_value; // feeless: in == out
-        tx.vout[0].scriptPubKey = CScript() << OP_1; // anyone-can-spend, so a child can spend it
-        ProveTxPow(tx);
+        tx.vout[0].scriptPubKey = m_spk; // m_key's witness v2 script, so a child can spend it
+        ProveAndSign(tx, {in_value});
         const Txid hash = tx.GetHash();
         AddToRelayPool(tx_relaypool, entry.TxWorkSurplus(arith_uint256(surplus))
                                       .Time(Now<NodeSeconds>()).SpendsCoinbase(spends_coinbase).FromTx(tx));
@@ -252,43 +269,10 @@ void MinerTestingSetup::TestBasicMining(const CScript& scriptPubKey, const std::
         BOOST_REQUIRE(block_template);
         CBlock block{block_template->getBlock()};
 
-        // block sigops > limit: 1000 CHECKMULTISIG + 1
-        tx.vin.resize(1);
-        // NOTE: OP_NOP is used to force 20 SigOps for the CHECKMULTISIG
-        tx.vin[0].scriptSig = CScript() << OP_0 << OP_0 << OP_0 << OP_NOP << OP_CHECKMULTISIG << OP_1;
-        tx.vin[0].prevout.hash = txFirst[0]->GetHash();
-        tx.vin[0].prevout.n = 0;
-        tx.vout.resize(1);
-        // Feeless (in == out): each tx forwards its full input value; the chain
-        // spends txFirst[0] then each prior tx, all carrying the same value.
-        tx.vout[0].nValue = txFirst[0]->vout[0].nValue;
-        for (unsigned int i = 0; i < 1001; ++i) {
-            ProveTxPow(tx); // anchor + cheap per-tx proof before the txid is fixed
-            hash = tx.GetHash();
-            bool spendsCoinbase = i == 0; // only first tx spends coinbase
-            // If we don't set the # of sig ops in the CTxRelayPoolEntry, template creation fails
-            AddToRelayPool(tx_relaypool, entry.Time(Now<NodeSeconds>()).SpendsCoinbase(spendsCoinbase).FromTx(tx));
-            tx.vin[0].prevout.hash = hash;
-        }
-
-        BOOST_CHECK_EXCEPTION(mining->createNewBlock(options), std::runtime_error, HasReason("bad-blk-sigops"));
-    }
-
-    {
-        CTxRelayPool& tx_relaypool{MakeRelayPool()};
-        LOCK(tx_relaypool.cs);
-
-        tx.vin[0].prevout.hash = txFirst[0]->GetHash();
-        tx.vout[0].nValue = txFirst[0]->vout[0].nValue; // feeless: in == out
-        for (unsigned int i = 0; i < 1001; ++i) {
-            ProveTxPow(tx);
-            hash = tx.GetHash();
-            bool spendsCoinbase = i == 0; // only first tx spends coinbase
-            // If we do set the # of sig ops in the CTxRelayPoolEntry, template creation passes
-            AddToRelayPool(tx_relaypool, entry.Time(Now<NodeSeconds>()).SpendsCoinbase(spendsCoinbase).SigOpsCost(80).FromTx(tx));
-            tx.vin[0].prevout.hash = hash;
-        }
-        BOOST_REQUIRE(mining->createNewBlock(options));
+        // F-726: the two "1000 CHECKMULTISIG" block-sigop cases (bare multisig in a scriptSig spending
+        // an anyone-can-spend output) are deleted: from the post-quantum fork every output is witness v2
+        // or OP_RETURN (D8), so neither the bare script nor the multisig it counts can appear, and the
+        // plan removes bare multisig (Task 10).
     }
 
     {
@@ -296,22 +280,25 @@ void MinerTestingSetup::TestBasicMining(const CScript& scriptPubKey, const std::
         LOCK(tx_relaypool.cs);
 
         // block size > limit
-        tx.vin[0].scriptSig = CScript();
-        // 18 * (520char + DROP) + OP_1 = 9433 bytes
-        std::vector<unsigned char> vchData(520);
-        for (unsigned int i = 0; i < 18; ++i) {
-            tx.vin[0].scriptSig << vchData << OP_DROP;
-        }
-        tx.vin[0].scriptSig << OP_1;
+        // F-726: the bulk was a 9433-byte scriptSig on an anyone-can-spend input, 128 times. A witness v2
+        // input carries no scriptSig and costs an SLH-DSA signature (about 0.7 s), so each transaction
+        // now carries its bulk as ten OP_RETURN outputs of 9400 bytes, and a dozen of them together
+        // still exceed MAX_BLOCK_WEIGHT.
+        tx.vin.resize(1);
         tx.vin[0].prevout.hash = txFirst[0]->GetHash();
-        tx.vout[0].nValue = txFirst[0]->vout[0].nValue; // feeless: in == out
-        for (unsigned int i = 0; i < 128; ++i) {
-            ProveTxPow(tx);
+        tx.vin[0].prevout.n = 0;
+        tx.vout.assign(11, CTxOut{0, CScript() << OP_RETURN << std::vector<unsigned char>(9400)});
+        tx.vout[0] = CTxOut{txFirst[0]->vout[0].nValue, m_spk}; // feeless: in == out
+        uint64_t total_weight{0};
+        for (unsigned int i = 0; i < 12; ++i) {
+            ProveAndSign(tx, {txFirst[0]->vout[0].nValue});
             hash = tx.GetHash();
+            total_weight += GetTransactionWeight(CTransaction{tx});
             bool spendsCoinbase = i == 0; // only first tx spends coinbase
             AddToRelayPool(tx_relaypool, entry.Time(Now<NodeSeconds>()).SpendsCoinbase(spendsCoinbase).FromTx(tx));
             tx.vin[0].prevout.hash = hash;
         }
+        BOOST_REQUIRE_GT(total_weight, MAX_BLOCK_WEIGHT);
         BOOST_REQUIRE(mining->createNewBlock(options));
     }
 
@@ -320,6 +307,10 @@ void MinerTestingSetup::TestBasicMining(const CScript& scriptPubKey, const std::
         LOCK(tx_relaypool.cs);
 
         // orphan in tx_relaypool, template creation fails
+        // Its input is the last transaction above, not in this relaypool. The witness is a placeholder:
+        // the failure is the missing input, so no signature is checked.
+        tx.vout.resize(1);
+        tx.vin[0].scriptWitness.stack = {std::vector<unsigned char>(slhdsa::SIGNATURE_SIZE)};
         ProveTxPow(tx); // pass per-tx PoW so the failure is the missing input, not tx-pow
         hash = tx.GetHash();
         AddToRelayPool(tx_relaypool, entry.Time(Now<NodeSeconds>()).FromTx(tx));
@@ -333,20 +324,18 @@ void MinerTestingSetup::TestBasicMining(const CScript& scriptPubKey, const std::
         // parent + child package: both should be included (per-tx scoring; the old
         // "child higher rate than parent" package framing no longer applies). Feeless.
         tx.vin.resize(1);
-        tx.vin[0].scriptSig = CScript() << OP_1;
         tx.vin[0].prevout.hash = txFirst[1]->GetHash();
         tx.vout[0].nValue = txFirst[1]->vout[0].nValue; // feeless: in == out
-        ProveTxPow(tx);
+        ProveAndSign(tx, {txFirst[1]->vout[0].nValue});
         hash = tx.GetHash();
         AddToRelayPool(tx_relaypool, entry.Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
         const CAmount parent_out = tx.vout[0].nValue;
         tx.vin[0].prevout.hash = hash;
         tx.vin.resize(2);
-        tx.vin[1].scriptSig = CScript() << OP_1;
         tx.vin[1].prevout.hash = txFirst[0]->GetHash();
         tx.vin[1].prevout.n = 0;
         tx.vout[0].nValue = parent_out + txFirst[0]->vout[0].nValue; // feeless: sum of both inputs
-        ProveTxPow(tx);
+        ProveAndSign(tx, {parent_out, txFirst[0]->vout[0].nValue});
         hash = tx.GetHash();
         AddToRelayPool(tx_relaypool, entry.Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
         BOOST_REQUIRE(mining->createNewBlock(options));
@@ -360,6 +349,7 @@ void MinerTestingSetup::TestBasicMining(const CScript& scriptPubKey, const std::
         tx.vin.resize(1);
         tx.vin[0].prevout.SetNull();
         tx.vin[0].scriptSig = CScript() << OP_0 << OP_1;
+        tx.vin[0].scriptWitness.SetNull();
         tx.vout[0].nValue = 0;
         hash = tx.GetHash();
         // Null-prevout tx is a coinbase => per-tx-PoW exempt (no ProveTxPow needed).
@@ -376,14 +366,13 @@ void MinerTestingSetup::TestBasicMining(const CScript& scriptPubKey, const std::
         // (in == out): both spend txFirst[0] and forward its full value; they differ
         // only by output script, so they conflict on the same input.
         tx.vin[0].prevout.hash = txFirst[0]->GetHash();
-        tx.vin[0].scriptSig = CScript() << OP_1;
         tx.vout[0].nValue = txFirst[0]->vout[0].nValue;
-        tx.vout[0].scriptPubKey = CScript() << OP_1;
-        ProveTxPow(tx);
+        tx.vout[0].scriptPubKey = m_spk;
+        ProveAndSign(tx, {txFirst[0]->vout[0].nValue});
         hash = tx.GetHash();
         AddToRelayPool(tx_relaypool, entry.Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
-        tx.vout[0].scriptPubKey = CScript() << OP_2;
-        ProveTxPow(tx);
+        tx.vout[0].scriptPubKey = m_other_spk;
+        ProveAndSign(tx, {txFirst[0]->vout[0].nValue});
         hash = tx.GetHash();
         AddToRelayPool(tx_relaypool, entry.Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
         BOOST_CHECK_EXCEPTION(mining->createNewBlock(options), std::runtime_error, HasReason("bad-txns-inputs-missingorspent"));
@@ -436,19 +425,20 @@ void MinerTestingSetup::TestBasicMining(const CScript& scriptPubKey, const std::
             BOOST_CHECK_EQUAL(GetBlockSubsidy(N, consensus), consensus.nTailSubsidy);
         }
 
-        // invalid p2sh txn in tx_relaypool, template creation fails. Feeless (in == out):
+        // invalid script spend in tx_relaypool, template creation fails. Feeless (in == out):
         // the parent forwards txFirst[0]'s full value, the child forwards the parent's.
+        // F-726: this was a P2SH output whose redeem script (OP_0) fails. P2SH outputs are refused from
+        // the fork (D8), so the child now spends the parent's witness v2 output with a signature that
+        // does not verify (all zero bytes); the subject, a script failure in a template, is unchanged.
         tx.vin[0].prevout.hash = txFirst[0]->GetHash();
         tx.vin[0].prevout.n = 0;
-        tx.vin[0].scriptSig = CScript() << OP_1;
         tx.vout[0].nValue = txFirst[0]->vout[0].nValue;
-        CScript script = CScript() << OP_0;
-        tx.vout[0].scriptPubKey = GetScriptForDestination(ScriptHash(script));
-        ProveTxPow(tx);
+        tx.vout[0].scriptPubKey = m_spk;
+        ProveAndSign(tx, {txFirst[0]->vout[0].nValue});
         hash = tx.GetHash();
         AddToRelayPool(tx_relaypool, entry.Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
         tx.vin[0].prevout.hash = hash;
-        tx.vin[0].scriptSig = CScript() << std::vector<unsigned char>(script.begin(), script.end());
+        tx.vin[0].scriptWitness.stack = {std::vector<unsigned char>(slhdsa::SIGNATURE_SIZE)};
         ProveTxPow(tx);
         hash = tx.GetHash();
         AddToRelayPool(tx_relaypool, entry.Time(Now<NodeSeconds>()).SpendsCoinbase(false).FromTx(tx));
@@ -479,14 +469,13 @@ void MinerTestingSetup::TestBasicMining(const CScript& scriptPubKey, const std::
     prevheights.resize(1);
     tx.vin[0].prevout.hash = txFirst[0]->GetHash(); // only 1 transaction
     tx.vin[0].prevout.n = 0;
-    tx.vin[0].scriptSig = CScript() << OP_1;
     tx.vin[0].nSequence = m_node.chainman->ActiveChain().Tip()->nHeight + 1; // txFirst[0] is the 2nd block
     prevheights[0] = baseheight + 1;
     tx.vout.resize(1);
     tx.vout[0].nValue = txFirst[0]->vout[0].nValue; // feeless: in == out
-    tx.vout[0].scriptPubKey = CScript() << OP_1;
+    tx.vout[0].scriptPubKey = m_spk;
     tx.nLockTime = 0;
-    ProveTxPow(tx);
+    ProveAndSign(tx, {txFirst[0]->vout[0].nValue});
     hash = tx.GetHash();
     AddToRelayPool(tx_relaypool, entry.Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
     BOOST_CHECK(CheckFinalTxAtTip(*Assert(m_node.chainman->ActiveChain().Tip()), CTransaction{tx})); // Locktime passes
@@ -502,7 +491,7 @@ void MinerTestingSetup::TestBasicMining(const CScript& scriptPubKey, const std::
     tx.vout[0].nValue = txFirst[1]->vout[0].nValue; // feeless: in == out (ramp value differs per height)
     tx.vin[0].nSequence = CTxIn::SEQUENCE_LOCKTIME_TYPE_FLAG | (((m_node.chainman->ActiveChain().Tip()->GetMedianTimePast()+1-m_node.chainman->ActiveChain()[1]->GetMedianTimePast()) >> CTxIn::SEQUENCE_LOCKTIME_GRANULARITY) + 1); // txFirst[1] is the 3rd block
     prevheights[0] = baseheight + 2;
-    ProveTxPow(tx);
+    ProveAndSign(tx, {txFirst[1]->vout[0].nValue});
     hash = tx.GetHash();
     AddToRelayPool(tx_relaypool, entry.Time(Now<NodeSeconds>()).FromTx(tx));
     BOOST_CHECK(CheckFinalTxAtTip(*Assert(m_node.chainman->ActiveChain().Tip()), CTransaction{tx})); // Locktime passes
@@ -527,7 +516,7 @@ void MinerTestingSetup::TestBasicMining(const CScript& scriptPubKey, const std::
     tx.vin[0].nSequence = CTxIn::MAX_SEQUENCE_NONFINAL;
     prevheights[0] = baseheight + 3;
     tx.nLockTime = m_node.chainman->ActiveChain().Tip()->nHeight + 1;
-    ProveTxPow(tx);
+    ProveAndSign(tx, {txFirst[2]->vout[0].nValue});
     hash = tx.GetHash();
     AddToRelayPool(tx_relaypool, entry.Time(Now<NodeSeconds>()).FromTx(tx));
     BOOST_CHECK(!CheckFinalTxAtTip(*Assert(m_node.chainman->ActiveChain().Tip()), CTransaction{tx})); // Locktime fails
@@ -540,7 +529,7 @@ void MinerTestingSetup::TestBasicMining(const CScript& scriptPubKey, const std::
     tx.nLockTime = m_node.chainman->ActiveChain().Tip()->GetMedianTimePast();
     prevheights.resize(1);
     prevheights[0] = baseheight + 4;
-    ProveTxPow(tx);
+    ProveAndSign(tx, {txFirst[3]->vout[0].nValue});
     hash = tx.GetHash();
     AddToRelayPool(tx_relaypool, entry.Time(Now<NodeSeconds>()).FromTx(tx));
     BOOST_CHECK(!CheckFinalTxAtTip(*Assert(m_node.chainman->ActiveChain().Tip()), CTransaction{tx})); // Locktime fails
@@ -561,15 +550,11 @@ void MinerTestingSetup::TestBasicMining(const CScript& scriptPubKey, const std::
     tx.vin[0].nSequence = CTxIn::SEQUENCE_LOCKTIME_TYPE_FLAG | 1;
     BOOST_CHECK(!TestSequenceLocks(CTransaction{tx}, tx_relaypool)); // Sequence locks fail
 
-    auto block_template = mining->createNewBlock(options);
-    BOOST_REQUIRE(block_template);
-
-    // None of the of the absolute height/time locked tx should have made
-    // it into the template because we still check IsFinalTx in CreateNewBlock,
-    // but relative locked txs will if inconsistently added to relaypool.
-    // This fixture delays CSV activation, so the relative locks do not invalidate the template.
-    CBlock block{block_template->getBlock()};
-    BOOST_CHECK_EQUAL(block.vtx.size(), 3U);
+    // None of the absolute height/time locked txs make it into the template, because
+    // CreateNewBlock checks IsFinalTx, but the relative locked txs, inconsistently added
+    // to the relaypool, do. BIP68 is enforced on every block, so the template fails
+    // TestBlockValidity on their sequence locks.
+    BOOST_CHECK_EXCEPTION(mining->createNewBlock(options), std::runtime_error, HasReason("bad-txns-nonfinal"));
     // However if we advance height by 1 and time by SEQUENCE_LOCK_TIME, all of them should be mined
     for (int i = 0; i < CBlockIndex::nMedianTimeSpan; ++i) {
         CBlockIndex* ancestor{Assert(m_node.chainman->ActiveChain().Tip()->GetAncestor(m_node.chainman->ActiveChain().Tip()->nHeight - i))};
@@ -594,9 +579,9 @@ void MinerTestingSetup::TestBasicMining(const CScript& scriptPubKey, const std::
     }
     SetMockTime(std::chrono::seconds{m_node.chainman->ActiveChain().Tip()->GetMedianTimePast() + 1});
 
-    block_template = mining->createNewBlock(options);
+    auto block_template = mining->createNewBlock(options);
     BOOST_REQUIRE(block_template);
-    block = block_template->getBlock();
+    CBlock block{block_template->getBlock()};
     BOOST_CHECK_EQUAL(block.vtx.size(), 5U);
 
     // Tear down the synthetic advance block and restore the real tip, leaving its
@@ -634,13 +619,12 @@ void MinerTestingSetup::TestSurplusWorkMining(const CScript& scriptPubKey, const
     auto add_tx = [&](size_t idx, uint64_t surplus) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) -> Txid {
         CMutableTransaction tx;
         tx.vin.resize(1);
-        tx.vin[0].scriptSig = CScript() << OP_1;
         tx.vin[0].prevout.hash = txFirst[idx]->GetHash();
         tx.vin[0].prevout.n = 0;
         tx.vout.resize(1);
         tx.vout[0].nValue = txFirst[idx]->vout[0].nValue; // feeless: in == out
-        tx.vout[0].scriptPubKey = CScript() << OP_1;
-        ProveTxPow(tx);
+        tx.vout[0].scriptPubKey = m_spk;
+        ProveAndSign(tx, {txFirst[idx]->vout[0].nValue});
         const Txid hash = tx.GetHash();
         AddToRelayPool(tx_relaypool, entry.TxWorkSurplus(arith_uint256(surplus))
                                       .Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
@@ -666,13 +650,31 @@ void MinerTestingSetup::TestSurplusWorkMining(const CScript& scriptPubKey, const
 }
 
 // NOTE: These tests rely on CreateNewBlock doing its own self-validation!
+// F-690 (audit c0203-27): a block template needs a coinbase output script from its caller.
+// There is no placeholder default, so a caller that names none is refused, not handed an
+// anyone-can-spend OP_TRUE coinbase.
+BOOST_AUTO_TEST_CASE(CreateNewBlock_refuses_missing_coinbase_script)
+{
+    auto mining{MakeMining()};
+    BOOST_REQUIRE(mining);
+    BOOST_CHECK(node::BlockCreateOptions{}.coinbase_output_script.empty());
+    BOOST_CHECK_EXCEPTION(mining->createNewBlock({}), std::runtime_error, HasReason("no coinbase output script"));
+    BlockAssembler::Options options;
+    BOOST_CHECK_EXCEPTION(BlockAssembler(m_node.chainman->ActiveChainstate(), m_node.relaypool.get(), options).CreateNewBlock(),
+                          std::runtime_error, HasReason("no coinbase output script"));
+    // Named, the same call succeeds.
+    options.coinbase_output_script = m_spk;
+    BOOST_CHECK(BlockAssembler(m_node.chainman->ActiveChainstate(), m_node.relaypool.get(), options).CreateNewBlock());
+}
+
 BOOST_AUTO_TEST_CASE(CreateNewBlock_validity)
 {
     auto mining{MakeMining()};
     BOOST_REQUIRE(mining);
 
     // Note that by default, these tests run with size accounting enabled.
-    CScript scriptPubKey = CScript() << "04678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5f"_hex << OP_CHECKSIG;
+    // F-726: the coinbases pay m_key's witness v2 script (D8), so txFirst can be spent with SLH-DSA.
+    const CScript scriptPubKey{m_spk};
     BlockAssembler::Options options;
     options.coinbase_output_script = scriptPubKey;
     std::unique_ptr<BlockTemplate> block_template;
@@ -693,12 +695,12 @@ BOOST_AUTO_TEST_CASE(CreateNewBlock_validity)
         CMutableTransaction txCoinbase(*block.vtx[0]);
         {
             LOCK(cs_main);
-            block.nVersion = VERSIONBITS_TOP_BITS;
+            block.nVersion = node::BLOCK_VERSION;
             block.nTime = Assert(m_node.chainman)->ActiveChain().Tip()->GetMedianTimePast()+1;
             txCoinbase.version = 1;
             txCoinbase.vin[0].scriptSig = CScript{} << (current_height + 1) << bi.extranonce;
             txCoinbase.vout.resize(1); // Ignore the (optional) segwit commitment added by CreateNewBlock (as the hardcoded nonces don't account for this)
-            txCoinbase.vout[0].scriptPubKey = CScript();
+            txCoinbase.vout[0].scriptPubKey = m_spk;
             block.vtx[0] = MakeTransactionRef(txCoinbase);
             if (txFirst.size() == 0)
                 baseheight = current_height;

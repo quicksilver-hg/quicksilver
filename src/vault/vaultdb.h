@@ -91,6 +91,11 @@ enum class DBErrors : int
     CORRUPT = 9,
 };
 
+//! F-726: whether a stored descriptor's text is a tr() descriptor, which this build drops without parsing.
+inline bool IsTaprootDescriptorText(const std::string& descriptor) { return descriptor.starts_with("tr("); }
+//! F-726 (owner ruling 2026-12-23, 8a): whether an allotment's funding descriptor is slh(), the only kind kept.
+inline bool IsSLHAllotmentDescriptorText(const std::string& descriptor) { return descriptor.starts_with("slh("); }
+
 namespace DBKeys {
 extern const std::string ACTIVEEXTERNALSPK;
 extern const std::string ACTIVEINTERNALSPK;
@@ -204,6 +209,7 @@ public:
     bool WriteAgentAllotmentRecords(const std::vector<AgentAllotmentRecord>& records);
     bool ReadAgentAllotmentRecords(std::vector<AgentAllotmentRecord>& records);
     enum class AllotmentRecordsRead { MISSING, OK, LEGACY, NEWER, CORRUPT, READ_ERROR };
+    //! Only slh() allotments are returned (F-726, 8a): the load drops the others from the vault file.
     AllotmentRecordsRead ReadAgentAllotmentRecordsClassified(std::vector<AgentAllotmentRecord>& records);
     //! True when the records key is present, including when its value cannot be deserialized.
     bool HasAgentAllotmentRecords();
@@ -251,6 +257,11 @@ public:
     void RegisterTxnListener(const DbTxnListener& l);
 
 private:
+    //! The stored allotment records, all of them.
+    AllotmentRecordsRead ReadAllAgentAllotmentRecords(std::vector<AgentAllotmentRecord>& records);
+    //! F-726 (8a): drop on load each allotment whose funding descriptor is not slh().
+    void DropNonSLHAllotments(CVault* pvault);
+
     std::unique_ptr<DatabaseBatch> m_batch;
 
     // External functions listening to the current db txn outcome.

@@ -28,6 +28,9 @@ set(SECP256K1_DISABLE_SHARED ON CACHE BOOL "" FORCE)
 set(SECP256K1_ENABLE_MODULE_ECDH OFF CACHE BOOL "" FORCE)
 set(SECP256K1_ENABLE_MODULE_RECOVERY ON CACHE BOOL "" FORCE)
 set(SECP256K1_ENABLE_MODULE_MUSIG OFF CACHE BOOL "" FORCE)
+# F-726: no Schnorr signing or x-only keys are left; schnorrsig needs extrakeys, nothing else does.
+set(SECP256K1_ENABLE_MODULE_SCHNORRSIG OFF CACHE BOOL "" FORCE)
+set(SECP256K1_ENABLE_MODULE_EXTRAKEYS OFF CACHE BOOL "" FORCE)
 set(SECP256K1_BUILD_BENCHMARK OFF CACHE BOOL "" FORCE)
 set(SECP256K1_BUILD_TESTS ${BUILD_TESTS} CACHE BOOL "" FORCE)
 set(SECP256K1_BUILD_EXHAUSTIVE_TESTS ${BUILD_TESTS} CACHE BOOL "" FORCE)
@@ -161,7 +164,6 @@ add_library(quicksilver_common STATIC EXCLUDE_FROM_ALL
   compressor.cpp
   core_read.cpp
   core_write.cpp
-  deploymentinfo.cpp
   gpu/helper_config.cpp
   init/common.cpp
   kernel/chainparams.cpp
@@ -182,7 +184,6 @@ add_library(quicksilver_common STATIC EXCLUDE_FROM_ALL
   rpc/util.cpp
   scheduler.cpp
   script/descriptor.cpp
-  script/miniscript.cpp
   script/parsing.cpp
   script/sign.cpp
   script/signingprovider.cpp
@@ -276,7 +277,6 @@ add_library(quicksilver_node STATIC EXCLUDE_FROM_ALL
   blockfilter.cpp
   consensus/tx_verify.cpp
   dbwrapper.cpp
-  deploymentstatus.cpp
   flatfile.cpp
   headerssync.cpp
   httprpc.cpp
@@ -326,9 +326,7 @@ add_library(quicksilver_node STATIC EXCLUDE_FROM_ALL
   node/txdownloadman_impl.cpp
   node/warnings.cpp
   noui.cpp
-  policy/packages.cpp
   policy/replacement.cpp
-  policy/settings.cpp
   rpc/blockchain.cpp
   rpc/relaypool.cpp
   rpc/mining.cpp
@@ -349,7 +347,6 @@ add_library(quicksilver_node STATIC EXCLUDE_FROM_ALL
   txrequest.cpp
   validation.cpp
   validationinterface.cpp
-  versionbits.cpp
   $<$<TARGET_EXISTS:quicksilver_vault>:vault/init.cpp>
   $<$<NOT:$<TARGET_EXISTS:quicksilver_vault>>:dummyvault.cpp>
 )

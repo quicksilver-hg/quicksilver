@@ -53,8 +53,9 @@ class CreateTxVaultTest(QuicksilverTestFramework):
         assert 0 < tx['locktime'] <= 201
 
     def test_tx_size_too_large(self):
-        # More than 10kB of outputs. A large transaction should still be fundable.
-        amounts = {self.nodes[0].getnewaddress(address_type='bech32'): 0.000025 for _ in range(400)}
+        # More than 10kB of outputs. A large transaction should still be fundable. 300 witness v2 outputs
+        # (43 bytes each, slhdsa-only outputs from block 1) are about the bytes of the 400 P2WPKH ones (31 bytes).
+        amounts = {self.nodes[0].getnewaddress(): 0.000025 for _ in range(300)}
         outputs = [{address: amount} for address, amount in amounts.items()]
         raw_tx = self.nodes[0].createrawtransaction(inputs=[], outputs=outputs)
 

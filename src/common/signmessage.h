@@ -11,8 +11,6 @@
 
 #include <string>
 
-class CKey;
-
 extern const std::string MESSAGE_MAGIC;
 
 /** The result of a signed message verification.
@@ -41,12 +39,6 @@ enum class MessageVerificationResult {
     OK
 };
 
-enum class SigningResult {
-    OK, //!< No error
-    PRIVATE_KEY_NOT_AVAILABLE,
-    SIGNING_FAILED,
-};
-
 /** Verify a signed message.
  * @param[in] address Signer's Quicksilver address, it must refer to a public key.
  * @param[in] signature The signature in base64 format.
@@ -57,22 +49,10 @@ MessageVerificationResult MessageVerify(
     const std::string& signature,
     const std::string& message);
 
-/** Sign a message.
- * @param[in] privkey Private key to sign with.
- * @param[in] message The message to sign.
- * @param[out] signature Signature, base64 encoded, only set if true is returned.
- * @return true if signing was successful. */
-bool MessageSign(
-    const CKey& privkey,
-    const std::string& message,
-    std::string& signature);
-
 /**
  * Hashes a message for signing and verification in a manner that prevents
  * inadvertently signing a transaction.
  */
 uint256 MessageHash(const std::string& message);
-
-std::string SigningResultString(const SigningResult res);
 
 #endif // QUICKSILVER_COMMON_SIGNMESSAGE_H

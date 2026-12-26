@@ -7,6 +7,7 @@
 
 #include <test/util/mining.h>
 
+#include <addresstype.h>
 #include <addrman.h>
 #include <arith_uint256.h>
 #include <banman.h>
@@ -16,6 +17,7 @@
 #include <consensus/merkle.h>
 #include <consensus/params.h>
 #include <consensus/validation.h>
+#include <crypto/common.h>
 #include <crypto/cuckatoo/cuckatoo.h>
 #include <crypto/sha256.h>
 #include <init.h>
@@ -50,6 +52,7 @@
 #include <test/util/validation.h>
 #include <txdb.h>
 #include <txrelaypool.h>
+#include <uint256.h>
 #include <util/chaintype.h>
 #include <util/check.h>
 #include <util/fs_helpers.h>
@@ -66,6 +69,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <set>
 #include <stdexcept>
 
 using namespace util::hex_literals;
@@ -148,9 +152,25 @@ BasicTestingSetup::BasicTestingSetup(const ChainType chainType, TestOpts opts)
             "-debugexclude=leveldb",
         },
         opts.extra_args);
-    if (G_TEST_COMMAND_LINE_ARGUMENTS) {
-        arguments = Cat(arguments, G_TEST_COMMAND_LINE_ARGUMENTS());
+    const std::vector<const char*> command_line{G_TEST_COMMAND_LINE_ARGUMENTS ? G_TEST_COMMAND_LINE_ARGUMENTS() : std::vector<const char*>{}};
+    // F-726: a sandbox fixture's pq_activation heights are passed unless it sets the heights itself.
+    // A pqfork@ or secpsunset@ argument counts as setting them.
+    // The added arguments go before the test binary's own: ParseParameters stops at the first
+    // non-option argument (ctest passes DEBUG_LOG_OUT), and options after it would be dropped.
+    std::vector<std::string> pq_activation_args;
+    if (chainType == ChainType::SANDBOX && opts.pq_activation) {
+        const auto sets_heights{[](const char* arg) {
+            const std::string_view a{arg};
+            return a.starts_with("-testactivationheight=pqfork@") || a.starts_with("-testactivationheight=secpsunset@");
+        }};
+        if (std::none_of(arguments.begin(), arguments.end(), sets_heights) &&
+            std::none_of(command_line.begin(), command_line.end(), sets_heights)) {
+            pq_activation_args.push_back(strprintf("-testactivationheight=pqfork@%d", opts.pq_activation->first));
+            pq_activation_args.push_back(strprintf("-testactivationheight=secpsunset@%d", opts.pq_activation->second));
+            for (const auto& arg : pq_activation_args) arguments.push_back(arg.c_str());
+        }
     }
+    arguments = Cat(arguments, command_line);
     util::ThreadRename("test");
     gArgs.ClearPathCache();
     {
@@ -395,7 +415,17 @@ TestChain100Setup::TestChain100Setup(
     // Generate a 100-block chain:
     this->mineBlocks(COINBASE_MATURITY);
 
-    {
+    const int pq_fork_height{m_node.chainman->GetConsensus().nPQForkHeight};
+    if (pq_fork_height == 1 && m_node.chainman->GetConsensus().nSecpSunsetHeight == 2) {
+        // F-726, the default fixture: post-quantum from block 1, so every coinbase pays
+        // coinbasePQKey's witness v2 script and the subsidy follows Curve I from block 1.
+        // Derived from a run, not predicted; stable across repeat runs.
+        LOCK(::cs_main);
+        assert(
+            m_node.chainman->ActiveChain().Tip()->GetBlockHash().ToString() ==
+            "75d6364f6c247d6980f690b2232ad6601d8dbec25e6162b65f60adf4cd424c46");
+    } else if (pq_fork_height > COINBASE_MATURITY) {
+        // A fixture whose fork comes after these 100 blocks mines the pre-fork chain.
         LOCK(::cs_main);
         // Quicksilver: regenerated for the tail-subsidy ramp — the per-block subsidy now
         // decays with height, so the 100 fixture coinbases (hence the tip hash) differ from
@@ -418,18 +448,28 @@ TestChain100Setup::TestChain100Setup(
         // the block header (pre-pow 80 -> 84 bytes), which moved the sandbox genesis hash
         // and every descendant hash with it. Derived from a run, not predicted; confirmed
         // stable across repeat runs.
+        // Re-regenerated for F-726 (fail-closed spent-output types): P2PK is no longer spendable, so
+        // the fixture coinbases pay P2PKH to coinbaseKey, which moves every fixture block hash.
+        // Derived from a run.
         assert(
             m_node.chainman->ActiveChain().Tip()->GetBlockHash().ToString() ==
-            "53fff1e90bbcd146a5f06aee8c27fcdea984b6618f1dda31cdc322609b31416a");
+            "61e850c4959c2f5debdb23217c5b5ca4f0fd4007df58eed2f9c228095a0b3206");
     }
+}
+
+CScript TestChain100Setup::CoinbaseScriptAt(int height) const
+{
+    if (height >= m_node.chainman->GetConsensus().nPQForkHeight) return pq_test::V2Script(coinbasePQKey);
+    // P2PK is not a spendable output type (fail-closed spent-output types, F-726): pay P2PKH below the fork.
+    return GetScriptForDestination(PKHash(coinbaseKey.GetPubKey()));
 }
 
 void TestChain100Setup::mineBlocks(int num_blocks)
 {
-    CScript scriptPubKey = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
     for (int i = 0; i < num_blocks; i++) {
         std::vector<CMutableTransaction> noTxns;
-        CBlock b = CreateAndProcessBlock(noTxns, scriptPubKey);
+        const int height{WITH_LOCK(::cs_main, return m_node.chainman->ActiveChain().Height()) + 1};
+        CBlock b = CreateAndProcessBlock(noTxns, CoinbaseScriptAt(height));
         SetMockTime(GetTime<std::chrono::seconds>() + 1s);
         m_coinbase_txns.push_back(b.vtx[0]);
     }
@@ -513,8 +553,35 @@ CMutableTransaction TestChain100Setup::CreateValidTransaction(const std::vector<
     // - Default signature hashing type
     int nHashType = SIGHASH_ALL;
     std::map<int, bilingual_str> input_errors;
-    assert(SignTransaction(relaypool_txn, &keystore, input_coins, nHashType, input_errors));
+    const bool signed_all{SignTransaction(relaypool_txn, &keystore, input_coins, nHashType, input_errors)};
+    // - Witness v2 inputs of coinbasePQKey are signed with SLH-DSA (F-726)
+    const std::set<unsigned int> pq_signed{SignPQInputs(relaypool_txn, input_coins)};
+    if (!signed_all) {
+        for (const auto& [index, error] : input_errors) assert(pq_signed.contains(index));
+    }
     return relaypool_txn;
+}
+
+std::set<unsigned int> TestChain100Setup::SignPQInputs(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins) const
+{
+    std::vector<CTxOut> spent_outputs;
+    for (const auto& txin : tx.vin) spent_outputs.push_back(coins.at(txin.prevout).out);
+    const CScript pq_script{pq_test::V2Script(coinbasePQKey)};
+    std::set<unsigned int> pq_signed;
+    for (unsigned int i = 0; i < tx.vin.size(); ++i) {
+        if (spent_outputs[i].scriptPubKey == pq_script) pq_signed.insert(i);
+    }
+    if (pq_signed.empty()) return pq_signed;
+    // SIGHASH_DEFAULT commits the transaction's PoW tail (F-623): sign after the tail is final.
+    PrecomputedTransactionData txdata;
+    txdata.Init(tx, std::vector<CTxOut>{spent_outputs}, /*force=*/true);
+    for (const unsigned int i : pq_signed) {
+        uint256 hash;
+        assert(SignatureHashPQ(hash, tx, i, SIGHASH_DEFAULT, txdata, MissingDataBehavior::FAIL));
+        tx.vin[i].scriptSig.clear();
+        tx.vin[i].scriptWitness.stack = {pq_test::PQSign(coinbasePQKey, hash, SIGHASH_DEFAULT)};
+    }
+    return pq_signed;
 }
 
 CMutableTransaction TestChain100Setup::CreateValidRelayPoolTransaction(const std::vector<CTransactionRef>& input_transactions,
@@ -531,12 +598,27 @@ CMutableTransaction TestChain100Setup::CreateValidRelayPoolTransaction(const std
         const CBlockIndex* tip = Assert(m_node.chainman->ActiveChain().Tip());
         relaypool_txn.nAnchorHeight = static_cast<uint32_t>(tip->nHeight);
         const auto pre = CTransaction(relaypool_txn).PowPreimage(tip->GetBlockHash());
+        // The work a transaction owes grows with its size, so a large one (a witness v2 spend carries a
+        // 7,856-byte signature) may need more than the first cycle. Its witness already has its final size.
+        const uint256 target{GetTxPowTarget(m_node.chainman->GetConsensus(), tip, CTransaction(relaypool_txn))};
         cuckatoo::Cycle cycle{};
         uint32_t nonce{0};
-        Assert(cuckatoo::CuckatooSolveBytes(pre.data(), pre.size(), m_node.chainman->GetConsensus().nTxEdgeBits,
-                                            0, 1u << 20, cycle, nonce));
+        uint32_t start_nonce{0};
+        do {
+            Assert(cuckatoo::CuckatooSolveBytes(pre.data(), pre.size(), m_node.chainman->GetConsensus().nTxEdgeBits,
+                                                start_nonce, 1u << 20, cycle, nonce));
+            start_nonce = nonce + 1;
+        } while (UintToArith256(cuckatoo::CuckatooProofHash(cycle)) > UintToArith256(target));
         relaypool_txn.nCycle = cycle;
         relaypool_txn.nPowNonce = nonce;
+        // The v2 signatures commit the tail just set: sign those inputs again.
+        std::map<COutPoint, Coin> input_coins;
+        for (const auto& input_transaction : input_transactions) {
+            for (uint32_t n = 0; n < input_transaction->vout.size(); ++n) {
+                input_coins.emplace(COutPoint{input_transaction->GetHash(), n}, Coin{input_transaction->vout[n], input_height, input_transaction->IsCoinBase()});
+            }
+        }
+        SignPQInputs(relaypool_txn, input_coins);
         const RelayPoolAcceptResult result = m_node.chainman->ProcessTransaction(MakeTransactionRef(relaypool_txn));
         Assert(result.m_result_type == RelayPoolAcceptResult::ResultType::VALID);
     }
@@ -583,7 +665,11 @@ std::vector<CTransactionRef> TestChain100Setup::PopulateRelayPool(FastRandomCont
         const CAmount amount_per_output = total_in / num_outputs;
         const CAmount remainder = total_in - amount_per_output * num_outputs;
         for (size_t n{0}; n < num_outputs; ++n) {
-            CScript spk = CScript() << CScriptNum(num_transactions + n);
+            // A P2WPKH-shaped output (scripts are not run here): an output of any type but P2PKH,
+            // P2WPKH or witness v2 can never be spent (F-726), so the pool's check would refuse it.
+            uint160 h{};
+            WriteLE64(h.begin(), num_transactions + n);
+            CScript spk = CScript() << OP_0 << ToByteVector(h);
             mtx.vout.emplace_back(amount_per_output + (n == 0 ? remainder : 0), spk);
         }
         CTransactionRef ptx = MakeTransactionRef(mtx);

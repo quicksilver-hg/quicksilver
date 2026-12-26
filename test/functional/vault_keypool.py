@@ -7,6 +7,7 @@
 
 import time
 
+from test_framework.descriptors import descsum_create
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
 from test_framework.vault_util import VaultUnlock
@@ -28,9 +29,23 @@ class KeyPoolTest(QuicksilverTestFramework):
 
         # Encrypt vault and wait to terminate
         nodes[0].encryptvault('test')
-        # Import hardened derivation only descriptors
+        # Import hardened derivation only descriptors, for each of the three active types: slhdsa
+        # (the default type from block 1), Bech32 and Base58
         nodes[0].vaultpassphrase('test', 10)
-        nodes[0].importdescriptors([
+        res = nodes[0].importdescriptors([
+            {
+                "desc": descsum_create("slh(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/2h/*h)"),
+                "timestamp": "now",
+                "range": [0,0],
+                "active": True
+            },
+            {
+                "desc": descsum_create("slh(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/5h/*h)"),
+                "timestamp": "now",
+                "range": [0,0],
+                "active": True,
+                "internal": True
+            },
             {
                 "desc": "wpkh(sqrv1wkfAGt6m8urp6Nm81gjbw1uQBManWccxmKUim1PqG4DdonyjFj4qXgjMAzPSjgBb6U6x947ZNrPtfBiKZ8NTfCaLUSX3GJCMqDjHqz7mN7/0h/*h)#ytnex03w",
                 "timestamp": "now",
@@ -58,6 +73,7 @@ class KeyPoolTest(QuicksilverTestFramework):
                 "internal": True
             }
         ])
+        assert all(r["success"] for r in res)
         nodes[0].vaultlock()
         # Keep creating keys
         addr = nodes[0].getnewaddress()
@@ -69,9 +85,10 @@ class KeyPoolTest(QuicksilverTestFramework):
         with VaultUnlock(nodes[0], 'test'):
             nodes[0].keypoolrefill(6)
         wi = nodes[0].getvaultinfo()
-        # Six keys for each of the two active types, Base58 and Bech32 (a new vault has no Taproot descriptor, D5)
-        assert_equal(wi['keypoolsize_hd_internal'], 12)
-        assert_equal(wi['keypoolsize'], 12)
+        # Six keys for each of the three active types, Base58, Bech32 and slhdsa (a new vault has no
+        # Taproot descriptor, D5)
+        assert_equal(wi['keypoolsize_hd_internal'], 18)
+        assert_equal(wi['keypoolsize'], 18)
 
         # drain the internal keys
         nodes[0].getrawchangeaddress()
@@ -92,12 +109,12 @@ class KeyPoolTest(QuicksilverTestFramework):
 
         # drain the external keys
         addr = set()
-        addr.add(nodes[0].getnewaddress(address_type="bech32"))
-        addr.add(nodes[0].getnewaddress(address_type="bech32"))
-        addr.add(nodes[0].getnewaddress(address_type="bech32"))
-        addr.add(nodes[0].getnewaddress(address_type="bech32"))
-        addr.add(nodes[0].getnewaddress(address_type="bech32"))
-        addr.add(nodes[0].getnewaddress(address_type="bech32"))
+        addr.add(nodes[0].getnewaddress())
+        addr.add(nodes[0].getnewaddress())
+        addr.add(nodes[0].getnewaddress())
+        addr.add(nodes[0].getnewaddress())
+        addr.add(nodes[0].getnewaddress())
+        addr.add(nodes[0].getnewaddress())
         assert len(addr) == 6
         # remember keypool sizes
         wi = nodes[0].getvaultinfo()
@@ -125,8 +142,9 @@ class KeyPoolTest(QuicksilverTestFramework):
         with VaultUnlock(nodes[0], 'test'):
             nodes[0].keypoolrefill(100)
             wi = nodes[0].getvaultinfo()
-            assert_equal(wi['keypoolsize_hd_internal'], 200)
-            assert_equal(wi['keypoolsize'], 200)
+            # 100 keys for each of the three active types
+            assert_equal(wi['keypoolsize_hd_internal'], 300)
+            assert_equal(wi['keypoolsize'], 300)
 
         # create a blank vault
         nodes[0].createvault(vault_name='w2', blank=True, disable_private_keys=True)

@@ -689,33 +689,6 @@ BOOST_AUTO_TEST_CASE(genesis_nbits_equals_chain_powlimit)
     }
 }
 
-BOOST_AUTO_TEST_CASE(mainnet_has_no_inherited_activation_heights)
-{
-    // Quicksilver mainnet starts at height 0. The inherited Bitcoin
-    // buried-deployment heights (BIP34 227931, BIP66 363725, BIP65 388381,
-    // CSV 419328, segwit
-    // 481824) are meaningless here and actively harmful: with SegwitHeight
-    // 481824 the vault would hand out bech32 hg1... addresses for years of
-    // blocks before segwit activated. Everything must be active from block 1,
-    // as it already is on publictest and sandbox.
-    const auto consensus = CreateChainParams(*m_node.args, ChainType::MAIN)->GetConsensus();
-
-    BOOST_CHECK_EQUAL(consensus.BIP34Height, 1);
-    BOOST_CHECK_EQUAL(consensus.BIP65Height, 1);
-    BOOST_CHECK_EQUAL(consensus.BIP66Height, 1);
-    BOOST_CHECK_EQUAL(consensus.CSVHeight, 1);
-    BOOST_CHECK_EQUAL(consensus.SegwitHeight, 1);
-    BOOST_CHECK_EQUAL(consensus.MinBIP9WarningHeight, 0);
-
-    // The two exceptions are keyed to upstream Bitcoin block hashes and can
-    // never be reached on this chain.
-
-    const auto& taproot = consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT];
-    BOOST_CHECK_EQUAL(taproot.nStartTime, Consensus::BIP9Deployment::ALWAYS_ACTIVE);
-    BOOST_CHECK_EQUAL(taproot.nTimeout, Consensus::BIP9Deployment::NO_TIMEOUT);
-    BOOST_CHECK_EQUAL(taproot.min_activation_height, 0);
-}
-
 BOOST_AUTO_TEST_CASE(quicksilver_private_genesis_outputs_use_agent_mark)
 {
     const auto sandbox = CreateChainParams(*m_node.args, ChainType::SANDBOX);
@@ -750,7 +723,7 @@ BOOST_AUTO_TEST_CASE(quicksilver_main_trust_anchor_is_pinned)
     const auto main = CreateChainParams(*m_node.args, ChainType::MAIN);
     const auto& anchors = main->TrustAnchors();
     // Exact values, re-pinned every release.
-    BOOST_REQUIRE_EQUAL(anchors.size(), 4U);
+    BOOST_REQUIRE_EQUAL(anchors.size(), 5U);
     BOOST_CHECK_EQUAL(anchors[0].height, 17000);
     BOOST_CHECK_EQUAL(anchors[0].hash.ToString(), "ff79c0ed2df2c3156141aeb0fe507a0d616218fe5eef55d694fd172ac38c439e");
     BOOST_CHECK_EQUAL(anchors[0].chain_work.ToString(), "0000000000000000000000000000000000000000000000000000000000020553");
@@ -763,6 +736,9 @@ BOOST_AUTO_TEST_CASE(quicksilver_main_trust_anchor_is_pinned)
     BOOST_CHECK_EQUAL(anchors[3].height, 24600);
     BOOST_CHECK_EQUAL(anchors[3].hash.ToString(), "463d380ee1e585ff93c216bab51e0c3b02027dc50aee4b3fef586e2a1c047202");
     BOOST_CHECK_EQUAL(anchors[3].chain_work.ToString(), "00000000000000000000000000000000000000000000000000000000000320ef");
+    BOOST_CHECK_EQUAL(anchors[4].height, 27900);
+    BOOST_CHECK_EQUAL(anchors[4].hash.ToString(), "dc26a17e12c9a6ff155136f200522e91c2d3e78122dde9ef2486c8604c46a728");
+    BOOST_CHECK_EQUAL(anchors[4].chain_work.ToString(), "00000000000000000000000000000000000000000000000000000000000393d0");
     BOOST_CHECK_EQUAL(main->GetConsensus().defaultAssumeValid, anchors.back().hash);
     BOOST_CHECK_EQUAL(main->GetConsensus().nMinimumChainWork, anchors.back().chain_work);
 }
@@ -841,15 +817,12 @@ BOOST_AUTO_TEST_CASE(publictest_matches_mainnet_retarget_and_pow_params)
     BOOST_CHECK_EQUAL(publictest.fPowNoRetargeting, main.fPowNoRetargeting);
     BOOST_CHECK_EQUAL(publictest.fPowAllowMinDifficultyBlocks,
                       main.fPowAllowMinDifficultyBlocks);
-    BOOST_CHECK_EQUAL(publictest.nRuleChangeActivationThreshold,
-                      main.nRuleChangeActivationThreshold);
 
     // The surface that was already shared, asserted so it cannot drift either.
     BOOST_CHECK(publictest.powLimit == main.powLimit);
     BOOST_CHECK_EQUAL(publictest.nPowTargetSpacing, main.nPowTargetSpacing);
     BOOST_CHECK_EQUAL(publictest.nTxWorkCouplingK, main.nTxWorkCouplingK);
     BOOST_CHECK_EQUAL(publictest.nEdgeBits, main.nEdgeBits);
-    BOOST_CHECK_EQUAL(publictest.nMinerConfirmationWindow, main.nMinerConfirmationWindow);
     BOOST_CHECK_EQUAL(publictest.nTxEdgeBits, main.nTxEdgeBits);
     BOOST_CHECK(publictest.txPowLimit == main.txPowLimit);
     BOOST_CHECK_EQUAL(publictest.nMaxAnchorAge, main.nMaxAnchorAge);
@@ -870,7 +843,6 @@ BOOST_AUTO_TEST_CASE(publictest_matches_mainnet_retarget_and_pow_params)
     BOOST_CHECK_EQUAL(main.nPowTargetSpacing, 5 * 60);
     BOOST_CHECK_EQUAL(main.DifficultyAdjustmentInterval(), 144);
     BOOST_CHECK_EQUAL(publictest.DifficultyAdjustmentInterval(), 144);
-    BOOST_CHECK_EQUAL(main.nMinerConfirmationWindow, 2016);
     BOOST_CHECK(!publictest.fPowNoRetargeting);
     BOOST_CHECK(!publictest.fPowAllowMinDifficultyBlocks);
 }

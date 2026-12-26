@@ -190,7 +190,7 @@ bool VaultModel::validateAddress(const QString& address) const
 bool VaultModel::addressRefusedFromFork(const QString& address) const
 {
     const CTxDestination dest{DecodeDestination(address.toStdString())};
-    return IsValidDestination(dest) && !IsAllowedOutputFromPQFork(GetScriptForDestination(dest)) && m_vault->isPQActive();
+    return IsValidDestination(dest) && !IsAllowedOutputFromPQFork(GetScriptForDestination(dest));
 }
 
 VaultModel::SendCoinsReturn VaultModel::prepareTransaction(VaultModelTransaction& transaction, const CCoinControl& coinControl, const std::function<void(uint32_t nonce)>& tx_proof_progress, std::shared_ptr<ProofOfWorkAttempt> attempt)

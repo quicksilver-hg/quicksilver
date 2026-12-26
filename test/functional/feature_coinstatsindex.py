@@ -12,10 +12,15 @@ the index.
 
 from decimal import Decimal
 
+from test_framework.address import (
+    ADDRESS_SHG1_V2_UNSPENDABLE,
+    address_to_scriptpubkey,
+)
 from test_framework.blocktools import (
     COINBASE_MATURITY,
     create_block,
     create_coinbase,
+    quicksilver_sandbox_subsidy,
 )
 from test_framework.messages import (
     COIN,
@@ -134,14 +139,16 @@ class CoinStatsIndexTest(QuicksilverTestFramework):
             })
             self.block_sanity_check(res4['block_info'])
 
-            # Test an older block height that included a normal tx
+            # Test an older block height that included a normal tx. The MiniVault's
+            # self-transfer spends its largest mature coin, block 1's coinbase; block 102's
+            # coinbase claims its subsidy plus one Frame-B mint allowance (Curve I from block 1).
             res5 = index_node.gettxoutsetinfo(hash_option, 102)
             assert_equal(res5['total_unspendable_amount'], 50)
             assert_equal(res5['block_info'], {
                 'unspendable': 0,
-                'prevout_spent': Decimal('49.67333334'),
-                'new_outputs_ex_coinbase': Decimal('49.67333334'),
-                'coinbase': Decimal('17.68000000'),
+                'prevout_spent': quicksilver_sandbox_subsidy(1),
+                'new_outputs_ex_coinbase': quicksilver_sandbox_subsidy(1),
+                'coinbase': quicksilver_sandbox_subsidy(102) + 1,
                 'unspendables': {
                     'genesis_block': 0,
                     'scripts': 0,
@@ -150,19 +157,20 @@ class CoinStatsIndexTest(QuicksilverTestFramework):
             })
             self.block_sanity_check(res5['block_info'])
 
-        # Generate and send a normal tx with two outputs
+        # Generate and send a normal tx with two outputs. 2 Hg (was 21): a block pays at most
+        # 5 Hg from block 1 (Curve I), and tx1 spends block 1's coin, re-sent at height 102.
         tx1 = self.vault.send_to(
             from_node=node,
             scriptPubKey=self.vault.get_output_script(),
-            amount=21 * COIN,
+            amount=2 * COIN,
         )
 
-        # Find the right position of the 21 Hg output
-        tx1_out_21 = self.vault.get_utxo(txid=tx1["txid"], vout=tx1["sent_vout"])
+        # Find the right position of the 2 Hg output
+        tx1_out_2 = self.vault.get_utxo(txid=tx1["txid"], vout=tx1["sent_vout"])
 
         # Generate and send another tx with an OP_RETURN output (which is unspendable)
-        tx2 = self.vault.create_self_transfer(utxo_to_spend=tx1_out_21)['tx']
-        tx2_val = '21'
+        tx2 = self.vault.create_self_transfer(utxo_to_spend=tx1_out_2)['tx']
+        tx2_val = '2'
         tx2.vout = [CTxOut(int(Decimal(tx2_val) * COIN), CScript([OP_RETURN] + [OP_FALSE] * 30))]
         prove_tx_pow(tx2, anchor_height=node.getblockcount())
         tx2_hex = tx2.serialize().hex()
@@ -174,7 +182,7 @@ class CoinStatsIndexTest(QuicksilverTestFramework):
         for hash_option in index_hash_options:
             # Check all amounts were registered correctly
             res6 = index_node.gettxoutsetinfo(hash_option, 108)
-            assert_equal(res6['total_unspendable_amount'], Decimal('71.00000000'))
+            assert_equal(res6['total_unspendable_amount'], Decimal('52.00000000'))
             before_mint = index_node.gettxoutsetinfo(hash_option, 107)
             assert_equal(res6['total_mint_allowance'] - before_mint['total_mint_allowance'], 2)
             assert_equal(
@@ -182,22 +190,26 @@ class CoinStatsIndexTest(QuicksilverTestFramework):
                 res6['total_subsidy'] + res6['total_mint_allowance'],
             )
             assert_equal(res6['block_info'], {
-                'unspendable': Decimal('21.00000000'),
-                'prevout_spent': Decimal('70.67333334'),
-                'new_outputs_ex_coinbase': Decimal('49.67333334'),
-                'coinbase': Decimal('16.72000000'),
+                'unspendable': Decimal('2.00000000'),
+                'prevout_spent': quicksilver_sandbox_subsidy(1) + 2,
+                'new_outputs_ex_coinbase': quicksilver_sandbox_subsidy(1),
+                'coinbase': quicksilver_sandbox_subsidy(108) + 2,
                 'unspendables': {
                     'genesis_block': 0,
-                    'scripts': Decimal('21.00000000'),
+                    'scripts': Decimal('2.00000000'),
                     'unclaimed_rewards': 0,
                 }
             })
             self.block_sanity_check(res6['block_info'])
 
         # Create a coinbase that does not claim full subsidy and also
-        # has two outputs
-        cb = create_coinbase(109, nValue=9)
-        cb.vout.append(CTxOut(5 * COIN, CScript([OP_FALSE])))
+        # has two outputs. Both pay a witness v2 script (they paid the default script and
+        # OP_FALSE): from block 1 outputs are witness v2 or OP_RETURN only, and an OP_RETURN
+        # would count as an unspendable script. 1 + 0.5 Hg (was 9 + 5): the subsidy at 109 is
+        # about 1.56 Hg (Curve I).
+        v2_spk = address_to_scriptpubkey(ADDRESS_SHG1_V2_UNSPENDABLE)
+        cb = create_coinbase(109, script_pubkey=v2_spk, nValue=1)
+        cb.vout.append(CTxOut(COIN // 2, v2_spk))
         cb.rehash()
 
         # Generate a block that includes previous coinbase
@@ -210,16 +222,17 @@ class CoinStatsIndexTest(QuicksilverTestFramework):
 
         for hash_option in index_hash_options:
             res7 = index_node.gettxoutsetinfo(hash_option, 109)
-            assert_equal(res7['total_unspendable_amount'], Decimal('71.39333334'))
+            unclaimed = quicksilver_sandbox_subsidy(109) - Decimal('1.5')
+            assert_equal(res7['total_unspendable_amount'], 52 + unclaimed)
             assert_equal(res7['block_info'], {
-                'unspendable': Decimal('0.39333334'),
+                'unspendable': unclaimed,
                 'prevout_spent': 0,
                 'new_outputs_ex_coinbase': 0,
-                'coinbase': 14,
+                'coinbase': Decimal('1.5'),
                 'unspendables': {
                     'genesis_block': 0,
                     'scripts': 0,
-                    'unclaimed_rewards': Decimal('0.39333334'),
+                    'unclaimed_rewards': unclaimed,
                 }
             })
             self.block_sanity_check(res7['block_info'])
@@ -267,7 +280,7 @@ class CoinStatsIndexTest(QuicksilverTestFramework):
 
         # Generate two block, let the index catch up, then invalidate the blocks
         index_node = self.nodes[1]
-        reorg_blocks = self.generatetoaddress(index_node, 2, getnewdestination()[2])
+        reorg_blocks = self.generatetoaddress(index_node, 2, getnewdestination("slhdsa")[2])
         reorg_block = reorg_blocks[1]
         self.sync_index_node()
         res_invalid = index_node.gettxoutsetinfo('muhash')
@@ -304,7 +317,7 @@ class CoinStatsIndexTest(QuicksilverTestFramework):
         # to rewind all the way through the mint-bearing block to height 98.
         block = index_node.getblockhash(99)
         index_node.invalidateblock(block)
-        self.generatetoaddress(index_node, 1, getnewdestination()[2], sync_fun=self.no_op)
+        self.generatetoaddress(index_node, 1, getnewdestination("slhdsa")[2], sync_fun=self.no_op)
         # A tip query drains queued validation notifications when the index is
         # on a different branch; the `synced` flag alone stays latched true.
         rewound_stats = index_node.gettxoutsetinfo('muhash')
@@ -335,7 +348,7 @@ class CoinStatsIndexTest(QuicksilverTestFramework):
         self.restart_node(1, extra_args=[])
         self.connect_nodes(0, 1)
         index_node.invalidateblock(block)
-        self.generatetoaddress(index_node, 5, getnewdestination()[2])
+        self.generatetoaddress(index_node, 5, getnewdestination("slhdsa")[2])
         res = index_node.gettxoutsetinfo(hash_type='muhash', hash_or_height=None, use_index=False)
 
         # Restart with index that still has its best block on the old chain
@@ -351,7 +364,7 @@ class CoinStatsIndexTest(QuicksilverTestFramework):
         self.sync_index_node()
         block2 = index_node.getbestblockhash()
         index_node.invalidateblock(block2)
-        self.generatetoaddress(index_node, 1, getnewdestination()[2], sync_fun=self.no_op)
+        self.generatetoaddress(index_node, 1, getnewdestination("slhdsa")[2], sync_fun=self.no_op)
         self.sync_index_node()
         index_node.kill_process()
         self.start_node(1, extra_args=self.extra_args[1])

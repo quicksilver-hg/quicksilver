@@ -15,7 +15,6 @@
 #include <kernel/relaypool_limits.h>         // IWYU pragma: export
 #include <kernel/relaypool_options.h>        // IWYU pragma: export
 #include <kernel/relaypool_removal_reason.h> // IWYU pragma: export
-#include <policy/packages.h>
 #include <primitives/transaction.h>
 #include <sync.h>
 #include <util/epochguard.h>
@@ -458,17 +457,17 @@ public:
 
     /** Calculate all in-relaypool ancestors of a set of transactions not already in the relaypool and
      * check ancestor and descendant limits. Heuristics are used to estimate the ancestor and
-     * descendant count of all entries if the package were to be added to the relaypool.  The limits
-     * are applied to the union of all package transactions. For example, if the package has 3
-     * transactions and limits.ancestor_count = 25, the union of all 3 sets of ancestors (including the
-     * transactions themselves) must be <= 22.
-     * @param[in]       package                 Transaction package being evaluated for acceptance
+     * descendant count of all entries if the transactions were to be added to the relaypool. The
+     * limits are applied to the union of all the transactions. For example, if 3 transactions are
+     * passed and limits.ancestor_count = 25, the union of all 3 sets of ancestors (including the
+     * transactions themselves) must be <= 22. The vault's chain-limit check passes one transaction.
+     * @param[in]       package                 Transactions being evaluated for acceptance
      *                                          to relaypool. The transactions need not be direct
      *                                          ancestors/descendants of each other.
      * @param[in]       total_vsize             Sum of virtual sizes for all transactions in package.
      * @returns {} or the error reason if a limit is hit.
      */
-    util::Result<void> CheckPackageLimits(const Package& package,
+    util::Result<void> CheckPackageLimits(const std::vector<CTransactionRef>& package,
                                           int64_t total_vsize) const EXCLUSIVE_LOCKS_REQUIRED(cs);
 
     /** Populate setDescendants with all in-relaypool descendants of hash.
@@ -713,15 +712,6 @@ public:
             return ret;
         }
 
-        std::vector<CTransactionRef> GetAddedTxns() const {
-            std::vector<CTransactionRef> ret;
-            ret.reserve(m_entry_vec.size());
-            for (const auto& entry : m_entry_vec) {
-                ret.emplace_back(entry->GetSharedTx());
-            }
-            return ret;
-        }
-
         size_t GetTxCount() const { return m_entry_vec.size(); }
         const CTransaction& GetAddedTxn(size_t index) const { return m_entry_vec.at(index)->GetTx(); }
 
@@ -769,42 +759,22 @@ private:
  * CCoinsView that brings transactions from a relaypool into view.
  * It does not check for spends by relay pool transactions.
  * Instead, it provides access to all Coins which are either unspent in the
- * base CCoinsView, are outputs from any relaypool transaction, or are
- * tracked temporarily to allow transaction dependencies in package validation.
+ * base CCoinsView, or are outputs from any relaypool transaction.
  * This allows transaction replacement to work as expected, as you want to
  * have all inputs "available" to check signatures, and any cycles in the
  * dependency graph are checked directly in AcceptToMemoryPool.
  * It also allows you to sign a double-spend directly in
- * signrawtransactionwithkey and signrawtransactionwithvault,
+ * signrawtransactionwithvault,
  * as long as the conflicting transaction is not yet confirmed.
  */
 class CCoinsViewRelayPool : public CCoinsViewBacked
 {
-    /**
-    * Coins made available by transactions being validated. Tracking these allows for package
-    * validation, since we can access transaction outputs without submitting them to relaypool.
-    */
-    std::unordered_map<COutPoint, Coin, SaltedOutpointHasher> m_temp_added;
-
-    /**
-     * Set of all coins that have been fetched from relaypool or created using PackageAddTransaction
-     * (not base). Used to track the origin of a coin, see GetNonBaseCoins().
-     */
-    mutable std::unordered_set<COutPoint, SaltedOutpointHasher> m_non_base_coins;
 protected:
     const CTxRelayPool& relaypool;
 
 public:
     CCoinsViewRelayPool(CCoinsView* baseIn, const CTxRelayPool& relaypoolIn);
-    /** GetCoin, returning whether it exists and is not spent. Also updates m_non_base_coins if the
-     * coin is not fetched from base. */
+    /** GetCoin, returning whether it exists and is not spent. */
     std::optional<Coin> GetCoin(const COutPoint& outpoint) const override;
-    /** Add the coins created by this transaction. These coins are only temporarily stored in
-     * m_temp_added and cannot be flushed to the back end. Only used for package validation. */
-    void PackageAddTransaction(const CTransactionRef& tx);
-    /** Get all coins in m_non_base_coins. */
-    std::unordered_set<COutPoint, SaltedOutpointHasher> GetNonBaseCoins() const { return m_non_base_coins; }
-    /** Clear m_temp_added and m_non_base_coins. */
-    void Reset();
 };
 #endif // QUICKSILVER_TXRELAYPOOL_H

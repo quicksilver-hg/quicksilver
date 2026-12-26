@@ -3,11 +3,11 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#include <addresstype.h>
 #include <chainparams.h>
 #include <index/txindex.h>
 #include <interfaces/chain.h>
 #include <test/util/index.h>
+#include <test/util/pq.h>
 #include <test/util/setup_common.h>
 #include <validation.h>
 
@@ -53,7 +53,7 @@ BOOST_FIXTURE_TEST_CASE(txindex_initial_sync, TestChain100Setup)
 
     // Check that new transactions in new blocks make it into the index.
     for (int i = 0; i < 10; i++) {
-        CScript coinbase_script_pub_key = GetScriptForDestination(PKHash(coinbaseKey.GetPubKey()));
+        CScript coinbase_script_pub_key = pq_test::V2Script(coinbasePQKey);
         std::vector<CMutableTransaction> no_txns;
         const CBlock& block = CreateAndProcessBlock(no_txns, coinbase_script_pub_key);
         const CTransaction& txn = *block.vtx[0];
@@ -74,10 +74,13 @@ BOOST_FIXTURE_TEST_CASE(txindex_initial_sync, TestChain100Setup)
         // mining_anchor_tests and txvalidationcache_tests.
         const_cast<Consensus::Params&>(Params().GetConsensus()).fTxPowNoCycle = true;
         const CTransactionRef& input{m_coinbase_txns[0]};
-        const CScript dest{GetScriptForDestination(PKHash(coinbaseKey.GetPubKey()))};
-        CMutableTransaction spend{CreateValidTransaction({input}, {COutPoint{input->GetHash(), 0}}, /*input_height=*/1,
+        const CScript dest{pq_test::V2Script(coinbasePQKey)};
+        const COutPoint prevout{input->GetHash(), 0};
+        CMutableTransaction spend{CreateValidTransaction({input}, {prevout}, /*input_height=*/1,
                                                          {coinbaseKey}, {CTxOut{input->vout[0].nValue, dest}})};
         WITH_LOCK(::cs_main, ProveTxPowForTest(spend, *Assert(m_node.chainman->ActiveChain().Tip()), Params().GetConsensus()));
+        // The witness v2 signature commits the PoW tail just set: sign again.
+        BOOST_REQUIRE_EQUAL(SignPQInputs(spend, {{prevout, Coin{input->vout[0], /*nHeightIn=*/1, /*fCoinBaseIn=*/true}}}).size(), 1U);
         const CTransaction spend_tx{spend};
         const CBlock block{CreateAndProcessBlock({spend}, dest)};
         BOOST_REQUIRE_EQUAL(block.vtx.size(), 2U);

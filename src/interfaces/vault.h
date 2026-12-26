@@ -7,7 +7,6 @@
 #define QUICKSILVER_INTERFACES_VAULT_H
 
 #include <addresstype.h>
-#include <common/signmessage.h>
 #include <consensus/amount.h>
 #include <interfaces/chain.h>
 #include <pubkey.h>
@@ -131,8 +130,6 @@ public:
     // Get a new address.
     virtual util::Result<CTxDestination> getNewDestination(const OutputType type, const std::string& label) = 0;
 
-    //! Sign message
-    virtual SigningResult signMessage(const std::string& message, const PKHash& pkhash, std::string& str_sig) = 0;
 
     //! Return whether vault has private key.
     virtual bool isSpendable(const CTxDestination& dest) = 0;
@@ -223,7 +220,6 @@ public:
     //! Fill PSQT.
     virtual std::optional<common::PSQTError> fillPSQT(int sighash_type,
                                                       bool sign,
-                                                      bool bip32derivs,
                                                       size_t* n_signed,
                                                       PartiallySignedQuicksilverTransaction& psqtx,
                                                       bool& complete) = 0;
@@ -282,9 +278,6 @@ public:
 
     // Get default address type.
     virtual OutputType getDefaultAddressType() = 0;
-
-    //! Whether witness v2 (SLH-DSA) addresses can be used: the next block is at the post-quantum fork height (F-724).
-    virtual bool isPQActive() = 0;
 
     //! Unload the vault. `load_on_start` is written straight to the startup vault
     //! list: false unlists it, which is what `Close vault` means, and std::nullopt

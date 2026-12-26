@@ -42,23 +42,13 @@ inline CScript V2Script(const PQKey& k)
     return CScript() << OP_2 << Bytes(k.pk.begin(), k.pk.end());
 }
 
-//! BIP341-style message hash for input 0 of tx, under the given sigversion (key path, no annex).
-inline uint256 SchnorrStyleSighash(const CMutableTransaction& tx, const CTxOut& spent, uint8_t hash_type, SigVersion sigversion,
-                            const uint256* tapleaf_hash = nullptr)
+//! Witness v2 (SLH-DSA) message hash for input 0 of tx (SignatureHashPQ, no annex).
+inline uint256 PQSighash(const CMutableTransaction& tx, const CTxOut& spent, uint8_t hash_type)
 {
     PrecomputedTransactionData txdata;
     txdata.Init(tx, std::vector<CTxOut>{spent}, /*force=*/true);
-    ScriptExecutionData execdata;
-    execdata.m_annex_init = true;
-    execdata.m_annex_present = false;
-    if (tapleaf_hash) {
-        execdata.m_tapleaf_hash = *tapleaf_hash;
-        execdata.m_tapleaf_hash_init = true;
-        execdata.m_codeseparator_pos = 0xFFFFFFFF;
-        execdata.m_codeseparator_pos_init = true;
-    }
     uint256 hash;
-    Assert(SignatureHashSchnorr(hash, execdata, tx, 0, hash_type, sigversion, txdata, MissingDataBehavior::FAIL));
+    Assert(SignatureHashPQ(hash, tx, 0, hash_type, txdata, MissingDataBehavior::FAIL));
     return hash;
 }
 

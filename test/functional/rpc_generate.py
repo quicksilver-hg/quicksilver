@@ -7,6 +7,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 
+from test_framework.address import ADDRESS_SHG1_V2_UNSPENDABLE
 from test_framework.blocktools import COINBASE_MATURITY
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.vault import MiniVault
@@ -27,7 +28,9 @@ class RPCGenerateTest(QuicksilverTestFramework):
         self.test_generateblock()
 
     def test_generatetoaddress(self):
-        self.generatetoaddress(self.nodes[0], 1, 'SURbDZCioFW4WAkZJHxuS26WkdoZPm1dKB')
+        # F-726: a witness v2 address (it was a P2PKH one). From block 1 a block pays only witness
+        # v2 and OP_RETURN outputs (D8).
+        self.generatetoaddress(self.nodes[0], 1, ADDRESS_SHG1_V2_UNSPENDABLE)
         assert_raises_rpc_error(-5, "Invalid address", self.generatetoaddress, self.nodes[0], 1, '2N3oefVeg6stiTb5Kh3ozCSkaqmx91FDbsm')
 
     def test_generateblock(self):
@@ -52,21 +55,19 @@ class RPCGenerateTest(QuicksilverTestFramework):
         assert_equal(len(block['tx']), 1)
         assert_equal(block['tx'][0]['vout'][0]['output_script']['address'], address)
 
-        self.log.info('Generate an empty block to a combo descriptor with compressed pubkey')
-        combo_key = '0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798'
-        combo_address = 'shg1qw508d6qejxtdg4y5r3zarvary0c5xw7kzwl4dg'
-        hash = self.generateblock(node, 'combo(' + combo_key + ')', [])['hash']
-        block = node.getblock(hash, 2)
-        assert_equal(len(block['tx']), 1)
-        assert_equal(block['tx'][0]['vout'][0]['output_script']['address'], combo_address)
+        # F-726: from block 1 a block pays only witness v2 and OP_RETURN outputs (D8), so a block to a
+        # secp256k1 key's pkh() script is refused. (These cases used combo(), which is gone: its first
+        # script was the key's P2PK one.)
+        self.log.info('Fail to generate a block to a pkh descriptor with compressed pubkey')
+        key = '0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798'
+        assert_raises_rpc_error(-1, 'TestBlockValidity failed: bad-txns-output-not-pq', self.generateblock, node, 'pkh(' + key + ')', [])
 
-        self.log.info('Generate an empty block to a combo descriptor with uncompressed pubkey')
-        combo_key = '0408ef68c46d20596cc3f6ddf7c8794f71913add807f1dc55949fa805d764d191c0b7ce6894c126fce0babc6663042f3dde9b0cf76467ea315514e5a6731149c67'
-        combo_address = 'SSPCBFJpiYNgYiYNTxdTp5eYPZN4zhjLit'
-        hash = self.generateblock(node, 'combo(' + combo_key + ')', [])['hash']
-        block = node.getblock(hash, 2)
-        assert_equal(len(block['tx']), 1)
-        assert_equal(block['tx'][0]['vout'][0]['output_script']['address'], combo_address)
+        self.log.info('Fail to generate a block to a pkh descriptor with uncompressed pubkey')
+        key = '0408ef68c46d20596cc3f6ddf7c8794f71913add807f1dc55949fa805d764d191c0b7ce6894c126fce0babc6663042f3dde9b0cf76467ea315514e5a6731149c67'
+        assert_raises_rpc_error(-1, 'TestBlockValidity failed: bad-txns-output-not-pq', self.generateblock, node, 'pkh(' + key + ')', [])
+
+        self.log.info('Fail to generate a block to a combo descriptor, which is no longer a descriptor')
+        assert_raises_rpc_error(-5, 'Error: Invalid address or descriptor', self.generateblock, node, 'combo(' + key + ')', [])
 
         self.generate(minivault, COINBASE_MATURITY + 1)
 

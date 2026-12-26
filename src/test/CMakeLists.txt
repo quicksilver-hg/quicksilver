@@ -66,13 +66,12 @@ add_executable(test_quicksilver
   key_io_tests.cpp
   key_tests.cpp
   logging_tests.cpp
+  relaypool_accept_tests.cpp
   relaypool_tests.cpp
   merkle_tests.cpp
   merkleblock_tests.cpp
   miner_tests.cpp
   mining_anchor_tests.cpp
-  miniscript_tests.cpp
-  multisig_tests.cpp
   net_peer_connection_tests.cpp
   net_peer_eviction_tests.cpp
   net_tests.cpp
@@ -96,7 +95,6 @@ add_executable(test_quicksilver
   rpc_tests.cpp
   sanity_tests.cpp
   scheduler_tests.cpp
-  script_p2sh_tests.cpp
   script_parse_tests.cpp
   script_segwit_tests.cpp
   script_standard_tests.cpp
@@ -111,6 +109,7 @@ add_executable(test_quicksilver
   slhdsa_tests.cpp
   sock_tests.cpp
   span_tests.cpp
+  spent_output_type_tests.cpp
   streams_tests.cpp
   subsidy_curve_i_tests.cpp
   sync_tests.cpp
@@ -120,7 +119,6 @@ add_executable(test_quicksilver
   translation_tests.cpp
   txdownload_tests.cpp
   txindex_tests.cpp
-  txpackage_tests.cpp
   txpow_tests.cpp
   trust_anchor_tests.cpp
   txwork_ranking_tests.cpp
@@ -141,7 +139,6 @@ add_executable(test_quicksilver
   validation_flush_tests.cpp
   validation_tests.cpp
   validationinterface_tests.cpp
-  versionbits_tests.cpp
 )
 
 include(TargetDataSources)

@@ -11,9 +11,7 @@ from test_framework.blocktools import COINBASE_MATURITY
 from test_framework.test_framework import QuicksilverTestFramework
 from test_framework.util import (
     assert_equal,
-    assert_raises_rpc_error,
 )
-from test_framework.vault import getnewdestination
 
 
 class VaultChangeAddressTest(QuicksilverTestFramework):
@@ -52,8 +50,9 @@ class VaultChangeAddressTest(QuicksilverTestFramework):
 
     def run_test(self):
         self.log.info("Setting up")
-        # Mine some coins
-        self.generate(self.nodes[0], COINBASE_MATURITY + 1)
+        # Mine some coins: six mature coinbases, as a Curve I coinbase is at most 5 Hg and node 0
+        # pays about 20 Hg in this test
+        self.generate(self.nodes[0], COINBASE_MATURITY + 6)
 
         # Get some addresses from the two nodes
         addr1 = [self.nodes[1].getnewaddress() for _ in range(3)]
@@ -109,7 +108,7 @@ class VaultChangeAddressTest(QuicksilverTestFramework):
         # that the random change position passes the test
         self.assert_change_pos(w1, tx, 0)
 
-        self.test_change_never_defaults_to_taproot()
+        self.test_change_is_slhdsa()
 
     def change_type(self, vault, txid):
         tx = vault.gettransaction(txid, verbose=True)["decoded"]
@@ -118,61 +117,27 @@ class VaultChangeAddressTest(QuicksilverTestFramework):
         assert_equal(len(types), 1)
         return types[0]
 
-    def test_change_never_defaults_to_taproot(self):
-        """D5: a Taproot output shows its key on the chain, so a new vault has no
-        Taproot descriptor. F-677: the vault makes no Taproot address, descriptor or
-        change at any height, and pays no Taproot address (the relay pool refuses it)."""
+    def test_change_is_slhdsa(self):
+        """D5: a new vault has no Taproot descriptor. From block 1 the vault pays and
+        makes only slhdsa (D8), so change is an internal slhdsa address. (The bech32m,
+        Taproot-recipient, P2WPKH/P2PKH-change and -addresstype/-changetype cases went
+        with those types.)"""
         self.log.info("A new vault has no Taproot descriptor")
         self.nodes[1].createvault("d5")
         d5 = self.nodes[1].get_vault_rpc("d5")
         descs = [d["desc"] for d in d5.listdescriptors()["descriptors"]]
-        # pkh() and wpkh(), receive and change, plus the slh() pair every new vault gets (F-724).
-        assert_equal(len(descs), 6)
+        # The slh() pair, receive and change: a new vault gets no other (F-726).
+        assert_equal(len(descs), 2)
         assert_equal(len([d for d in descs if d.startswith("slh(")]), 2)
         assert not any(d.startswith("tr(") for d in descs)
-
-        self.log.info("The vault makes no bech32m address, change or descriptor (F-677)")
-        refused = "Error: bech32m addresses cannot be created."
-        assert_raises_rpc_error(-12, refused, d5.getnewaddress, "", "bech32m")
-        assert_raises_rpc_error(-12, refused, d5.getrawchangeaddress, "bech32m")
-        assert_raises_rpc_error(-5, refused, d5.createvaultdescriptor, "bech32m")
-        assert not any(d["desc"].startswith("tr(") for d in d5.listdescriptors()["descriptors"])
 
         miner = self.nodes[0].get_vault_rpc(self.default_vault_name)
         miner.sendtoaddress(d5.getnewaddress(), 5.0)
         self.generate(self.nodes[0], 1)
-        wpkh_addr = self.nodes[0].getnewaddress("", "bech32")
-        pkh_addr = self.nodes[0].getnewaddress("", "base58")
 
-        self.log.info("A change type of bech32m asked for in the call is refused")
-        assert_raises_rpc_error(-4, refused, d5.send, [{wpkh_addr: 0.1}], options={"change_type": "bech32m"})
-
-        self.log.info("A Taproot address made elsewhere cannot be paid")
-        tr_addr = getnewdestination("bech32m")[2]
-        not_key_hash = f"Error: Only base58, bech32 and slhdsa addresses are accepted. {tr_addr} is not one."
-        assert_raises_rpc_error(-6, not_key_hash, d5.sendtoaddress, tr_addr, 0.3)
-        assert_raises_rpc_error(-4, not_key_hash, d5.send, [{tr_addr: 0.2}, {wpkh_addr: 0.2}])
-
-        self.log.info("Change for a P2WPKH recipient is P2WPKH, and for a P2PKH recipient alone still matches it")
-        txid = d5.sendtoaddress(wpkh_addr, 0.1)
-        assert_equal(self.change_type(d5, txid), "witness_v0_keyhash")
-        txid = d5.sendtoaddress(pkh_addr, 0.1)
-        assert_equal(self.change_type(d5, txid), "pubkeyhash")
-
-        self.log.info("-addresstype=bech32m and -changetype=bech32m are ignored, with a warning in the log")
-        with self.nodes[1].assert_debug_log([
-            "Warning: -addresstype=bech32m is ignored: bech32m addresses cannot be created.",
-            "Warning: -changetype=bech32m is ignored: bech32m addresses cannot be created.",
-        ]):
-            self.restart_node(1, extra_args=self.extra_args[1] + ["-addresstype=bech32m", "-changetype=bech32m"])
-        if "d5" not in self.nodes[1].listvaults():
-            self.nodes[1].loadvault("d5")
-        d5 = self.nodes[1].get_vault_rpc("d5")
-        assert_equal(d5.getaddressinfo(d5.getnewaddress())["output_script"][:4], "0014")
-        assert_equal(d5.getaddressinfo(d5.getrawchangeaddress())["output_script"][:4], "0014")
-        txid = d5.sendtoaddress(wpkh_addr, 0.1)
-        assert_equal(self.change_type(d5, txid), "witness_v0_keyhash")
-        self.restart_node(1)
+        self.log.info("Change is an internal slhdsa address")
+        txid = d5.sendtoaddress(self.nodes[0].getnewaddress(), 0.1)
+        assert_equal(self.change_type(d5, txid), "witness_v2_slhdsa")
 
 if __name__ == '__main__':
     VaultChangeAddressTest(__file__).main()
