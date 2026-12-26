@@ -276,7 +276,9 @@ jobs:
     permissions:
       actions: write
       contents: read
-    timeout-minutes: 120
+    # Post-quantum test chains sign SLH-DSA from block 1 (F-726), which under
+    # the sanitizers pushed this job to the old 120-minute limit (F-745).
+    timeout-minutes: 180
     env:
       FILE_ENV: "./ci/test/00_setup_env_native_asan.sh"
       DANGER_CI_ON_HOST_FOLDERS: 1
