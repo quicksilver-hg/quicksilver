@@ -15,7 +15,10 @@
   tip height.
 
 - Main loop:
-  * generate lots of transactions on node3, enough to fill up a block.
+  * generate a block's worth of transactions on node3: a few that each create
+    thousands of coins, and some that spend one coin each (every spend carries
+    an SLH-DSA signature, so a block holds a few hundred at most, while coins
+    can be created by the thousand).
   * uniformly randomly pick a tip height from starting_tip_height to
     tip_height; with probability 1/(height_difference+4), invalidate this block.
   * mine enough blocks to overtake tip_height at start of loop.
@@ -40,6 +43,12 @@ from test_framework.vault import (
     MiniVault,
     getnewdestination,
 )
+
+# One round's churn, sized to one 4 MWU block: each fan-out is about 352 kWU (one SLH-DSA input,
+# 2000 witness v2 outputs of 43 bytes) and each spend about 8.3 kWU.
+FANOUT_TXS = 6
+FANOUT_OUTPUTS = 2000
+SPEND_TXS = 150
 
 
 class ChainstateWriteCrashTest(QuicksilverTestFramework):
@@ -181,18 +190,27 @@ class ChainstateWriteCrashTest(QuicksilverTestFramework):
                 nodei_utxo_hash = self.restart_node(i, self.nodes[3].getbestblockhash())
             assert_equal(nodei_utxo_hash, node3_utxo_hash)
 
-    def generate_small_transactions(self, node, count, utxo_list):
-        num_transactions = 0
-        random.shuffle(utxo_list)
-        while len(utxo_list) >= 2 and num_transactions < count:
-            utxos_to_spend = [utxo_list.pop() for _ in range(2)]
+    def generate_round_transactions(self, node, utxo_list):
+        """Queue one block's worth of coin churn on node: FANOUT_TXS transactions of FANOUT_OUTPUTS
+        coins each, from the largest coins, and SPEND_TXS one-input spends of small coins.
 
+        Coins are created cheaply (an output needs no signature) and spent dearly (an input is an
+        SLH-DSA signature, 7856 bytes and about 0.7 s), so the volume that fills the small caches
+        of nodes 0-2 comes from fan-outs, and the spends keep erased coins in every flush."""
+        utxo_list.sort(key=lambda u: u['value'])
+        for _ in range(min(FANOUT_TXS, len(utxo_list))):
             self.vault.send_self_transfer_multi(
                 from_node=node,
-                utxos_to_spend=utxos_to_spend,
+                utxos_to_spend=[utxo_list.pop()],
+                num_outputs=FANOUT_OUTPUTS,
+            )
+        random.shuffle(utxo_list)
+        for _ in range(min(SPEND_TXS, len(utxo_list))):
+            self.vault.send_self_transfer_multi(
+                from_node=node,
+                utxos_to_spend=[utxo_list.pop()],
                 num_outputs=3,
             )
-            num_transactions += 1
 
     def run_test(self):
         self.vault = MiniVault(self.nodes[3])
@@ -226,9 +244,8 @@ class ChainstateWriteCrashTest(QuicksilverTestFramework):
         # each time through the loop, generate a bunch of transactions,
         # and then either mine a single new block on the tip, or some-sized reorg.
         for i in range(12):
-            self.log.info(f"Iteration {i}, generating 2500 transactions {self.restart_counts}")
-            # Generate a bunch of small-ish transactions
-            self.generate_small_transactions(self.nodes[3], 2500, utxo_list)
+            self.log.info(f"Iteration {i}, generating {FANOUT_TXS} fan-outs and {SPEND_TXS} spends {self.restart_counts}")
+            self.generate_round_transactions(self.nodes[3], utxo_list)
             # Pick a random block between current tip, and starting tip
             current_height = self.nodes[3].getblockcount()
             random_height = random.randint(starting_tip_height, current_height)
@@ -248,7 +265,7 @@ class ChainstateWriteCrashTest(QuicksilverTestFramework):
                     self.nodes[3],
                     nblocks=min(10, current_height + 1 - self.nodes[3].getblockcount()),
                     # new address to avoid mining a block that has just been invalidated
-                    address=getnewdestination()[2],
+                    address=getnewdestination("slhdsa")[2],
                     sync_fun=self.no_op,
                 ))
             self.log.debug(f"Syncing {len(block_hashes)} new blocks...")

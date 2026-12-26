@@ -22,11 +22,11 @@ from test_framework.util import (
 # depend on them carry over; the ones that moved were re-derived from the block files.
 G = KEEP_WINDOW_GROWTH
 # Re-derived for F-703 by reading the block files just before each prune (control: the same
-# method gives the unchanged 306 above). Fastprune files here hold 107 blocks, so the boundaries
-# run 306 + 107k before the -reindex (upstream-sized 734 = 306 + 4 * 107) and 106 + 107k after it
-# (upstream-sized 2139 = 106 + 19 * 107).
-PRUNEHEIGHT_2 = 2446  # 306 + 20 * 107: the last boundary at or below 751 + G = 2479
-PRUNEHEIGHT_REINDEXED = 5563  # 106 + 51 * 107: the last boundary at or below 2500 + 3G - 2016 = 5668
+# method gives the 305 above). Fastprune files here hold 106 blocks (F-726: coinbases pay a witness
+# v2 output, so a block is 610 bytes), so the boundaries run 305 + 106k before the -reindex and
+# 105 + 106k after it.
+PRUNEHEIGHT_2 = 2425  # 305 + 20 * 106: the last boundary at or below 751 + G = 2479
+PRUNEHEIGHT_REINDEXED = 5617  # 105 + 52 * 106: the last boundary at or below 2500 + 3G - 2016 = 5668
 
 
 class FeatureIndexPruneTest(QuicksilverTestFramework):
@@ -94,16 +94,16 @@ class FeatureIndexPruneTest(QuicksilverTestFramework):
                 pruneheight_new = node.pruneblockchain(400)
                 # the prune heights used here and below are magic numbers that are determined by the
                 # thresholds at which block files wrap, so they depend on disk serialization and default block file size.
-                # Recalibrated for Quicksilver: a sandbox block is 601 bytes here (measured on
+                # Recalibrated for Quicksilver: a sandbox block is 610 bytes here (measured on
                 # this chain, not derived on paper), well over the size the upstream numbers
-                # assumed, so -fastprune's 64 KiB files hold ~109 blocks rather than upstream's
+                # assumed, so -fastprune's 64 KiB files hold 106 blocks rather than upstream's
                 # count and the wrap points differ. The cached chain in file 0 is written without
                 # -fastprune, so file 0 holds all 200 cached blocks and file 1 covers the next
-                # run. Pruning to 400 drops files 0 and 1 whole, which makes 306 the last pruned
+                # run. Pruning to 400 drops files 0 and 1 whole, which makes 305 the last pruned
                 # block. These must be recomputed whenever block serialization changes -- most
-                # recently when nCongestion entered the header (header-field congestion pricing, +4 bytes/block).
+                # recently when coinbases began paying a witness v2 output (F-726), 601 to 610 bytes.
                 # The G blocks added for F-703 all sit above 400, so files 0 and 1 are unchanged.
-                assert_equal(pruneheight_new, 306)
+                assert_equal(pruneheight_new, 305)
 
         self.log.info("check if we can access the tips blockfilter and coinstats when we have pruned some blocks")
         tip = self.nodes[0].getbestblockhash()
@@ -138,7 +138,7 @@ class FeatureIndexPruneTest(QuicksilverTestFramework):
         self.log.info("prune exactly up to the indices best blocks while the indices are disabled")
         for i in range(3):
             # Upstream requested 1000 here and file granularity happened to stop the prune at 750,
-            # one below the indices' best block of 751. Quicksilver's 64 KiB files hold ~109 blocks,
+            # one below the indices' best block of 751. Quicksilver's 64 KiB files hold 106 blocks,
             # so a request of 1000 would prune well past the indices' best block and destroy blocks
             # they still need -- that is the "prune further than the indices" case tested below, not
             # this one. Request the indices' best block instead, which keeps the scenario: the prune
@@ -186,7 +186,7 @@ class FeatureIndexPruneTest(QuicksilverTestFramework):
                 # The request is clamped to the tip minus MIN_BLOCKS_TO_KEEP (2500 + 3G - 2016), not to
                 # the index prune lock at the tip minus 11, so the answer is the last block of the
                 # highest block file ending at or below the clamp. After the -reindex above every file
-                # is a 64 KiB fastprune file holding ~109 blocks; re-derived from the block files.
+                # is a 64 KiB fastprune file holding 106 blocks; re-derived from the block files.
                 assert_equal(pruneheight_new, PRUNEHEIGHT_REINDEXED)
 
         self.log.info("ensure that prune locks don't prevent indices from failing in a reorg scenario")
